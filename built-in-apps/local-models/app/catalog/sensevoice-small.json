@@ -2,8 +2,8 @@
   "id": "sensevoice-small",
   "name": "SenseVoice Small",
   "name_zh": "SenseVoice Small",
-  "description": "On-device speech recognition for the chat microphone. Built-in ONNX Runtime, no ZIP.",
-  "description_zh": "端侧语音识别，供聊天麦克风使用。内置 ONNX Runtime，无需安装 ZIP。",
+  "description": "On-device speech recognition for the chat microphone, with Silero VAD for streaming. Built-in ONNX Runtime (CoreML on Apple), no ZIP.",
+  "description_zh": "端侧语音识别，供聊天麦克风流式使用（内置 Silero VAD）。内置 ONNX Runtime（Apple 上走 CoreML），无需安装 ZIP。",
   "engine": "onnxruntime",
   "mode": "asr",
   "family": "sensevoice",
@@ -22,6 +22,13 @@
     { "path": "tokens.json", "role": "tokenizer" },
     { "path": "config.yaml", "role": "config" },
     { "path": "am.mvn", "role": "other" },
-    { "path": "chn_jpn_yue_eng_ko_spectok.bpe.model", "role": "other" }
+    { "path": "chn_jpn_yue_eng_ko_spectok.bpe.model", "role": "other" },
+    {
+      "path": "silero_vad.onnx",
+      "role": "vad",
+      "source": "modelscope",
+      "repo": "softsay/silero-vad-onnx",
+      "revision": "master"
+    }
   ]
 }

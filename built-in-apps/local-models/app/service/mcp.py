@@ -29,7 +29,7 @@ FILE_ITEM_SCHEMA = {
         "path": {"type": "string", "description": "Repository-relative file path"},
         "role": {
             "type": "string",
-            "description": "main/mmproj/tokenizer/config/other (llama.cpp), main/vocoder/... (audio.cpp), checkpoint/diffusion_model/vae/llm/clip/text_encoder/other (stable-diffusion.cpp), main/tokenizer/config/other (onnxruntime SenseVoice), main/yomi/voice (mili-tts)",
+            "description": "main/mmproj/tokenizer/config/other (llama.cpp), main/vocoder/... (audio.cpp), checkpoint/diffusion_model/vae/llm/clip/text_encoder/other (stable-diffusion.cpp), main/tokenizer/config/other/vad (onnxruntime SenseVoice + Silero VAD), main/yomi/voice (mili-tts)",
         },
         "size": {"type": "integer", "minimum": 0},
         "sha256": {"type": "string", "pattern": "^[0-9a-fA-F]{64}$"},

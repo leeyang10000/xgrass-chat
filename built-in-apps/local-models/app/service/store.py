@@ -30,13 +30,17 @@ BUILTIN_MILI_TTS_RUNTIME_ID = "host-mili-tts"
 BUILTIN_RUNTIME_IDS = (BUILTIN_ONNX_RUNTIME_ID, BUILTIN_MILI_TTS_RUNTIME_ID)
 
 
-def _builtin_runtime_manifest(runtime_id: str, engine: str, identity: str) -> dict:
+def host_onnx_backend() -> str:
+    return "coreml" if sys.platform == "darwin" else "cpu"
+
+
+def _builtin_runtime_manifest(runtime_id: str, engine: str, identity: str, backend: str = "cpu") -> dict:
     return {
         "schema_version": 1,
         "kind": "runtime",
         "id": runtime_id,
         "engine": engine,
-        "backend": "cpu",
+        "backend": backend,
         "tag": "host",
         "variant": "builtin",
         "entry": None,
@@ -52,7 +56,9 @@ def _builtin_runtime_manifest(runtime_id: str, engine: str, identity: str) -> di
 
 
 def builtin_onnx_runtime_manifest() -> dict:
-    return _builtin_runtime_manifest(BUILTIN_ONNX_RUNTIME_ID, "onnxruntime", "builtin-onnxruntime")
+    return _builtin_runtime_manifest(
+        BUILTIN_ONNX_RUNTIME_ID, "onnxruntime", "builtin-onnxruntime", host_onnx_backend()
+    )
 
 
 def builtin_mili_tts_runtime_manifest() -> dict:

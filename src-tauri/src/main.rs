@@ -753,17 +753,12 @@ mod macos_caption_pin {
             let mtm = MainThreadMarker::from(parent);
             let bounds = parent.bounds();
             let this = Self::alloc(mtm).set_ivars(CaptionPinIvars);
-            let pin: Retained<Self> =
-                unsafe { msg_send![super(this), initWithFrame: bounds] };
+            let pin: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: bounds] };
             pin.setAutoresizingMask(
                 NSAutoresizingMaskOptions::ViewWidthSizable
                     | NSAutoresizingMaskOptions::ViewHeightSizable,
             );
-            parent.addSubview_positioned_relativeTo(
-                &pin,
-                NSWindowOrderingMode::Below,
-                None,
-            );
+            parent.addSubview_positioned_relativeTo(&pin, NSWindowOrderingMode::Below, None);
         }
     }
 
@@ -811,7 +806,8 @@ fn position_macos_caption_buttons(ns_window: &objc2_app_kit::NSWindow) {
             NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewMinYMargin,
         );
         button_bar.setAutoresizingMask(
-            NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
+            NSAutoresizingMaskOptions::ViewWidthSizable
+                | NSAutoresizingMaskOptions::ViewHeightSizable,
         );
 
         // Keep the overlay bar 42pt even while AppKit tries to collapse it to
@@ -889,7 +885,12 @@ static MACOS_FILL_MONITOR_ONCE: std::sync::atomic::AtomicBool =
 
 #[cfg(target_os = "macos")]
 fn macos_rect_parts(rect: objc2_foundation::NSRect) -> [f64; 4] {
-    [rect.origin.x, rect.origin.y, rect.size.width, rect.size.height]
+    [
+        rect.origin.x,
+        rect.origin.y,
+        rect.size.width,
+        rect.size.height,
+    ]
 }
 
 #[cfg(target_os = "macos")]
@@ -949,7 +950,10 @@ fn macos_frame_matches(a: objc2_foundation::NSRect, b: objc2_foundation::NSRect)
 fn toggle_macos_window_fill(ns_window: &objc2_app_kit::NSWindow) {
     use objc2_app_kit::NSWindowStyleMask;
 
-    if ns_window.styleMask().contains(NSWindowStyleMask::FullScreen) {
+    if ns_window
+        .styleMask()
+        .contains(NSWindowStyleMask::FullScreen)
+    {
         return;
     }
     let Some(screen) = ns_window.screen() else {
@@ -1009,9 +1013,7 @@ fn install_macos_titlebar_double_click_fill(ns_window: &objc2_app_kit::NSWindow)
         };
         let loc = event.locationInWindow();
         let height = content.bounds().size.height;
-        if loc.y < height - MACOS_TOPBAR_HEIGHT
-            || macos_point_hits_traffic_lights(&window, loc)
-        {
+        if loc.y < height - MACOS_TOPBAR_HEIGHT || macos_point_hits_traffic_lights(&window, loc) {
             return event as *const NSEvent as *mut NSEvent;
         }
         toggle_macos_window_fill(&window);
@@ -1049,8 +1051,7 @@ fn desktop_toggle_zoom_fill(window: tauri::Window) {
 #[cfg(target_os = "macos")]
 fn restyle_macos_ns_window(ptr: *mut std::ffi::c_void) {
     // SAFETY: Tauri returns the live NSWindow for this labeled window.
-    let ns_window: &objc2_app_kit::NSWindow =
-        unsafe { &*ptr.cast::<objc2_app_kit::NSWindow>() };
+    let ns_window: &objc2_app_kit::NSWindow = unsafe { &*ptr.cast::<objc2_app_kit::NSWindow>() };
     MACOS_FILL_WINDOW_NUMBER.store(
         ns_window.windowNumber() as isize,
         std::sync::atomic::Ordering::Relaxed,
@@ -2319,6 +2320,7 @@ fn main() {
             screenshot::save_screenshot,
             screenshot::cancel_screenshot,
             dictation::dictation_start,
+            dictation::dictation_take,
             dictation::dictation_stop,
             dictation::dictation_cancel,
             tts_out::tts_play,

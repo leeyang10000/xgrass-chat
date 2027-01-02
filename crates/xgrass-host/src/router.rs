@@ -184,7 +184,9 @@ fn relay_api_routes() -> Router<HostState> {
         .route("/api/tts/voice", post(tts_voice))
         .route("/api/tts/clips/{id}", get(tts_clip))
         .route("/api/asr", get(asr_status))
+        .route("/api/asr/ensure", post(asr_ensure))
         .route("/api/asr/transcribe", post(asr_transcribe))
+        .route("/api/asr/stream", post(asr_stream))
         .route("/api/providers", get(list_providers).post(save_provider))
         .route("/api/providers/select", post(select_model))
         .route("/api/providers/worker-models", post(set_worker_models))
@@ -527,7 +529,9 @@ fn api_routes() -> Router<HostState> {
         .route("/api/tts/voice", post(tts_voice))
         .route("/api/tts/clips/{id}", get(tts_clip))
         .route("/api/asr", get(asr_status))
+        .route("/api/asr/ensure", post(asr_ensure))
         .route("/api/asr/transcribe", post(asr_transcribe))
+        .route("/api/asr/stream", post(asr_stream))
         .route("/api/browser-profile/clear", post(clear_browser_profile))
         .route("/api/cua/check", post(check_cua))
         .route("/api/cua/revoke", post(revoke_cua))
@@ -1063,6 +1067,7 @@ struct AppearanceRequest {
     allow_unlimited_thinking: Option<bool>,
     preview_mode: Option<String>,
     link_open: Option<String>,
+    auto_tts: Option<bool>,
 }
 
 async fn apply_appearance(
@@ -1090,7 +1095,16 @@ async fn apply_appearance(
         request.preview_mode,
         request.link_open,
     ) {
-        Ok(value) => (StatusCode::OK, Json(value)),
+        Ok(value) => {
+            if request.auto_tts.is_none() {
+                (StatusCode::OK, Json(value))
+            } else {
+                match state.service.save_voice(request.auto_tts) {
+                    Ok(value) => (StatusCode::OK, Json(value)),
+                    Err(error) => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))),
+                }
+            }
+        }
         Err(error) => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))),
     }
 }
@@ -2391,11 +2405,7 @@ async fn tts_status(State(state): State<HostState>) -> Json<Value> {
 async fn tts_ensure(State(state): State<HostState>) -> impl IntoResponse {
     match state.service.tts_ensure().await {
         Ok(value) => (StatusCode::OK, Json(value)).into_response(),
-        Err(error) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": error })),
-        )
-            .into_response(),
+        Err(error) => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))).into_response(),
     }
 }
 
@@ -2425,11 +2435,7 @@ async fn tts_speak(
         .await
     {
         Ok(value) => (StatusCode::OK, Json(value)).into_response(),
-        Err(error) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": error })),
-        )
-            .into_response(),
+        Err(error) => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))).into_response(),
     }
 }
 
@@ -2444,11 +2450,7 @@ async fn tts_speak_next(
 ) -> impl IntoResponse {
     match state.service.tts_speak_next(request.id).await {
         Ok(value) => (StatusCode::OK, Json(value)).into_response(),
-        Err(error) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": error })),
-        )
-            .into_response(),
+        Err(error) => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))).into_response(),
     }
 }
 
@@ -2463,16 +2465,19 @@ async fn tts_voice(
 ) -> impl IntoResponse {
     match state.service.tts_set_voice(&request.voice) {
         Ok(value) => (StatusCode::OK, Json(value)).into_response(),
-        Err(error) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": error })),
-        )
-            .into_response(),
+        Err(error) => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))).into_response(),
     }
 }
 
 async fn asr_status(State(state): State<HostState>) -> Json<Value> {
     Json(state.service.asr_status().await)
+}
+
+async fn asr_ensure(State(state): State<HostState>) -> impl IntoResponse {
+    match state.service.asr_ensure().await {
+        Ok(value) => (StatusCode::OK, Json(value)).into_response(),
+        Err(error) => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))).into_response(),
+    }
 }
 
 async fn asr_transcribe(
@@ -2481,11 +2486,14 @@ async fn asr_transcribe(
 ) -> impl IntoResponse {
     match state.service.asr_transcribe(body).await {
         Ok(value) => (StatusCode::OK, Json(value)).into_response(),
-        Err(error) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": error })),
-        )
-            .into_response(),
+        Err(error) => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))).into_response(),
+    }
+}
+
+async fn asr_stream(State(state): State<HostState>, Json(body): Json<Value>) -> impl IntoResponse {
+    match state.service.asr_stream(body).await {
+        Ok(value) => (StatusCode::OK, Json(value)).into_response(),
+        Err(error) => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))).into_response(),
     }
 }
 

@@ -43,6 +43,7 @@ import { TaskMentionHost } from "./TaskMentionHost";
 import { TurnTaskHeaders } from "./TurnTaskHeader";
 import { AppMessageCard } from "./AppMessageCard";
 import { CitationSources } from "./CitationSources";
+import { speakText } from "../lib/ttsPlayer";
 import {
   MessageActions,
   ProcessPreviewProvider,
@@ -108,6 +109,7 @@ export const AssistantView = memo(function AssistantView({
   apps,
   onRevealProcess,
   sessionTasks,
+  autoSpeak,
 }: {
   entry: AssistantEntry;
   now: number;
@@ -123,6 +125,8 @@ export const AssistantView = memo(function AssistantView({
   onRevealProcess?: (entry: AssistantEntry) => Promise<void>;
   /** Conversation-wide task cards so later replies can still chip `任务 #id`. */
   sessionTasks?: readonly TaskCard[];
+  /** Speak the settled reply with on-device TTS. */
+  autoSpeak?: boolean;
 }) {
   const { t } = useLocale();
   const policy = usePresentationPolicy();
@@ -324,13 +328,33 @@ export const AssistantView = memo(function AssistantView({
       setProcessOpen(false);
     } else if (wasLive.current) {
       setProcessOpen(false);
+      if (
+        autoSpeak &&
+        !aborted &&
+        !interrupted &&
+        !failed &&
+        copyText.trim()
+      ) {
+        void speakText(stripCitationLinks(copyText), entry.id);
+      }
     } else if (policy.collapseTiming === "completion") {
       setProcessOpen(false);
     } else {
       setProcessOpen(Boolean(latest));
     }
     wasLive.current = live;
-  }, [latest, live, policy.foldCompletedTurns, policy.collapseTiming]);
+  }, [
+    latest,
+    live,
+    policy.foldCompletedTurns,
+    policy.collapseTiming,
+    autoSpeak,
+    aborted,
+    interrupted,
+    failed,
+    copyText,
+    entry.id,
+  ]);
 
   const processSeqKey = (entry.processSeqs ?? []).join(",");
   const entryRef = useRef(entry);

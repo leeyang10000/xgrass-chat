@@ -14,10 +14,11 @@
 .modal {
   display: flex;
   flex-direction: column;
-  width: min(var(--dialog-width, 52rem), 100%);
-  min-height: min(var(--dialog-min-height, 28rem), 100%);
+  width: min(var(--dialog-width, 70vw), 100%);
+  height: min(var(--dialog-height, 78dvh), 100%);
+  min-height: min(var(--dialog-height, 78dvh), 100%);
   max-height: min(
-    var(--dialog-max-height, 40rem),
+    var(--dialog-height, 78dvh),
     calc(100dvh - 2 * var(--overlay-gutter, 16px))
   );
   overflow: hidden;

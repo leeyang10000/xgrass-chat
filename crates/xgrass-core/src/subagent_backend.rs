@@ -889,9 +889,11 @@ impl SubAgentRuntime {
                 } else {
                     (
                         false,
-                        Some(status.reason.unwrap_or_else(|| {
-                            format!("desktop control is {}", status.state)
-                        })),
+                        Some(
+                            status
+                                .reason
+                                .unwrap_or_else(|| format!("desktop control is {}", status.state)),
+                        ),
                         allow_system_input,
                     )
                 }
@@ -2661,10 +2663,8 @@ where
 /// Capability family of one tool name, for the "AI is controlling your
 /// computer" indicator. `load_tools` is plumbing, not an action.
 fn capability_of(name: &str) -> Option<&'static str> {
-    if matches!(
-        name,
-        "cua_get_api_reference" | "cua_run_code" | "cua_reset"
-    ) || (name.starts_with("mcp__cua-driver__") && !name.ends_with("__load_tools"))
+    if matches!(name, "cua_get_api_reference" | "cua_run_code" | "cua_reset")
+        || (name.starts_with("mcp__cua-driver__") && !name.ends_with("__load_tools"))
     {
         Some("cua")
     } else if name.starts_with("mcp__app-browser-") && !name.ends_with("__load_tools") {

@@ -3,10 +3,13 @@ import test from "node:test";
 import {
   ASR_SAMPLE_RATE,
   clipToMaxSeconds,
+  commitDictationUtterances,
+  composerActionSeats,
   dictationFailureReason,
   encodePcmF32LeBase64,
   isDictationMicDenied,
   isDictationNeedModel,
+  mergeDictationPartial,
   mergeFloat32,
   prepareHostAsrPcm,
   resampleLinear,
@@ -36,4 +39,57 @@ test("dictation failure reason prefers DOMException names", () => {
   assert.equal(isDictationMicDenied("failed to open microphone: Permission denied"), true);
   assert.equal(isDictationNeedModel("onnx host is not attached"), true);
   assert.equal(isDictationNeedModel("empty recording"), false);
+  const harness = new Error("no SenseVoice ASR session is loaded");
+  harness.name = "HarnessError";
+  assert.equal(dictationFailureReason(harness), "no SenseVoice ASR session is loaded");
+  assert.equal(isDictationNeedModel(dictationFailureReason(harness)), true);
+});
+
+test("dictation partial overlay is replaced then committed", () => {
+  const first = mergeDictationPartial("", "", "你好");
+  assert.equal(first.value, "你好");
+  assert.equal(first.tail, "你好");
+  const second = mergeDictationPartial(first.value, first.tail, "你好世界");
+  assert.equal(second.value, "你好世界");
+  const committed = commitDictationUtterances(second.value, second.tail, ["你好世界"]);
+  assert.equal(committed.value, "你好世界");
+  assert.equal(committed.tail, "");
+  const latin = mergeDictationPartial("Say", "", "hello");
+  assert.equal(latin.value, "Say hello");
+});
+
+test("composer keeps stop-dictation in the send seat until listening ends", () => {
+  const idleEmpty = composerActionSeats({
+    listening: false,
+    transcribing: false,
+    running: false,
+    canSend: false,
+  });
+  assert.equal(idleEmpty.showMic, true);
+  assert.equal(idleEmpty.showSend, false);
+  const idleDraft = composerActionSeats({
+    listening: false,
+    transcribing: false,
+    running: false,
+    canSend: true,
+  });
+  assert.equal(idleDraft.showMic, false);
+  assert.equal(idleDraft.showSend, true);
+  const dictatingDraft = composerActionSeats({
+    listening: true,
+    transcribing: false,
+    running: false,
+    canSend: true,
+  });
+  assert.equal(dictatingDraft.showMic, true);
+  assert.equal(dictatingDraft.showSend, false);
+  assert.equal(dictatingDraft.micPrimary, true);
+  const flushing = composerActionSeats({
+    listening: false,
+    transcribing: true,
+    running: false,
+    canSend: true,
+  });
+  assert.equal(flushing.showSend, false);
+  assert.equal(flushing.showMic, true);
 });

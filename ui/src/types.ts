@@ -242,6 +242,8 @@ export interface SettingsView {
   linkOpen?: string | null;
   /** On-device mili-tts voice: `suqing`, `linxi`, or `luchuan`. */
   ttsVoice?: string | null;
+  /** Speak assistant replies with on-device TTS when a turn finishes. */
+  autoTts?: boolean;
   /** Lift local thinking length/time caps; absent means true. Repetition still stops. */
   allowUnlimitedThinking?: boolean;
   /** Chat-model context ceiling in K tokens; the effective window is the smaller of this and the model's. */
@@ -451,6 +453,7 @@ export interface AppearanceInput {
   previewMode?: string;
   linkOpen?: string;
   appSplitRatio?: number;
+  autoTts?: boolean;
 }
 
 /** A picked file travelling to the backend (bytes as base64, or a local video path). */

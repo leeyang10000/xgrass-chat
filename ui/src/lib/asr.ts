@@ -4,11 +4,16 @@ export const ASR_SAMPLE_RATE = 16_000;
 export const ASR_MAX_SECONDS = 60;
 /** Ignore a second mic click for this long; WKWebView often synthesizes one. */
 export const ASR_LISTEN_ARM_MS = 600;
+/** Drain OS PCM and run Silero VAD this often while the mic is open. */
+export const ASR_STREAM_MS = 200;
 
 export function dictationFailureReason(error: unknown): string {
   if (error instanceof DOMException && error.name) return error.name;
-  if (error instanceof Error && error.name && error.name !== "Error") return error.name;
-  if (error instanceof Error && error.message) return error.message;
+  if (error instanceof Error) {
+    const message = error.message.trim();
+    if (message) return message;
+    if (error.name && error.name !== "Error") return error.name;
+  }
   const text = String(error ?? "").trim();
   return text || "unknown";
 }
@@ -19,6 +24,63 @@ export function isDictationMicDenied(reason: string): boolean {
 
 export function isDictationNeedModel(reason: string): boolean {
   return /not loaded|no SenseVoice|onnx host is not attached/i.test(reason);
+}
+
+/** Join dictated text to what is already written, spacing Latin words only. */
+export function appendDictation(base: string, text: string): string {
+  if (!base) return text;
+  if (!text) return base;
+  if (/\s$/.test(base)) return base + text;
+  if (/[A-Za-z0-9]$/.test(base) && /^[A-Za-z0-9]/.test(text)) return `${base} ${text}`;
+  return base + text;
+}
+
+export function stripDictationPartial(value: string, tail: string): string {
+  if (!tail) return value;
+  if (value.endsWith(tail)) return value.slice(0, value.length - tail.length);
+  return value;
+}
+
+export function mergeDictationPartial(
+  value: string,
+  tail: string,
+  partial: string,
+): { value: string; tail: string } {
+  const base = stripDictationPartial(value, tail);
+  const text = partial.trim();
+  if (!text) return { value: base, tail: "" };
+  const next = appendDictation(base, text);
+  return { value: next, tail: next.slice(base.length) };
+}
+
+/** Right-side composer seats while dictation is live vs idle/send. */
+export function composerActionSeats(input: {
+  listening: boolean;
+  transcribing: boolean;
+  running: boolean;
+  canSend: boolean;
+}): { dictating: boolean; showMic: boolean; showSend: boolean; micPrimary: boolean } {
+  const dictating = input.listening || input.transcribing;
+  return {
+    dictating,
+    showMic: dictating || !input.canSend || input.running,
+    showSend: !dictating && (input.canSend || input.running),
+    micPrimary: dictating || (!input.running && !input.canSend),
+  };
+}
+
+export function commitDictationUtterances(
+  value: string,
+  tail: string,
+  utterances: string[],
+): { value: string; tail: string } {
+  let current = stripDictationPartial(value, tail);
+  for (const raw of utterances) {
+    const text = raw.trim();
+    if (!text) continue;
+    current = appendDictation(current, text);
+  }
+  return { value: current, tail: "" };
 }
 
 export function mergeFloat32(chunks: Float32Array[]): Float32Array {

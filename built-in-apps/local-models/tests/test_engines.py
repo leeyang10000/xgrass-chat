@@ -480,6 +480,7 @@ class EngineTests(unittest.TestCase):
                 {"role": "config", "path": "config.yaml"},
                 {"role": "other", "path": "am.mvn"},
                 {"role": "other", "path": "chn_jpn_yue_eng_ko_spectok.bpe.model"},
+                {"role": "vad", "path": "silero_vad.onnx"},
             ],
         )
         helpers.FakeProcess.instances = []
@@ -490,6 +491,7 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(snap["addresses"]["asr"], "http://127.0.0.1:9/api/asr")
         self.assertEqual(host.loaded_onnx["sv-small"]["family"], "sensevoice")
         self.assertTrue(host.loaded_onnx["sv-small"]["files"]["main"].endswith("model_quant.onnx"))
+        self.assertTrue(host.loaded_onnx["sv-small"]["files"]["vad"].endswith("silero_vad.onnx"))
         self.assertEqual(helpers.FakeProcess.instances, [])
         stopped = sup.stop_instance(snap["id"])
         self.assertEqual(stopped["status"], "stopped")

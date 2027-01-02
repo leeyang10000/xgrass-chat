@@ -1393,7 +1393,10 @@ fn parse_approval_request(body: &Value) -> Result<ParsedApprovalRequest, AppErro
 }
 
 impl CoreHostApi {
-    fn require_local_models_onnx(&self, key: &AppKey) -> Result<Arc<crate::onnx_host::OnnxHost>, AppError> {
+    fn require_local_models_onnx(
+        &self,
+        key: &AppKey,
+    ) -> Result<Arc<crate::onnx_host::OnnxHost>, AppError> {
         if key.id() != "local-models" || !self.manager.is_trusted_builtin_release(key) {
             return Err(AppError::new(
                 xgrass_app::codes::UNAUTHORIZED,
@@ -1412,7 +1415,10 @@ impl CoreHostApi {
             })
     }
 
-    fn require_local_models_tts(&self, key: &AppKey) -> Result<Arc<crate::tts_host::TtsHost>, AppError> {
+    fn require_local_models_tts(
+        &self,
+        key: &AppKey,
+    ) -> Result<Arc<crate::tts_host::TtsHost>, AppError> {
         if key.id() != "local-models" || !self.manager.is_trusted_builtin_release(key) {
             return Err(AppError::new(
                 xgrass_app::codes::UNAUTHORIZED,

@@ -26,12 +26,21 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(sensevoice["runtime"]["id"], "host-onnxruntime")
         self.assertEqual(sensevoice["start"]["runtime_id"], "host-onnxruntime")
         self.assertEqual(sensevoice["start"]["endpoint"], "/api/asr")
-        self.assertEqual(len(sensevoice["files"]), 5)
+        self.assertEqual(len(sensevoice["files"]), 6)
         self.assertEqual(sensevoice["files"][0]["path"], "model_quant.onnx")
         self.assertEqual(sensevoice["files"][0]["role"], "main")
         self.assertEqual(
             sensevoice["files"][0]["url"],
             download_url("modelscope", "iic/SenseVoiceSmall-onnx", "master", "model_quant.onnx"),
+        )
+        vad = sensevoice["files"][-1]
+        self.assertEqual(vad["role"], "vad")
+        self.assertEqual(vad["source"], "modelscope")
+        self.assertEqual(vad["repo"], "softsay/silero-vad-onnx")
+        self.assertEqual(vad["path"], "silero_vad.onnx")
+        self.assertEqual(
+            vad["url"],
+            download_url("modelscope", "softsay/silero-vad-onnx", "master", "silero_vad.onnx"),
         )
 
         mili = get_catalog_entry("mili-tts")

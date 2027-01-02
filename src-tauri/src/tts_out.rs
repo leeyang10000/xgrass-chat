@@ -94,7 +94,9 @@ impl TtsOut {
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 #[tauri::command]
@@ -227,7 +229,9 @@ fn play_until(
         }
         match wait_cmd(rx, Duration::from_millis(20)) {
             Ok(Cmd::Stop) => break,
-            Ok(Cmd::Finish { epoch: finish_epoch }) => {
+            Ok(Cmd::Finish {
+                epoch: finish_epoch,
+            }) => {
                 if finish_epoch == play_epoch {
                     live.finish();
                 }
@@ -372,66 +376,52 @@ fn start_output(bytes: Vec<u8>) -> Result<Live, String> {
     let finished = Arc::new(AtomicBool::new(false));
     let config: StreamConfig = supported.clone().into();
     let stream = match supported.sample_format() {
-        SampleFormat::F32 => {
-            build_output_stream(
-                &device,
-                &config,
-                consumer,
-                done.clone(),
-                finished.clone(),
-                channels,
-                |sample| sample,
-            )?
-        }
-        SampleFormat::I16 => {
-            build_output_stream(
-                &device,
-                &config,
-                consumer,
-                done.clone(),
-                finished.clone(),
-                channels,
-                |sample| (sample.clamp(-1.0, 1.0) * i16::MAX as f32).round() as i16,
-            )?
-        }
-        SampleFormat::I32 => {
-            build_output_stream(
-                &device,
-                &config,
-                consumer,
-                done.clone(),
-                finished.clone(),
-                channels,
-                |sample| (sample.clamp(-1.0, 1.0) * i32::MAX as f32).round() as i32,
-            )?
-        }
-        SampleFormat::U16 => {
-            build_output_stream(
-                &device,
-                &config,
-                consumer,
-                done.clone(),
-                finished.clone(),
-                channels,
-                |sample| ((sample.clamp(-1.0, 1.0) + 1.0) * 32767.5).round() as u16,
-            )?
-        }
-        SampleFormat::F64 => {
-            build_output_stream(
-                &device,
-                &config,
-                consumer,
-                done.clone(),
-                finished.clone(),
-                channels,
-                |sample| f64::from(sample),
-            )?
-        }
-        other => {
-            return Err(format!(
-                "unsupported audio output sample format: {other:?}"
-            ))
-        }
+        SampleFormat::F32 => build_output_stream(
+            &device,
+            &config,
+            consumer,
+            done.clone(),
+            finished.clone(),
+            channels,
+            |sample| sample,
+        )?,
+        SampleFormat::I16 => build_output_stream(
+            &device,
+            &config,
+            consumer,
+            done.clone(),
+            finished.clone(),
+            channels,
+            |sample| (sample.clamp(-1.0, 1.0) * i16::MAX as f32).round() as i16,
+        )?,
+        SampleFormat::I32 => build_output_stream(
+            &device,
+            &config,
+            consumer,
+            done.clone(),
+            finished.clone(),
+            channels,
+            |sample| (sample.clamp(-1.0, 1.0) * i32::MAX as f32).round() as i32,
+        )?,
+        SampleFormat::U16 => build_output_stream(
+            &device,
+            &config,
+            consumer,
+            done.clone(),
+            finished.clone(),
+            channels,
+            |sample| ((sample.clamp(-1.0, 1.0) + 1.0) * 32767.5).round() as u16,
+        )?,
+        SampleFormat::F64 => build_output_stream(
+            &device,
+            &config,
+            consumer,
+            done.clone(),
+            finished.clone(),
+            channels,
+            |sample| f64::from(sample),
+        )?,
+        other => return Err(format!("unsupported audio output sample format: {other:?}")),
     };
     stream
         .play()
@@ -462,14 +452,7 @@ where
         .build_output_stream(
             config,
             move |data: &mut [T], _| {
-                write_from_ring(
-                    data,
-                    channels,
-                    &mut consumer,
-                    &done,
-                    &finished,
-                    &convert,
-                );
+                write_from_ring(data, channels, &mut consumer, &done, &finished, &convert);
             },
             |error| eprintln!("tts output stream error: {error}"),
             None,
@@ -659,7 +642,9 @@ mod tests {
         let done = AtomicBool::new(false);
         let finished = AtomicBool::new(true);
         let mut out = [0.0f32; 6];
-        write_from_ring(&mut out, 2, &mut consumer, &done, &finished, |sample| sample);
+        write_from_ring(&mut out, 2, &mut consumer, &done, &finished, |sample| {
+            sample
+        });
         assert_eq!(out, [0.5, 0.5, -0.5, -0.5, 1.0, 1.0]);
         assert!(done.load(Ordering::Relaxed));
     }
@@ -670,11 +655,15 @@ mod tests {
         let done = AtomicBool::new(false);
         let finished = AtomicBool::new(false);
         let mut out = [1.0f32; 2];
-        write_from_ring(&mut out, 1, &mut consumer, &done, &finished, |sample| sample);
+        write_from_ring(&mut out, 1, &mut consumer, &done, &finished, |sample| {
+            sample
+        });
         assert_eq!(out, [0.0, 0.0]);
         assert!(!done.load(Ordering::Relaxed));
         finished.store(true, Ordering::Relaxed);
-        write_from_ring(&mut out, 1, &mut consumer, &done, &finished, |sample| sample);
+        write_from_ring(&mut out, 1, &mut consumer, &done, &finished, |sample| {
+            sample
+        });
         assert!(done.load(Ordering::Relaxed));
     }
 }

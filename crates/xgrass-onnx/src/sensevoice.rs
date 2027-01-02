@@ -3,13 +3,15 @@
 use std::path::Path;
 use std::sync::Mutex;
 
+use ort::session::builder::SessionBuilder;
 use ort::session::Session;
 use ort::value::Tensor;
 
 use crate::audio::{decode_wav, resample_linear};
-use crate::decode::{ctc_greedy_decode, tokens_to_text};
+use crate::decode::{ctc_greedy_decode, tokens_to_text, unpack_ctc_logits};
 use crate::fbank::compute_fbank;
 use crate::frontend::{apply_cmvn, apply_lfr, load_cmvn, Cmvn};
+use crate::vad::SileroVad;
 use crate::{MAX_AUDIO_SECS, TARGET_SAMPLE_RATE};
 
 const LFR_M: usize = 7;
@@ -20,12 +22,14 @@ pub struct SenseVoiceFiles {
     pub main: std::path::PathBuf,
     pub tokens: std::path::PathBuf,
     pub cmvn: std::path::PathBuf,
+    pub vad: std::path::PathBuf,
     pub config: Option<std::path::PathBuf>,
     pub bpe: Option<std::path::PathBuf>,
 }
 
 pub struct SenseVoiceModel {
     session: Mutex<Session>,
+    vad: SileroVad,
     tokens: Vec<String>,
     cmvn: Cmvn,
     lfr_m: usize,
@@ -42,6 +46,7 @@ impl SenseVoiceModel {
             ("main", files.main.as_path()),
             ("tokens", files.tokens.as_path()),
             ("cmvn", files.cmvn.as_path()),
+            ("vad", files.vad.as_path()),
         ] {
             if !path.is_file() {
                 return Err(format!("{label} file is missing: {}", path.display()));
@@ -63,16 +68,15 @@ impl SenseVoiceModel {
             .map_err(|error| format!("read am.mvn: {error}"))?;
         let cmvn = load_cmvn(&cmvn_text)?;
         let tokens = load_tokens(&files.tokens)?;
-        let session = Session::builder()
-            .map_err(|error| format!("onnx session builder: {error}"))?
-            .with_intra_threads(2)
-            .map_err(|error| format!("onnx intra threads: {error}"))?
-            .commit_from_file(&files.main)
-            .map_err(|error| format!("load onnx graph: {error}"))?;
-        let names: Vec<String> = session.inputs.iter().map(|input| input.name.clone()).collect();
-        let speech_name = pick_name(&names, &["speech", "feats", "x"]).unwrap_or_else(|| {
-            names.first().cloned().unwrap_or_else(|| "speech".into())
-        });
+        let session = load_onnx_session(&files.main)?;
+        let vad = SileroVad::load(&files.vad)?;
+        let names: Vec<String> = session
+            .inputs
+            .iter()
+            .map(|input| input.name.clone())
+            .collect();
+        let speech_name = pick_name(&names, &["speech", "feats", "x"])
+            .unwrap_or_else(|| names.first().cloned().unwrap_or_else(|| "speech".into()));
         let lengths_name = pick_name(&names, &["length", "speech_lengths", "x_length"])
             .unwrap_or_else(|| "speech_lengths".into());
         let language_name =
@@ -82,11 +86,13 @@ impl SenseVoiceModel {
         tracing::info!(
             graph = %files.main.display(),
             inputs = ?names,
+            backend = crate::preferred_backend(),
             "loaded SenseVoice ONNX session"
         );
         let _ = files.bpe.as_ref();
         Ok(Self {
             session: Mutex::new(session),
+            vad,
             tokens,
             cmvn,
             lfr_m,
@@ -96,6 +102,10 @@ impl SenseVoiceModel {
             language_name,
             textnorm_name,
         })
+    }
+
+    pub fn vad(&self) -> &SileroVad {
+        &self.vad
     }
 
     pub fn transcribe(
@@ -152,13 +162,9 @@ impl SenseVoiceModel {
             }
             flat.extend_from_slice(row);
         }
-        let logits = self.forward(&flat, time, dim, language_id, textnorm_id)?;
-        let vocab = if time == 0 {
-            0
-        } else {
-            logits.len() / time
-        };
-        let ids = ctc_greedy_decode(&logits, time, vocab, BLANK_ID);
+        let (logits, logit_time, vocab) =
+            self.forward(&flat, time, dim, language_id, textnorm_id)?;
+        let ids = ctc_greedy_decode(&logits, logit_time, vocab, BLANK_ID);
         let text = tokens_to_text(&ids, &self.tokens);
         Ok(crate::Transcript {
             text,
@@ -174,7 +180,7 @@ impl SenseVoiceModel {
         dim: usize,
         language: i32,
         textnorm: i32,
-    ) -> Result<Vec<f32>, String> {
+    ) -> Result<(Vec<f32>, usize, usize), String> {
         let speech = Tensor::from_array(([1usize, time, dim], feats.to_vec()))
             .map_err(|error| format!("speech tensor: {error}"))?;
         let lengths = Tensor::from_array(([1usize], vec![time as i32]))
@@ -198,11 +204,48 @@ impl SenseVoiceModel {
         if outputs.len() == 0 {
             return Err("onnx session returned no outputs".into());
         }
-        let (_, data) = outputs[0]
+        let (shape, data) = outputs[0]
             .try_extract_tensor::<f32>()
             .map_err(|error| format!("read logits: {error}"))?;
-        Ok(data.to_vec())
+        tracing::debug!(
+            input_time = time,
+            logits_shape = ?shape,
+            vocab = self.tokens.len(),
+            "sensevoice logits"
+        );
+        unpack_ctc_logits(shape, data, self.tokens.len())
     }
+}
+
+fn load_onnx_session(path: &Path) -> Result<Session, String> {
+    let builder = Session::builder()
+        .map_err(|error| format!("onnx session builder: {error}"))?
+        .with_intra_threads(2)
+        .map_err(|error| format!("onnx intra threads: {error}"))?;
+    let builder = register_coreml(builder, path)?;
+    builder
+        .commit_from_file(path)
+        .map_err(|error| format!("load onnx graph: {error}"))
+}
+
+#[cfg(target_vendor = "apple")]
+fn register_coreml(builder: SessionBuilder, model: &Path) -> Result<SessionBuilder, String> {
+    use ort::execution_providers::coreml::{CoreMLComputeUnits, CoreMLExecutionProvider};
+
+    let mut ep = CoreMLExecutionProvider::default()
+        .with_compute_units(CoreMLComputeUnits::CPUAndNeuralEngine)
+        .with_subgraphs(true);
+    if let Some(parent) = model.parent() {
+        ep = ep.with_model_cache_dir(parent.join("coreml-cache").display().to_string());
+    }
+    builder
+        .with_execution_providers([ep.build()])
+        .map_err(|error| format!("onnx coreml ep: {error}"))
+}
+
+#[cfg(not(target_vendor = "apple"))]
+fn register_coreml(builder: SessionBuilder, _model: &Path) -> Result<SessionBuilder, String> {
+    Ok(builder)
 }
 
 pub fn audio_from_request(
@@ -320,5 +363,83 @@ pub fn normalize_text_norm(text_norm: Option<&str>) -> String {
     match text_norm.map(str::trim).filter(|v| !v.is_empty()) {
         Some(value) => value.to_ascii_lowercase(),
         None => "withitn".into(),
+    }
+}
+
+#[cfg(test)]
+mod live_tests {
+    use super::{SenseVoiceFiles, SenseVoiceModel};
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    fn installed_files() -> Option<SenseVoiceFiles> {
+        let home = std::env::var_os("HOME")?;
+        let dir = PathBuf::from(home)
+            .join(".xgrass-chat/apps/local-models/data/models/sensevoice-small-069b2afd73/files");
+        let main = ["model_quant.onnx", "model.onnx"]
+            .into_iter()
+            .map(|name| dir.join(name))
+            .find(|path| path.is_file())?;
+        let tokens = dir.join("tokens.json");
+        let cmvn = dir.join("am.mvn");
+        if !tokens.is_file() || !cmvn.is_file() {
+            return None;
+        }
+        let vad = ["src/silero_vad/data/silero_vad.onnx", "silero_vad.onnx"]
+            .into_iter()
+            .map(|name| dir.join(name))
+            .find(|path| path.is_file())?;
+        Some(SenseVoiceFiles {
+            main,
+            tokens,
+            cmvn,
+            vad,
+            config: Some(dir.join("config.yaml")).filter(|path| path.is_file()),
+            bpe: None,
+        })
+    }
+
+    #[test]
+    #[ignore]
+    fn transcribe_installed_sensevoice() {
+        let files = installed_files().expect("SenseVoice files should be installed");
+        let aiff = std::env::temp_dir().join("xgrass-sensevoice-live.aiff");
+        let wav = std::env::temp_dir().join("xgrass-sensevoice-live.wav");
+        let spoken = "hello world";
+        let say = Command::new("say")
+            .args(["-o", aiff.to_str().unwrap(), spoken])
+            .status()
+            .expect("say");
+        assert!(say.success(), "say failed");
+        let convert = Command::new("afconvert")
+            .args([
+                "-f",
+                "WAVE",
+                "-d",
+                "LEI16@16000",
+                aiff.to_str().unwrap(),
+                wav.to_str().unwrap(),
+            ])
+            .status()
+            .expect("afconvert");
+        assert!(convert.success(), "afconvert failed");
+        let bytes = std::fs::read(&wav).expect("read wav");
+        let (samples, rate) = crate::audio::decode_wav(&bytes).expect("decode wav");
+        let model = SenseVoiceModel::load(&files).expect("load SenseVoice");
+        let out = model
+            .transcribe(&samples, rate, "en", "withitn")
+            .expect("transcribe");
+        eprintln!(
+            "live asr text={:?} duration_ms={} samples={}",
+            out.text,
+            out.duration_ms,
+            samples.len()
+        );
+        assert!(
+            out.text.to_ascii_lowercase().contains("hello")
+                || out.text.to_ascii_lowercase().contains("world"),
+            "unexpected transcript: {:?}",
+            out.text
+        );
     }
 }

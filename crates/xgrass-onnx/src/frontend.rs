@@ -6,30 +6,57 @@ pub struct Cmvn {
     pub scale: Vec<f32>,
 }
 
-/// Load FunASR `am.mvn`: first `[...]` is AddShift, second is Rescale.
-pub fn load_cmvn(text: &str) -> Result<Cmvn, String> {
+fn parse_bracket_block(text: &str) -> Option<(Vec<f32>, usize)> {
+    let start = text.find('[')?;
+    let after = &text[start + 1..];
+    let end = after.find(']')?;
+    let values: Vec<f32> = after[..end]
+        .split_whitespace()
+        .filter_map(|token| token.parse::<f32>().ok())
+        .collect();
+    if values.is_empty() {
+        return None;
+    }
+    Some((values, start + 1 + end + 1))
+}
+
+fn vector_after_tag(text: &str, tag: &str) -> Option<Vec<f32>> {
+    let needle = format!("<{tag}>");
+    let start = text.find(&needle)?;
+    parse_bracket_block(&text[start + needle.len()..]).map(|(values, _)| values)
+}
+
+fn all_stat_blocks(text: &str) -> Vec<Vec<f32>> {
     let mut blocks = Vec::new();
     let mut rest = text;
-    while let Some(start) = rest.find('[') {
-        let after = &rest[start + 1..];
-        let Some(end) = after.find(']') else {
-            break;
-        };
-        let body = &after[..end];
-        let values: Vec<f32> = body
-            .split_whitespace()
-            .filter_map(|token| token.parse::<f32>().ok())
-            .collect();
-        if !values.is_empty() {
+    while let Some((values, consumed)) = parse_bracket_block(rest) {
+        if values.len() > 1 {
             blocks.push(values);
         }
-        rest = &after[end + 1..];
+        rest = &rest[consumed.min(rest.len())..];
     }
-    if blocks.len() < 2 {
-        return Err("am.mvn is missing AddShift/Rescale statistics".into());
-    }
-    let shift = blocks[0].clone();
-    let scale = blocks[1].clone();
+    blocks
+}
+
+/// Load FunASR `am.mvn`. Real files start with a Splice `[ 0 ]` then
+/// `<AddShift>` / `<Rescale>` vectors of equal width (560 for SenseVoice).
+pub fn load_cmvn(text: &str) -> Result<Cmvn, String> {
+    let tagged = match (
+        vector_after_tag(text, "AddShift"),
+        vector_after_tag(text, "Rescale"),
+    ) {
+        (Some(shift), Some(scale)) => Some((shift, scale)),
+        _ => None,
+    };
+    let (shift, scale) = if let Some(pair) = tagged {
+        pair
+    } else {
+        let blocks = all_stat_blocks(text);
+        if blocks.len() < 2 {
+            return Err("am.mvn is missing AddShift/Rescale statistics".into());
+        }
+        (blocks[0].clone(), blocks[1].clone())
+    };
     if shift.len() != scale.len() {
         return Err("am.mvn shift and scale dimensions do not match".into());
     }
@@ -116,6 +143,23 @@ mod tests {
         let mut frames = vec![vec![1.0, 1.0]];
         apply_cmvn(&mut frames, &cmvn);
         assert!((frames[0][0] - (-0.5) * 2.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn cmvn_skips_splice_and_reads_addshift_rescale() {
+        let text = r#"
+<Nnet>
+<Splice> 2 2
+[ 0 ]
+<AddShift> 2 2
+<LearnRateCoef> 0 [ -1.5 0.5 ]
+<Rescale> 2 2
+<LearnRateCoef> 0 [ 2.0 0.5 ]
+</Nnet>
+"#;
+        let cmvn = load_cmvn(text).expect("parse");
+        assert_eq!(cmvn.shift, vec![-1.5, 0.5]);
+        assert_eq!(cmvn.scale, vec![2.0, 0.5]);
     }
 
     #[test]

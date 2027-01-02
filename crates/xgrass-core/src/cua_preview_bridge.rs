@@ -100,12 +100,7 @@ pub fn preview_clear_event(task_id: Option<i64>, reason: &str) -> Value {
     })
 }
 
-pub fn preview_pointer_event(
-    task_id: i64,
-    window_id: &str,
-    cursor: &Value,
-    rect: &Value,
-) -> Value {
+pub fn preview_pointer_event(task_id: i64, window_id: &str, cursor: &Value, rect: &Value) -> Value {
     json!({
         "event": "pointer",
         "taskId": task_id,
@@ -191,7 +186,10 @@ mod tests {
             "appName": "Notepad"
         });
         match parse_preview_jsonl(&target) {
-            Some(PreviewJsonl::Target { window_id, app_name }) => {
+            Some(PreviewJsonl::Target {
+                window_id,
+                app_name,
+            }) => {
                 assert_eq!(window_id, "99");
                 assert_eq!(app_name, "Notepad");
             }

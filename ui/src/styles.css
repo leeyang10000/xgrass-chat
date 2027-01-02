@@ -46,11 +46,12 @@
   --window-radius: 0px;
   --overlay-gutter: 16px;
   /* Shared frame for Settings, Apps Launchpad, and other `.dialog-card`s.
-     Hug content between min and max so sparse grids are not window-tall,
-     while empty/short states still look like a window. */
-  --dialog-width: 52rem;
-  --dialog-min-height: 28rem;
-  --dialog-max-height: 40rem;
+     Size tracks the xgrass window; tab switches do not resize the chrome.
+     Confirm cards override this and still hug their content. */
+  --dialog-width: 70vw;
+  --dialog-height: 78dvh;
+  --dialog-min-height: var(--dialog-height);
+  --dialog-max-height: var(--dialog-height);
   --dialog-mask: rgba(0, 0, 0, 0.55);
   --media-scrim: rgb(242 242 245 / 0.72);
   --chat-font-size: 15px;
@@ -721,9 +722,9 @@ html.dialog-open .topbar {
   justify-self: center;
   width: min(var(--dialog-width), 100%);
   max-width: 100%;
-  height: auto;
-  min-height: min(var(--dialog-min-height), 100%);
-  max-height: min(var(--dialog-max-height), 100%);
+  height: min(var(--dialog-height), 100%);
+  min-height: min(var(--dialog-height), 100%);
+  max-height: min(var(--dialog-height), 100%);
   overflow: hidden;
   border: 0.5px solid var(--border);
   border-radius: var(--radius);
@@ -10117,7 +10118,8 @@ button.attachment-preview-pdf-outline-item:focus-visible {
   .dialog-overlay {
     --overlay-gutter: 12px;
     --dialog-width: 100%;
-    --dialog-min-height: 22rem;
+    --dialog-height: 100%;
+    --dialog-min-height: 100%;
     --dialog-max-height: 100%;
   }
   .dialog-card {

@@ -47,8 +47,7 @@ async fn real_cua_runtime_exposes_three_tools_and_resets() {
     let workspace = root.join("workspace");
     std::fs::create_dir_all(&home).unwrap();
     std::fs::create_dir_all(&workspace).unwrap();
-    let deny: CuaConsentHandler =
-        Arc::new(|_| Box::pin(async { CuaConsentOutcome::Cancel }));
+    let deny: CuaConsentHandler = Arc::new(|_| Box::pin(async { CuaConsentOutcome::Cancel }));
     let client = CuaClient::connect(
         &node,
         &runtime.join("launch.mjs"),
@@ -61,7 +60,8 @@ async fn real_cua_runtime_exposes_three_tools_and_resets() {
     )
     .await
     .expect("connect CUA runtime");
-    let tools = validate_cua_tools(&client.list_tools().await.expect("tools/list")).expect("three tools");
+    let tools =
+        validate_cua_tools(&client.list_tools().await.expect("tools/list")).expect("three tools");
     let mut names: Vec<&str> = tools.iter().map(|tool| tool.name.as_str()).collect();
     names.sort_unstable();
     assert_eq!(
@@ -69,7 +69,11 @@ async fn real_cua_runtime_exposes_three_tools_and_resets() {
         vec!["cua_get_api_reference", "cua_reset", "cua_run_code"]
     );
     let reference = client.api_reference().await.expect("api reference");
-    assert!(reference.contains("cua.getApp"), "{}", &reference[..reference.len().min(200)]);
+    assert!(
+        reference.contains("cua.getApp"),
+        "{}",
+        &reference[..reference.len().min(200)]
+    );
     let _set = client
         .call_tool(
             "cua_run_code",
@@ -119,7 +123,10 @@ async fn real_cua_runtime_exposes_three_tools_and_resets() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(after_text.contains("undefined"), "{after_text}");
-    client.shutdown(Duration::from_secs(5)).await.expect("shutdown");
+    client
+        .shutdown(Duration::from_secs(5))
+        .await
+        .expect("shutdown");
     let _ = std::fs::remove_dir_all(&root);
 
     // Keep the server config type in the dependency graph for MCP regression

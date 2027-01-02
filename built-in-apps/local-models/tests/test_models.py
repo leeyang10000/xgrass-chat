@@ -462,6 +462,13 @@ class ModelPlanTests(unittest.TestCase):
                         "path": "chn_jpn_yue_eng_ko_spectok.bpe.model",
                         "role": "other",
                     },
+                    {
+                        "source": "modelscope",
+                        "repo": "softsay/silero-vad-onnx",
+                        "revision": "master",
+                        "path": "silero_vad.onnx",
+                        "role": "vad",
+                    },
                 ],
             }
         )

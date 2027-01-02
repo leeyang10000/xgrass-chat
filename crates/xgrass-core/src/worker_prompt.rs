@@ -131,7 +131,10 @@ pub(crate) fn worker_delivery_rules(tools: &[String]) -> String {
         || has_app
         || has_prefix(tools, "mcp__app-browser-browser__")
         || has_prefix(tools, "mcp__cua-driver__")
-        || has_any(tools, &["cua_get_api_reference", "cua_run_code", "cua_reset"]);
+        || has_any(
+            tools,
+            &["cua_get_api_reference", "cua_run_code", "cua_reset"],
+        );
 
     let mut rules = String::from(
         "Delivery rules:\n\
@@ -679,8 +682,7 @@ pub fn cua_capability_delta_on(
     }
     // Old transcripts that only mention `mcp__cua-driver__*` or the previous
     // desktop guidance are not evidence the new three tools were disclosed.
-    if logged_system.contains("cua_run_code") || logged_system.contains("cua_get_api_reference")
-    {
+    if logged_system.contains("cua_run_code") || logged_system.contains("cua_get_api_reference") {
         return None;
     }
     Some(

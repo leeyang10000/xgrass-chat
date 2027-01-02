@@ -13,7 +13,7 @@ from pathlib import Path
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 
-from downloads import DownloadManager
+from downloads import DownloadManager, classify_plan_files
 from engines import EngineSupervisor, check_port_available, validate_port
 from catalog import catalog_download_spec, load_catalog
 from models import (
@@ -69,9 +69,9 @@ WRITE_ACTIONS = {
     "engine_start",
     "engine_stop",
 }
-# App UI POST /v1/actions/{engine_start,engine_stop} already is an explicit
-# operator click; MCP tools still go through approval.request.
-UI_SKIP_APPROVAL = {"engine_start", "engine_stop"}
+# App UI POST /v1/actions/{name} is an explicit operator click; MCP tools still
+# go through approval.request.
+UI_SKIP_APPROVAL = set(WRITE_ACTIONS)
 
 
 class ApiError(Exception):
@@ -246,6 +246,7 @@ class Manager:
                         "mode": manifest.get("mode"),
                         "family": manifest.get("family"),
                         "task": manifest.get("task"),
+                        "catalog_id": manifest.get("catalog_id"),
                         "source": manifest.get("source"),
                         "repo": manifest.get("repo"),
                         "revision": manifest.get("revision"),
@@ -843,7 +844,7 @@ class Manager:
         return text[:4096]
 
     # Write API: runtime ---------------------------------------------------------
-    def runtime_install(self, args: dict) -> dict:
+    def runtime_install(self, args: dict, *, skip_approval: bool = False) -> dict:
         _check_fields(args, {"engine", "backend", "tag"}, {"variant", "request_id"}, "runtime_install")
         engine = args.get("engine")
         backend = args.get("backend")
@@ -892,6 +893,7 @@ class Manager:
                         resource_ids={"runtime_id": runtime_id},
                         digest_payload={"runtime_id": runtime_id, "identity": identity_hash},
                         completed_result={"runtime_id": runtime_id, "existing": True},
+                        skip_approval=skip_approval,
                     )
         except StoreError:
             pass
@@ -906,6 +908,7 @@ class Manager:
                 resource_ids={"runtime_id": runtime_id},
                 digest_payload={"runtime_id": runtime_id, "identity": identity_hash},
                 completed_result={"runtime_id": runtime_id, "download_id": active.id, "existing": True},
+                skip_approval=skip_approval,
             )
 
         def execute():
@@ -935,9 +938,10 @@ class Manager:
             resource_ids={"runtime_id": runtime_id},
             digest_payload={"runtime_id": runtime_id, "identity": identity_hash},
             execute=execute,
+            skip_approval=skip_approval,
         )
 
-    def runtime_delete(self, args: dict) -> dict:
+    def runtime_delete(self, args: dict, *, skip_approval: bool = False) -> dict:
         _check_fields(args, {"runtime_id"}, {"request_id"}, "runtime_delete")
         runtime_id = validate_id(args.get("runtime_id"), "runtime_id")
         generation = self.ensure_generation()
@@ -986,10 +990,11 @@ class Manager:
             resource_ids={"runtime_id": runtime_id},
             digest_payload={"runtime_id": runtime_id, "action": "delete"},
             execute=execute,
+            skip_approval=skip_approval,
         )
 
     # Write API: model -----------------------------------------------------------
-    def model_download(self, args: dict) -> dict:
+    def model_download(self, args: dict, *, skip_approval: bool = False) -> dict:
         catalog_id = args.get("catalog_id") if isinstance(args, dict) else None
         if catalog_id:
             _check_fields(args, {"catalog_id"}, {"request_id"}, "model_download")
@@ -1002,30 +1007,56 @@ class Manager:
             spec = {k: v for k, v in args.items() if k not in ("request_id", "catalog_id")}
         generation = self.ensure_generation()
         plan = plan_model_download(self.model_http, spec)
-        model_id = plan["model_id"]
         catalog_ref = catalog_id.strip() if isinstance(catalog_id, str) and catalog_id.strip() else None
+        existing_id = self._existing_model_for_plan(plan, catalog_ref)
+        if existing_id:
+            plan["model_id"] = existing_id
+            plan["manifest"]["id"] = existing_id
+        if catalog_ref:
+            plan["manifest"]["catalog_id"] = catalog_ref
+        model_id = plan["model_id"]
         resource_ids = {"model_id": model_id}
         if catalog_ref:
             resource_ids["catalog_id"] = catalog_ref
+        present, missing = classify_plan_files(self.store, model_id, plan)
         files_detail = []
-        for entry in plan["manifest"]["files"]:
-            files_detail.append(
-                f"{entry['role']}: {entry['repo']}@{entry['revision'][:12]} {entry['remote_path']} ({_fmt_bytes(entry['size'])})"
+        for entry in missing:
+            planned = next(
+                (item for item in plan["manifest"]["files"] if item.get("path") == entry.get("local_path")),
+                {},
             )
-        summary = f"Download model: {plan['name']} ({plan['engine']} / {plan['mode']})"
+            files_detail.append(
+                f"{entry.get('role')}: {planned.get('repo')}@{str(planned.get('revision') or '')[:12]} "
+                f"{planned.get('remote_path') or entry.get('local_path')} ({_fmt_bytes(entry.get('size'))})"
+            )
+        if present:
+            present_bytes = sum(int(item.get("size") or 0) for item in present)
+            files_detail.append(f"Already present: {len(present)} files ({_fmt_bytes(present_bytes)})")
+        missing_bytes = sum(int(item.get("size") or 0) for item in missing)
+        summary = (
+            f"Complete model files: {plan['name']} ({len(missing)} missing)"
+            if present and missing
+            else f"Download model: {plan['name']} ({plan['engine']} / {plan['mode']})"
+        )
         details = self._details_from_lines(
             [
                 f"Model: {model_id}",
                 f"Engine: {plan['engine']} / mode {plan['mode']}",
-                f"Total size: {_fmt_bytes(plan['total_bytes'])}",
+                f"Will download: {_fmt_bytes(missing_bytes)}" if missing else f"Total size: {_fmt_bytes(plan['total_bytes'])}",
                 *files_detail[:20],
             ]
         )
         try:
             manifest = self.store.read_model_manifest(model_id)
-            if manifest.get("identity_hash") == plan["identity_hash"] and any(
-                item["dir"] == model_id and item["status"] == "ready" for item in self.store.scan_models()
+            ready = any(item["dir"] == model_id and item["status"] == "ready" for item in self.store.scan_models())
+            if (
+                manifest.get("identity_hash") == plan["identity_hash"]
+                and ready
+                and not missing
             ):
+                if catalog_ref and manifest.get("catalog_id") != catalog_ref:
+                    manifest["catalog_id"] = catalog_ref
+                    self.store.write_model_manifest(model_id, manifest)
                 return self._create_operation(
                     "model_download",
                     args,
@@ -1035,6 +1066,7 @@ class Manager:
                     resource_ids=resource_ids,
                     digest_payload={"model_id": model_id, "identity": plan["identity_hash"]},
                     completed_result={"model_id": model_id, "existing": True},
+                    skip_approval=skip_approval,
                 )
         except StoreError:
             pass
@@ -1049,6 +1081,7 @@ class Manager:
                 resource_ids=resource_ids,
                 digest_payload={"model_id": model_id, "identity": plan["identity_hash"]},
                 completed_result={"model_id": model_id, "download_id": active.id, "existing": True},
+                skip_approval=skip_approval,
             )
         def execute():
             with self._lock:
@@ -1057,10 +1090,19 @@ class Manager:
                     return {"model_id": model_id, "download_id": active_task.id, "existing": True}
                 try:
                     manifest = self.store.read_model_manifest(model_id)
-                    if manifest.get("identity_hash") == plan["identity_hash"] and any(
+                    _present_now, missing_now = classify_plan_files(self.store, model_id, plan)
+                    ready = any(
                         item["dir"] == model_id and item["status"] == "ready"
                         for item in self.store.scan_models()
+                    )
+                    if (
+                        manifest.get("identity_hash") == plan["identity_hash"]
+                        and ready
+                        and not missing_now
                     ):
+                        if catalog_ref and manifest.get("catalog_id") != catalog_ref:
+                            manifest["catalog_id"] = catalog_ref
+                            self.store.write_model_manifest(model_id, manifest)
                         return {"model_id": model_id, "existing": True}
                 except StoreError:
                     pass
@@ -1076,6 +1118,7 @@ class Manager:
             resource_ids=resource_ids,
             digest_payload={"model_id": model_id, "identity": plan["identity_hash"]},
             execute=execute,
+            skip_approval=skip_approval,
         )
 
     def model_reveal(self, args: dict) -> dict:
@@ -1094,6 +1137,44 @@ class Manager:
             raise StoreError("SERVICE_FAILED", "managed directory is invalid") from exc
         self.open_path(resolved)
         return {"ok": True}
+
+    def _existing_model_for_plan(self, plan: dict, catalog_id: str | None) -> str | None:
+        planned_id = plan.get("model_id")
+        if planned_id:
+            try:
+                self.store.read_model_manifest(planned_id)
+                return planned_id
+            except StoreError:
+                pass
+        name = plan.get("name")
+        engine = plan.get("engine")
+        family = plan.get("family") or ""
+        best_id = None
+        best_count = -1
+        for scanned in self.store.scan_models():
+            manifest = scanned.get("manifest")
+            if not isinstance(manifest, dict):
+                continue
+            model_id = scanned["dir"]
+            if catalog_id and manifest.get("catalog_id") == catalog_id:
+                match = True
+            elif (
+                name
+                and manifest.get("name") == name
+                and manifest.get("engine") == engine
+                and (manifest.get("family") or "") == family
+            ):
+                match = True
+            else:
+                match = False
+            if not match:
+                continue
+            present, _missing = classify_plan_files(self.store, model_id, plan)
+            count = len(present)
+            if count > best_count:
+                best_count = count
+                best_id = model_id
+        return best_id
 
     def _remembered_tts_voice(self, model_id: str | None = None) -> str | None:
         prefs = self.store.read_prefs()
@@ -1154,7 +1235,7 @@ class Manager:
         self._remember_tts_voice(saved, model_id)
         return result
 
-    def model_delete(self, args: dict) -> dict:
+    def model_delete(self, args: dict, *, skip_approval: bool = False) -> dict:
         _check_fields(args, {"model_id"}, {"request_id"}, "model_delete")
         model_id = validate_id(args.get("model_id"), "model_id")
         generation = self.ensure_generation()
@@ -1189,10 +1270,11 @@ class Manager:
             resource_ids={"model_id": model_id},
             digest_payload={"model_id": model_id, "action": "delete"},
             execute=execute,
+            skip_approval=skip_approval,
         )
 
     # Write API: downloads -------------------------------------------------------
-    def download_cancel(self, args: dict) -> dict:
+    def download_cancel(self, args: dict, *, skip_approval: bool = False) -> dict:
         _check_fields(args, {"download_id"}, {"request_id"}, "download_cancel")
         download_id = args.get("download_id")
         if not isinstance(download_id, str) or not download_id:
@@ -1212,6 +1294,7 @@ class Manager:
                 resource_ids={"download_id": download_id},
                 digest_payload={"download_id": download_id, "action": "cancel"},
                 completed_result={"download_id": download_id, "cancelled": True, "existing": True},
+                skip_approval=skip_approval,
             )
         summary = f"Cancel download: {snapshot['name']}"
         details = self._details_from_lines(
@@ -1236,6 +1319,7 @@ class Manager:
             resource_ids={"download_id": download_id},
             digest_payload={"download_id": download_id, "action": "cancel"},
             execute=execute,
+            skip_approval=skip_approval,
         )
 
     # Write API: engines ---------------------------------------------------------
@@ -1290,6 +1374,8 @@ class Manager:
                     raise StoreError("MODEL_INCOMPATIBLE", "SenseVoice model needs tokens.json")
                 if "am.mvn" not in paths:
                     raise StoreError("MODEL_INCOMPATIBLE", "SenseVoice model needs am.mvn")
+                if roles.count("vad") != 1:
+                    raise StoreError("MODEL_INCOMPATIBLE", "SenseVoice model needs one Silero VAD ONNX file")
             if engine == "mili-tts":
                 if (manifest.get("family") or "") != "mili":
                     raise StoreError("MODEL_INCOMPATIBLE", "mili-tts requires family mili")
@@ -1370,6 +1456,7 @@ class Manager:
                 resource_ids={"instance_id": instance_id},
                 digest_payload={"instance_id": instance_id, "action": "stop"},
                 completed_result={"instance_id": instance_id, "status": snapshot["status"], "existing": True},
+                skip_approval=skip_approval,
             )
         summary = f"Stop engine instance: {snapshot['name']}"
         details = self._details_from_lines(

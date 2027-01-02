@@ -32,6 +32,8 @@ impl OnnxHost {
             "loaded": status.loaded,
             "modelId": status.model_id,
             "family": status.family,
+            "backend": status.backend,
+            "vad": status.vad,
             "sessions": status.sessions,
         })
     }
@@ -98,6 +100,47 @@ impl OnnxHost {
             "durationMs": result.duration_ms,
         }))
     }
+
+    pub async fn stream(&self, body: &Value) -> Result<Value, AppError> {
+        let wav = optional_bytes(body, "wavBase64")?;
+        let pcm = optional_pcm(body)?;
+        let sample_rate = body
+            .get("sampleRate")
+            .or_else(|| body.get("sample_rate"))
+            .and_then(Value::as_u64)
+            .map(|value| value as u32);
+        let language = body.get("language").and_then(Value::as_str);
+        let text_norm = body
+            .get("textNorm")
+            .or_else(|| body.get("text_norm"))
+            .and_then(Value::as_str);
+        let model_id = body
+            .get("modelId")
+            .or_else(|| body.get("model_id"))
+            .and_then(Value::as_str);
+        let reset = body.get("reset").and_then(Value::as_bool).unwrap_or(false);
+        let flush = body.get("flush").and_then(Value::as_bool).unwrap_or(false);
+        let mut engine = self.engine.lock().await;
+        let result = tokio::task::block_in_place(|| {
+            engine.stream_push(
+                wav.as_deref(),
+                pcm.as_deref(),
+                sample_rate,
+                language,
+                text_norm,
+                model_id,
+                reset,
+                flush,
+            )
+        })
+        .map_err(|error| AppError::new(codes::SERVICE_FAILED, error))?;
+        Ok(json!({
+            "utterances": result.utterances,
+            "partial": result.partial,
+            "speaking": result.speaking,
+            "language": result.language,
+        }))
+    }
 }
 
 impl Default for OnnxHost {
@@ -154,6 +197,7 @@ fn parse_load_spec(data_dir: &Path, body: &Value) -> Result<LoadSpec, AppError> 
         main: required("main")?,
         tokens: required("tokens")?,
         cmvn: required("cmvn")?,
+        vad: required("vad")?,
         config: optional("config")?,
         bpe: optional("bpe")?,
     })
@@ -200,7 +244,12 @@ fn optional_bytes(body: &Value, field: &str) -> Result<Option<Vec<u8>>, AppError
     }
     base64::Engine::decode(&base64::engine::general_purpose::STANDARD, raw)
         .map(Some)
-        .map_err(|_| AppError::new(codes::INVALID_ARGUMENTS, format!("{field} is not valid base64")))
+        .map_err(|_| {
+            AppError::new(
+                codes::INVALID_ARGUMENTS,
+                format!("{field} is not valid base64"),
+            )
+        })
 }
 
 fn optional_pcm(body: &Value) -> Result<Option<Vec<f32>>, AppError> {

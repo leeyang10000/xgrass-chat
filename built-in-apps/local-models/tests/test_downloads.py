@@ -94,6 +94,24 @@ class DownloadTests(unittest.TestCase):
         scanned = {i["dir"]: i for i in self.store.scan_models()}
         self.assertEqual(scanned[plan["model_id"]]["status"], "ready")
 
+    def test_model_download_skips_files_already_installed(self):
+        content = {"keep.gguf": b"KEEP" * 40, "extra.gguf": b"NEW!" * 40}
+        plan = make_model_plan(self.web, content)
+        files_dir = self.store.model_files_dir(plan["model_id"])
+        files_dir.mkdir(parents=True, exist_ok=True)
+        (files_dir / "keep.gguf").write_bytes(content["keep.gguf"])
+        manager = DownloadManager(self.store, self.web.open)
+        task = manager.submit_model(plan)
+        result = manager.wait_for(task.id)
+        self.assertEqual(result["phase"], "completed", result)
+        fetched = [call["url"] for call in self.web.calls]
+        self.assertFalse(any(url.endswith("keep.gguf") for url in fetched), fetched)
+        self.assertTrue(any(url.endswith("extra.gguf") for url in fetched), fetched)
+        self.assertEqual((files_dir / "keep.gguf").read_bytes(), content["keep.gguf"])
+        self.assertEqual((files_dir / "extra.gguf").read_bytes(), content["extra.gguf"])
+        roles = {item["path"]: item["role"] for item in self.store.read_model_manifest(plan["model_id"])["files"]}
+        self.assertEqual(set(roles), {"keep.gguf", "extra.gguf"})
+
     def test_interrupted_download_resumes_with_range_206(self):
         payload = bytes(range(256)) * 4096  # 1 MiB, multiple chunks
         plan = make_model_plan(self.web, {"m.gguf": payload})

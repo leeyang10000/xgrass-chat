@@ -9,6 +9,9 @@ description = "Host ONNX Runtime session pool and SenseVoice-Small ASR frontend"
 [dependencies]
 ort = { version = "=2.0.0-rc.10", default-features = false, features = ["std", "download-binaries", "copy-dylibs"] }
 rustfft = "6"
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+ort = { version = "=2.0.0-rc.10", default-features = false, features = ["coreml"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

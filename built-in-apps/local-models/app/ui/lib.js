@@ -26,6 +26,7 @@
       "config.yaml": "config",
       "am.mvn": "other",
       "chn_jpn_yue_eng_ko_spectok.bpe.model": "other",
+      "silero_vad.onnx": "vad",
     },
   };
   var MILI_TTS_RECIPE = {
@@ -199,7 +200,7 @@
     var latest = latestDownloadForModel(downloads, model);
     return (
       ops.find(function (op) {
-        if (!op || op.status !== "pending_approval") return false;
+        if (!op || (op.status !== "pending_approval" && op.status !== "running")) return false;
         var ids = op.resource_ids || {};
         if (ids.model_id === model.id) return true;
         if (model.catalog_id && ids.catalog_id === model.catalog_id) return true;
@@ -333,6 +334,12 @@
     if (pending && pending.kind !== "engine_start" && pending.kind !== "engine_stop") {
       return { key: "waiting_approval", kind: "waiting", disabled: true };
     }
+    if (pending && pending.kind === "engine_start" && pending.status === "running") {
+      return { key: "starting", kind: "waiting", disabled: true };
+    }
+    if (pending && pending.kind === "engine_stop" && pending.status === "running") {
+      return { key: "stopping", kind: "waiting", disabled: true };
+    }
     var starting = active.find(function (item) {
       return item.status === "starting";
     });
@@ -393,6 +400,14 @@
       return { key: "download", kind: "catalog_download", catalogId: model.catalog_id, disabled: false };
     }
     if (model.status === "ready") {
+      if (model.catalog_id && catalogGaps(model).length) {
+        return {
+          key: "complete_download",
+          kind: "catalog_download",
+          catalogId: model.catalog_id,
+          disabled: false,
+        };
+      }
       if (compatibleRuntimes(model, ctx.runtimes).length === 0) {
         return { key: "install_runtime", kind: "install_runtime", engine: model.engine, disabled: false };
       }
@@ -600,6 +615,7 @@
   function sensevoiceRoleForPath(path) {
     var name = String(path || "").replace(/\\/g, "/").split("/").pop().toLowerCase();
     if (SENSEVOICE_RECIPE.files[name]) return SENSEVOICE_RECIPE.files[name];
+    if (name.indexOf("silero") !== -1 || name.indexOf("vad") !== -1) return "vad";
     if (name.endsWith(".onnx")) return "main";
     if (name.indexOf("token") !== -1) return "tokenizer";
     if (name.indexOf("config") !== -1) return "config";
@@ -641,6 +657,30 @@
       }
     });
     return { selected: selected, roles: roles };
+  }
+
+  function catalogFileKey(file) {
+    return String((file && (file.remote_path || file.path)) || "").replace(/\\/g, "/");
+  }
+
+  function catalogFileName(file) {
+    var path = catalogFileKey(file);
+    var parts = path.split("/");
+    return parts[parts.length - 1] || path;
+  }
+
+  function catalogGaps(model) {
+    var catalog = model && model.catalog;
+    if (!catalog || !catalog.files || !catalog.files.length) return [];
+    if (model.catalog_only || model.status === "available") return catalog.files.slice();
+    var have = {};
+    (model.files || []).forEach(function (file) {
+      have[catalogFileKey(file)] = true;
+      have[catalogFileName(file)] = true;
+    });
+    return catalog.files.filter(function (item) {
+      return !have[catalogFileKey(item)] && !have[catalogFileName(item)];
+    });
   }
 
   function catalogMatches(entry, model) {
@@ -793,6 +833,7 @@
     applySenseVoiceRecipe: applySenseVoiceRecipe,
     miliTtsRoleForPath: miliTtsRoleForPath,
     applyMiliTtsRecipe: applyMiliTtsRecipe,
+    catalogGaps: catalogGaps,
     catalogMatches: catalogMatches,
     catalogLabel: catalogLabel,
     catalogAsModel: catalogAsModel,

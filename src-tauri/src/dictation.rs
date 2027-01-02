@@ -3,7 +3,7 @@
 //! The webview never sees `getUserMedia` / MediaRecorder / Web Speech. CoreAudio,
 //! WASAPI, or ALSA feeds PCM in the GUI process (TCC / OS permission belongs
 //! here, not the sidecar). Stop returns little-endian f32 mono at 16 kHz for
-//! `POST /api/asr/transcribe`.
+//! `POST /api/asr/stream` (VAD-segmented) and `POST /api/asr/transcribe`.
 
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -26,8 +26,12 @@ enum Cmd {
 /// The cpal stream is `!Send` on macOS, so it stays on this worker thread.
 struct Session {
     cmd: Sender<Cmd>,
-    result: Receiver<Result<DictationClip, String>>,
+    result: Receiver<Result<(), String>>,
     join: JoinHandle<()>,
+    samples: Arc<Mutex<Vec<f32>>>,
+    cursor: Arc<Mutex<usize>>,
+    error: Arc<Mutex<Option<String>>>,
+    sample_rate: u32,
 }
 
 pub struct Dictation {
@@ -57,7 +61,9 @@ impl Default for Dictation {
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn push_mono(input: &[f32], channels: usize, dest: &Arc<Mutex<Vec<f32>>>, max_len: usize) {
@@ -241,26 +247,46 @@ fn start_live() -> Result<Live, String> {
     })
 }
 
-fn finish_clip(live: Live) -> Result<DictationClip, String> {
-    drop(live._stream);
-    if let Some(error) = lock(&live.error).clone() {
-        if lock(&live.samples).is_empty() {
+fn drain_clip(
+    samples: &Arc<Mutex<Vec<f32>>>,
+    cursor: &Arc<Mutex<usize>>,
+    error: &Arc<Mutex<Option<String>>>,
+    sample_rate: u32,
+    final_take: bool,
+) -> Result<DictationClip, String> {
+    if let Some(error) = lock(error).clone() {
+        if lock(samples).is_empty() {
             return Err(format!("failed to open microphone: {error}"));
         }
     }
-    let captured = lock(&live.samples).clone();
-    if captured.is_empty() {
-        return Err("empty recording".to_string());
+    let captured = lock(samples);
+    let mut offset = lock(cursor);
+    let start = (*offset).min(captured.len());
+    let slice = captured[start..].to_vec();
+    *offset = captured.len();
+    drop(offset);
+    drop(captured);
+    if slice.is_empty() {
+        if final_take && start == 0 {
+            return Err("empty recording".to_string());
+        }
+        return Ok(DictationClip {
+            pcm_base64: String::new(),
+            sample_rate: TARGET_SAMPLE_RATE,
+        });
     }
-    let clipped = clip_to_max_seconds(captured, live.sample_rate);
-    let samples = resample_linear(&clipped, live.sample_rate, TARGET_SAMPLE_RATE);
-    if samples.is_empty() {
-        return Err("empty recording".to_string());
-    }
+    let clipped = clip_to_max_seconds(slice, sample_rate);
+    let samples = resample_linear(&clipped, sample_rate, TARGET_SAMPLE_RATE);
     Ok(DictationClip {
         pcm_base64: encode_pcm_f32_le_base64(&samples),
         sample_rate: TARGET_SAMPLE_RATE,
     })
+}
+
+struct Ready {
+    samples: Arc<Mutex<Vec<f32>>>,
+    error: Arc<Mutex<Option<String>>>,
+    sample_rate: u32,
 }
 
 fn spawn_capture() -> Result<Session, String> {
@@ -272,7 +298,11 @@ fn spawn_capture() -> Result<Session, String> {
         .spawn(move || {
             let live = match start_live() {
                 Ok(live) => {
-                    let _ = ready_tx.send(Ok(()));
+                    let _ = ready_tx.send(Ok(Ready {
+                        samples: live.samples.clone(),
+                        error: live.error.clone(),
+                        sample_rate: live.sample_rate,
+                    }));
                     live
                 }
                 Err(error) => {
@@ -282,17 +312,22 @@ fn spawn_capture() -> Result<Session, String> {
             };
             match cmd_rx.recv() {
                 Ok(Cmd::Stop) | Err(_) => {
-                    let _ = result_tx.send(finish_clip(live));
+                    drop(live);
+                    let _ = result_tx.send(Ok(()));
                 }
                 Ok(Cmd::Cancel) => drop(live),
             }
         })
         .map_err(|err| format!("failed to start microphone: {err}"))?;
     match ready_rx.recv() {
-        Ok(Ok(())) => Ok(Session {
+        Ok(Ok(ready)) => Ok(Session {
             cmd: cmd_tx,
             result: result_rx,
             join,
+            samples: ready.samples,
+            cursor: Arc::new(Mutex::new(0)),
+            error: ready.error,
+            sample_rate: ready.sample_rate,
         }),
         Ok(Err(error)) => {
             let _ = join.join();
@@ -321,15 +356,36 @@ pub fn dictation_start(state: State<'_, Dictation>) -> Result<(), String> {
 }
 
 #[tauri::command]
+pub fn dictation_take(state: State<'_, Dictation>) -> Result<DictationClip, String> {
+    let session = lock(&state.session);
+    let session = session
+        .as_ref()
+        .ok_or_else(|| "no dictation session".to_string())?;
+    drain_clip(
+        &session.samples,
+        &session.cursor,
+        &session.error,
+        session.sample_rate,
+        false,
+    )
+}
+
+#[tauri::command]
 pub fn dictation_stop(state: State<'_, Dictation>) -> Result<DictationClip, String> {
     let session = take_session(&state).ok_or_else(|| "no dictation session".to_string())?;
     let _ = session.cmd.send(Cmd::Stop);
-    let clip = session
+    session
         .result
         .recv()
-        .map_err(|_| "no dictation session".to_string())?;
+        .map_err(|_| "no dictation session".to_string())??;
     let _ = session.join.join();
-    clip
+    drain_clip(
+        &session.samples,
+        &session.cursor,
+        &session.error,
+        session.sample_rate,
+        true,
+    )
 }
 
 #[tauri::command]
@@ -342,7 +398,9 @@ pub fn dictation_cancel(state: State<'_, Dictation>) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{clip_to_max_seconds, encode_pcm_f32_le_base64, resample_linear, TARGET_SAMPLE_RATE};
+    use super::{
+        clip_to_max_seconds, encode_pcm_f32_le_base64, resample_linear, TARGET_SAMPLE_RATE,
+    };
 
     #[test]
     fn mixes_interleaved_stereo_to_mono() {

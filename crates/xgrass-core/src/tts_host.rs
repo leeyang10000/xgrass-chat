@@ -272,15 +272,12 @@ impl TtsHost {
                 format!("text exceeds {MAX_TEXT_CHARS} characters"),
             ));
         }
-        let voice = body.get("voice").and_then(Value::as_str).map(str::to_string);
-        let play = body
-            .get("play")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
-        let stream = body
-            .get("stream")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        let voice = body
+            .get("voice")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let play = body.get("play").and_then(Value::as_bool).unwrap_or(true);
+        let stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
         if !self.engine.lock().await.status().loaded {
             return Err(AppError::new(
                 codes::SERVICE_FAILED,
@@ -346,7 +343,11 @@ impl TtsHost {
         let engine = self.engine.lock().await;
         let speech = tokio::task::block_in_place(|| -> Result<Speech, String> {
             let pcm = engine.synthesize_prepared(&utterance, index)?;
-            Ok(speech_from_pcm(&pcm, utterance.sample_rate, utterance.voice.clone()))
+            Ok(speech_from_pcm(
+                &pcm,
+                utterance.sample_rate,
+                utterance.voice.clone(),
+            ))
         })
         .map_err(|error| AppError::new(codes::SERVICE_FAILED, error))?;
         drop(engine);
@@ -583,9 +584,9 @@ impl Tool for TtsEnsureTool {
     async fn execute(&self, _ctx: &ToolContext, _args: Value) -> ToolOutcome {
         let name = format!("mcp__{}__ensure", self.server);
         match self.tts_host.ensure().await {
-            Ok(value) => ToolOutcome::success(
-                serde_json::to_string_pretty(&value).unwrap_or_default(),
-            ),
+            Ok(value) => {
+                ToolOutcome::success(serde_json::to_string_pretty(&value).unwrap_or_default())
+            }
             Err(error) => ToolOutcome::failure(&name, error.code, error.message),
         }
     }

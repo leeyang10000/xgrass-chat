@@ -51,6 +51,32 @@ class Cancelled(Exception):
     pass
 
 
+def model_file_present(files_dir: Path, local_path: str, size: int | None) -> bool:
+    """True when the installed file exists and matches the planned size (if known)."""
+    try:
+        target = safe_join(files_dir, local_path, "model file")
+    except StoreError:
+        return False
+    if not target.is_file():
+        return False
+    if isinstance(size, int) and size >= 0 and target.stat().st_size != size:
+        return False
+    return True
+
+
+def classify_plan_files(store: AppStore, model_id: str, plan: dict) -> tuple[list[dict], list[dict]]:
+    """Split a download plan into files already on disk vs files still needed."""
+    files_dir = store.model_files_dir(model_id)
+    present: list[dict] = []
+    missing: list[dict] = []
+    for entry in plan.get("files") or []:
+        if model_file_present(files_dir, entry.get("local_path") or "", entry.get("size")):
+            present.append(entry)
+        else:
+            missing.append(entry)
+    return present, missing
+
+
 class ManifestError(StoreError):
     pass
 
@@ -588,11 +614,17 @@ class DownloadManager:
             parts = work / "parts"
             files_dir = self.store.model_files_dir(model_id)
             model_dir.mkdir(parents=True, exist_ok=True)
-            needed = int(plan["total_bytes"] * 1.05) + 16 * 1024 * 1024
+            _present, missing = classify_plan_files(self.store, model_id, plan)
+            fetch_bytes = sum(int(entry.get("size") or 0) for entry in missing)
+            needed = int(fetch_bytes * 1.05) + 16 * 1024 * 1024
             free = self.store.disk_free(self.store.root)
-            if free and free < needed:
+            if missing and free and free < needed:
                 raise ManifestError("DOWNLOAD_FAILED", "not enough free disk space for this model")
-            self._update(task, phase="downloading")
+            self._update(
+                task,
+                phase="downloading",
+                total_bytes=fetch_bytes if missing else (plan.get("total_bytes") or 0),
+            )
             downloaded: list[dict] = []
             completed_base = 0
             for index, entry in enumerate(plan["files"]):
@@ -600,6 +632,26 @@ class DownloadManager:
                     raise Cancelled()
                 expected_size = entry["size"] if entry.get("size") else None
                 expected_sha = entry.get("sha256")
+                planned = next(
+                    (item for item in plan["manifest"]["files"] if item.get("path") == entry["local_path"]),
+                    {},
+                )
+                if model_file_present(files_dir, entry["local_path"], expected_size):
+                    target = safe_join(files_dir, entry["local_path"], "model file")
+                    downloaded.append(
+                        {
+                            "index": index,
+                            "part": None,
+                            "reuse": True,
+                            "local_path": entry["local_path"],
+                            "sha256": planned.get("sha256") or expected_sha,
+                            "size": target.stat().st_size,
+                            "verification": planned.get("verification")
+                            or ("sha256" if expected_sha else "local_only"),
+                            "role": entry["role"],
+                        }
+                    )
+                    continue
                 part_path = parts / f"{index:03d}.part"
                 meta_path = parts / f"{index:03d}.part.json"
                 digest = self._download_one(
@@ -615,6 +667,7 @@ class DownloadManager:
                     {
                         "index": index,
                         "part": part_path,
+                        "reuse": False,
                         "local_path": entry["local_path"],
                         "sha256": digest,
                         "size": part_path.stat().st_size,
@@ -637,9 +690,10 @@ class DownloadManager:
                     raise Cancelled()
                 target = safe_join(files_dir, item["local_path"], "model file")
                 target.parent.mkdir(parents=True, exist_ok=True)
-                if target.exists():
-                    target.unlink()
-                os.replace(item["part"], target)
+                if not item.get("reuse"):
+                    if target.exists():
+                        target.unlink()
+                    os.replace(item["part"], target)
                 manifest_files.append(
                     {
                         "role": item["role"],

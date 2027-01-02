@@ -238,6 +238,11 @@ export async function dictationStart(): Promise<void> {
   await invoke("dictation_start");
 }
 
+export async function dictationTake(): Promise<DictationClip> {
+  requireTauri();
+  return invoke<DictationClip>("dictation_take");
+}
+
 export async function dictationStop(): Promise<DictationClip> {
   requireTauri();
   return invoke<DictationClip>("dictation_stop");

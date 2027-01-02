@@ -135,8 +135,10 @@
       "mode.image": "Image generation",
       "action.download": "Download",
       "action.downloadModel": "Download model",
+      "action.completeDownload": "Download missing files",
       "action.installRuntime": "Install runtime",
       "action.start": "Start",
+      "action.starting": "Starting…",
       "action.stop": "Stop",
       "action.cancelDownload": "Cancel download",
       "action.waitingApproval": "Waiting for approval",
@@ -262,10 +264,10 @@
       "download.catalogs": "Supported presets",
       "download.catalogsHint": "Files, runtime and start command are defined in the model catalog. Approval happens in the chat card.",
       "download.catalogAction": "Download {name}",
-      "runtimes.builtin": "Built-in host runtimes: ONNX Runtime for SenseVoice ASR and mili-tts for speech. No ZIP install.",
+      "runtimes.builtin": "Built-in host runtimes: ONNX Runtime for SenseVoice ASR (CoreML on Apple) and mili-tts for speech. No ZIP install.",
       "runtimes.builtinNameOnnx": "Built-in ONNX Runtime",
       "runtimes.builtinNameMili": "Built-in mili-tts",
-      "start.hostAsr": "This engine loads into the host. Chat microphone uses GET/POST /api/asr on this harness (no child port).",
+      "start.hostAsr": "This engine loads into the host, including Silero VAD. Chat microphone streams GET/POST /api/asr on this harness (no child port).",
       "start.hostTts": "This engine loads into the host. Chat Speak uses GET/POST /api/tts on this harness (no child port).",
       "download.role": "Role",
       "download.verification": "Verification: {v}",
@@ -344,6 +346,7 @@
       "downloads.cancel": "Cancel download",
       "toast.pending": "Waiting for approval in the chat card.",
       "toast.accepted": "Request accepted.",
+      "toast.starting": "Starting…",
       "toast.failed": "Request failed: {code} {message}",
       "toast.copied": "Copied to clipboard.",
       "toast.copyFailed": "Could not copy to clipboard.",
@@ -441,8 +444,10 @@
       "mode.image": "图像生成",
       "action.download": "下载",
       "action.downloadModel": "下载模型",
+      "action.completeDownload": "补全文件",
       "action.installRuntime": "安装运行时",
       "action.start": "启动",
+      "action.starting": "启动中…",
       "action.stop": "停止",
       "action.cancelDownload": "取消下载",
       "action.waitingApproval": "等待聊天确认",
@@ -567,10 +572,10 @@
       "download.catalogs": "支持的预设",
       "download.catalogsHint": "文件链接、运行时和启动命令已写在模型目录中。提交后请在聊天审批卡片中确认。",
       "download.catalogAction": "下载 {name}",
-      "runtimes.builtin": "内置宿主运行时：ONNX Runtime 用于 SenseVoice 语音识别，mili-tts 用于朗读。无需安装 ZIP。",
+      "runtimes.builtin": "内置宿主运行时：ONNX Runtime 用于 SenseVoice 语音识别（Apple 上走 CoreML），mili-tts 用于朗读。无需安装 ZIP。",
       "runtimes.builtinNameOnnx": "内置 ONNX Runtime",
       "runtimes.builtinNameMili": "内置 mili-tts",
-      "start.hostAsr": "该引擎加载到宿主。聊天麦克风使用本机 GET/POST /api/asr（无子进程端口）。",
+      "start.hostAsr": "该引擎连同 Silero VAD 一起加载到宿主。聊天麦克风使用本机 GET/POST /api/asr 流式识别（无子进程端口）。",
       "start.hostTts": "该引擎加载到宿主。聊天朗读使用本机 GET/POST /api/tts（无子进程端口）。",
       "download.role": "角色",
       "download.verification": "校验：{v}",
@@ -649,6 +654,7 @@
       "downloads.cancel": "取消下载",
       "toast.pending": "等待聊天审批卡片确认。",
       "toast.accepted": "请求已受理。",
+      "toast.starting": "正在启动…",
       "toast.failed": "请求失败：{code} {message}",
       "toast.copied": "已复制到剪贴板。",
       "toast.copyFailed": "复制到剪贴板失败。",
@@ -788,6 +794,7 @@
     highlightInstance: null,
     gridSignature: "",
     focusInstance: null,
+    seenOps: {},
   };
   var dialogEl = byId("dialog");
   var dialogKeyHandler = null;
@@ -856,6 +863,32 @@
     });
   }
 
+  function writeToastKey(action, result) {
+    if (result && result.pending_approval) return tr("toast.pending");
+    if (action === "engine_start") return tr("toast.starting");
+    return tr("toast.accepted");
+  }
+
+  function noticeOperationOutcomes(incoming) {
+    var next = {};
+    ((incoming && incoming.operations) || []).forEach(function (op) {
+      if (!op || !op.id) return;
+      var prev = state.seenOps[op.id];
+      next[op.id] = op.status;
+      if (prev === "running" && (op.status === "failed" || op.status === "rejected" || op.status === "denied")) {
+        var err = op.error || {};
+        toast(
+          tr("toast.failed", {
+            code: err.code || "SERVICE_FAILED",
+            message: err.message || "",
+          }),
+          true
+        );
+      }
+    });
+    state.seenOps = next;
+  }
+
   function submitWrite(action, args, intentKey) {
     if (isBusy(intentKey)) return;
     var key = intentKey || action;
@@ -870,7 +903,7 @@
         delete state.busyRequests[key];
         delete state.busy[key];
         state.gridSignature = "";
-        toast(tr(result && result.pending_approval ? "toast.pending" : "toast.accepted"), false);
+        toast(writeToastKey(action, result), false);
         renderCurrentViewOnly();
         loadState();
       })
@@ -931,6 +964,7 @@
         if (!Lib.reconcileState(state.applied, incoming)) return;
         state.seqApplied = seq;
         state.applied = { generation: incoming.generation, revision: incoming.revision };
+        noticeOperationOutcomes(incoming);
         state.data = incoming;
         state.dataError = "";
         state.loadedOnce = true;
@@ -1233,6 +1267,7 @@
     if (action.key === "redownload") return tr("action.redownload");
     if (action.key === "cancel_start") return tr("action.cancelStart");
     if (action.key === "stopping") return tr("action.stopping");
+    if (action.key === "starting") return tr("action.starting");
     if (action.key === "stop") return tr("action.stop");
     if (action.key === "start") return tr("action.start");
     if (action.key === "install_runtime") return tr("action.installRuntime");
@@ -1242,6 +1277,7 @@
     }
     if (action.key === "details") return tr("action.details");
     if (action.key === "download") return tr("action.download");
+    if (action.key === "complete_download") return tr("action.completeDownload");
     return tr("action.start");
   }
 
@@ -1365,6 +1401,7 @@
 
     var busyKey = primaryBusyKey(action, model);
     var primaryDisabled = Boolean(action.disabled) || isBusy(busyKey);
+    var showSpin = isBusy(busyKey) || action.key === "starting" || action.key === "stopping";
     var primary = el(
       "button",
       {
@@ -1373,11 +1410,11 @@
         "data-act": "primary",
         "data-model-id": model.id,
         "data-focus-key": "primary:" + model.id,
-        disabled: isBusy(busyKey) ? true : null,
+        disabled: primaryDisabled ? true : null,
         "aria-disabled": primaryDisabled ? "true" : null,
         title: action.key === "waiting_approval" ? tr("status.pending") : null,
       },
-      [isBusy(busyKey) ? el("span", { class: "lm-spinner", "aria-hidden": "true" }) : null, primaryLabel(action, model, ctx)]
+      [showSpin ? el("span", { class: "lm-spinner", "aria-hidden": "true" }) : null, primaryLabel(action, model, ctx)]
     );
     primary.dataset.actionKind = action.kind || "";
     primary.dataset.actionKey = action.key || "";
@@ -2824,7 +2861,7 @@
   function engineRoles(engine) {
     if (engine === "llama.cpp") return ["main", "mmproj", "tokenizer", "config", "other"];
     if (engine === "audio.cpp") return ["main", "tokenizer", "vocoder", "encoder", "decoder", "config", "other"];
-    if (engine === "onnxruntime") return ["main", "tokenizer", "config", "other"];
+    if (engine === "onnxruntime") return ["main", "tokenizer", "config", "other", "vad"];
     if (engine === "mili-tts") return ["main", "yomi", "voice"];
     return ["checkpoint", "diffusion_model", "vae", "llm", "clip", "text_encoder", "other"];
   }
@@ -3516,7 +3553,14 @@
     var ctx = viewContext();
     var action = Lib.primaryAction(model, ctx);
     if (action.disabled) {
-      toast(action.key === "waiting_approval" || action.key === "stopping" ? tr("toast.waiting") : tr("toast.accepted"), false);
+      toast(
+        action.key === "starting"
+          ? tr("toast.starting")
+          : action.key === "waiting_approval" || action.key === "stopping"
+            ? tr("toast.waiting")
+            : tr("toast.accepted"),
+        false
+      );
       return;
     }
     if (action.kind === "engine_stop") {

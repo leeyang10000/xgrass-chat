@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { createPortal } from "react-dom";
 import {
+  AudioLines,
   BookOpen,
   Bot,
   Globe,
@@ -41,6 +42,7 @@ import type { ProvidersPayload, SettingsView } from "../types";
 import { ModelsSection } from "./ModelsSection";
 import { SearchSection } from "./models/SearchSection";
 import { GeneralSection } from "./GeneralSection";
+import { VoiceAssistantSection } from "./VoiceAssistantSection";
 import { CapabilitiesSection } from "./CapabilitiesSection";
 import { SkillsSection } from "./SkillsSection";
 import { McpSection } from "./McpSection";
@@ -64,6 +66,7 @@ export type SettingsSection =
   | "model"
   | "search"
   | "general"
+  | "voice"
   | "browser"
   | "desktop"
   | "proxy"
@@ -263,6 +266,7 @@ export function SettingsDialog({
             {sectionButton("model", t("settings.nav.model"), Bot)}
             {sectionButton("search", t("settings.nav.search"), Search)}
             {sectionButton("general", t("settings.nav.general"), SlidersHorizontal)}
+            {sectionButton("voice", t("settings.nav.voice"), AudioLines)}
             {sectionButton("auth", t("settings.nav.auth"), KeyRound)}
             {sectionButton("browser", t("settings.nav.browser"), Globe)}
             {sectionButton("desktop", t("settings.nav.desktop"), Laptop)}
@@ -320,6 +324,17 @@ export function SettingsDialog({
                 {visited.has("general") ? (
                   <div className="settings-pane" hidden={!showPane("general")}>
                     <GeneralSection
+                      settings={view}
+                      onSaved={(next) => {
+                        setView(next);
+                        onSettingsSaved?.(next);
+                      }}
+                    />
+                  </div>
+                ) : null}
+                {visited.has("voice") ? (
+                  <div className="settings-pane" hidden={!showPane("voice")}>
+                    <VoiceAssistantSection
                       settings={view}
                       onSaved={(next) => {
                         setView(next);

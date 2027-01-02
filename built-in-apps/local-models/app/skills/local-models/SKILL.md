@@ -1,6 +1,6 @@
 ---
 name: local-models
-description: Use when the user asks about local models managed by the built-in Local Models app (release:local-models) on every desktop host: mili-tts (Hugging Face kevinzhow/mili-tts, builtin runtime host-mili-tts), SenseVoice ASR (ModelScope iic/SenseVoiceSmall-onnx, host-onnxruntime), llama.cpp / audio.cpp / stable-diffusion.cpp runtimes, Hugging Face / ModelScope weights, or starting loopback inference. Prefer mcp__app-local-models-tts__speak over inventing a TTS pipeline after mili-tts is started. Do not transcribe audio yourself; start SenseVoice then the chat mic uses host /api/asr. Do not use for cloud model APIs or remote inference.
+description: Use when the user asks about local models managed by the built-in Local Models app (release:local-models) on every desktop host: mili-tts (Hugging Face kevinzhow/mili-tts, builtin runtime host-mili-tts), SenseVoice ASR (ModelScope iic/SenseVoiceSmall-onnx plus Silero VAD, host-onnxruntime), llama.cpp / audio.cpp / stable-diffusion.cpp runtimes, Hugging Face / ModelScope weights, or starting loopback inference. Prefer mcp__app-local-models-tts__speak over inventing a TTS pipeline after mili-tts is started. Do not transcribe audio yourself; start SenseVoice then the chat mic uses host /api/asr/stream. Do not use for cloud model APIs or remote inference.
 ---
 
 # Local Models app (release:local-models)
@@ -13,8 +13,9 @@ stable-diffusion.cpp packages, model files and local engine processes under
 It never transcribes or runs llama/audio/sd inference for the user and never
 changes chat models. Host TTS tools appear only while Local Models is running;
 chat Speak uses `/api/tts` only after mili-tts is started with
-`host-mili-tts`. Chat microphone uses host `GET/POST /api/asr` when a
-SenseVoice session is loaded.
+`host-mili-tts`. Chat microphone uses host `GET/POST /api/asr` (streaming
+via `/api/asr/stream` with bundled Silero VAD) when a SenseVoice session is
+loaded.
 
 ## 1. Before calling tools
 
@@ -57,7 +58,9 @@ Read-only tools are safe to call immediately:
   file URLs, supported `runtimes[]` (a model may list more than one), default
   `runtime` / `start.runtime_id`, and start endpoint/command. Works offline.
   Use these ids with `model_download({catalog_id})` instead of inventing file
-  lists. Pick a ready runtime from that list when calling `engine_start`.
+  lists. Catalog download reuses an existing install of that preset and only
+  fetches files that are missing or the wrong size. Pick a ready runtime from
+  that list when calling `engine_start`.
 - `model_files(source, repo, revision?, prefix?, cursor?, limit?)` — list files
   in a public Hugging Face (`huggingface`) or ModelScope (`modelscope`)
   repository. Default page size is 50, max 200; follow `next_cursor`.
@@ -182,13 +185,17 @@ All write tools return immediately after preflight with `operation_id` and
   engine_start({ "runtime_id": "rt-...", "model_ids": ["sd-image-..."] })
   ```
 
-- **onnxruntime** — built-in host ONNX Runtime (CPU) on Windows, macOS and
-  Linux, including Apple Silicon. Do **not** call `runtime_install`. Read
-  `model_catalog` for `sensevoice-small` (files, `host-onnxruntime`, start
-  `/api/asr`), then download with `catalog_id`. One ASR model per instance.
-  Start asks the host to `onnx.load` those files; the instance address is this
-  harness `http://127.0.0.1:<host-port>/api/asr`. Chat microphone uses that
-  endpoint while the session is loaded. MCP still does not transcribe.
+- **onnxruntime** — built-in host ONNX Runtime on Windows, macOS and
+  Linux. Apple hosts register the CoreML execution provider (Neural Engine
+  with CPU fallback); other desktops stay on CPU. Do **not** call `runtime_install`. Read
+  `model_catalog` for `sensevoice-small` (SenseVoice + Silero VAD ONNX from
+  ModelScope `softsay/silero-vad-onnx`, `host-onnxruntime`, start `/api/asr`),
+  then download with `catalog_id`. VAD is not a separate catalog model; it
+  downloads and loads with SenseVoice. One ASR model per instance. Start asks
+  the host to `onnx.load` those files (including `files.vad`); the instance
+  address is this harness `http://127.0.0.1:<host-port>/api/asr`. Chat
+  microphone streams through `/api/asr/stream` (VAD-segmented CTC). MCP still
+  does not transcribe.
   ```json
   model_catalog({ "catalog_id": "sensevoice-small" })
   model_download({ "catalog_id": "sensevoice-small" })

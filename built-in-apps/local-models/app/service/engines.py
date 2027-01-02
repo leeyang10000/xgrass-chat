@@ -309,6 +309,7 @@ def sensevoice_host_files(store: AppStore, model_id: str, manifest: dict) -> dic
     tokens = [item for item in files if item.get("role") == "tokenizer"]
     configs = [item for item in files if item.get("role") == "config"]
     others = [item for item in files if item.get("role") == "other"]
+    vads = [item for item in files if item.get("role") == "vad"]
     if len(main) != 1:
         raise StoreError("MODEL_INCOMPATIBLE", "SenseVoice model needs one main ONNX graph")
     if len(tokens) != 1:
@@ -316,10 +317,13 @@ def sensevoice_host_files(store: AppStore, model_id: str, manifest: dict) -> dic
     cmvn = [item for item in others if _file_name(item.get("path")) == "am.mvn"]
     if len(cmvn) != 1:
         raise StoreError("MODEL_INCOMPATIBLE", "SenseVoice model needs am.mvn")
+    if len(vads) != 1:
+        raise StoreError("MODEL_INCOMPATIBLE", "SenseVoice model needs one Silero VAD ONNX file")
     payload = {
         "main": str(_model_path(store, model_id, main[0])),
         "tokens": str(_model_path(store, model_id, tokens[0])),
         "cmvn": str(_model_path(store, model_id, cmvn[0])),
+        "vad": str(_model_path(store, model_id, vads[0])),
     }
     if configs:
         payload["config"] = str(_model_path(store, model_id, configs[0]))

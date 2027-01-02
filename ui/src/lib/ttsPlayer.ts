@@ -9,6 +9,7 @@ import {
 import { detectLocale, translate } from "../locale/translate";
 import { transport } from "../transport";
 import { toast } from "./toastStore";
+import { withVoiceEnsure } from "./voiceEnsure";
 
 type Listener = () => void;
 
@@ -134,12 +135,20 @@ export async function speakText(text: string, key: string) {
     return;
   }
   const token = ++generation;
-  busy = true;
-  playing = false;
-  activeKey = key;
-  clearEndTimer();
-  emit();
   try {
+    await withVoiceEnsure(
+      () => transport.ttsEnsure(),
+      {
+        preparing: translate(detectLocale(), "tts.preparing"),
+        ready: translate(detectLocale(), "tts.ready"),
+      },
+    );
+    if (token !== generation) return;
+    busy = true;
+    playing = false;
+    activeKey = key;
+    clearEndTimer();
+    emit();
     const spoken = await transport.ttsSpeak({
       text: trimmed,
       play: false,

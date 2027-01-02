@@ -1619,10 +1619,8 @@ async fn proxy_handler(AxumState(runtime): AxumState<ProxyRuntime>, request: Req
         MappedRoute::Exchange { upstream_path } => {
             exchange_request(&runtime, request, &upstream_path).await
         }
-        MappedRoute::LaunchAsset { upstream_path } => {
-            local_launch_asset_response(&upstream_path)
-                .unwrap_or_else(|| error_response(StatusCode::NOT_FOUND, "not_found"))
-        }
+        MappedRoute::LaunchAsset { upstream_path } => local_launch_asset_response(&upstream_path)
+            .unwrap_or_else(|| error_response(StatusCode::NOT_FOUND, "not_found")),
         MappedRoute::App {
             upstream_path,
             is_entry,

@@ -9,6 +9,8 @@ export const en: Record<LocaleKey, string> = {
   "common.stopSpeak": "Stop speaking",
   "tts.error": "Could not speak this reply",
   "tts.needModel": "Start mili-tts in Local Models first, then try speaking again",
+  "tts.preparing": "Downloading and starting the speech model, please wait",
+  "tts.ready": "Speech model is ready",
   "connection.keychainReadFailed":
     "Could not read sign-in information from the keychain. Retry reading, or sign in again.",
   "connection.keychainCancelled":
@@ -162,6 +164,9 @@ export const en: Record<LocaleKey, string> = {
   "settings.nav.model": "Model",
   "settings.nav.search": "Search",
   "settings.nav.general": "General",
+  "settings.nav.voice": "Voice",
+  "settings.voice.autoTts.title": "Auto-speak replies",
+  "settings.voice.autoTts.description": "Speak assistant replies with on-device TTS when a turn finishes",
   "settings.nav.auth": "Auth",
   "settings.authUnavailable": "Connect to a node to use this settings section",
   "settings.nav.proxy": "Proxy",
@@ -542,6 +547,8 @@ export const en: Record<LocaleKey, string> = {
   "composer.dictationFailed": "Could not transcribe that clip",
   "composer.dictationError": "Voice input failed: {reason}",
   "composer.dictationNeedModel": "Start SenseVoice in Local Models first, then try voice input again",
+  "composer.dictationPreparing": "Downloading and starting speech recognition, please wait",
+  "composer.dictationReady": "Speech recognition is ready",
   "composer.dictationMicDenied": "Microphone permission is required for voice input",
   "composer.dropTitle": "Drop files or images here to add",
   "composer.dropDesc": "Release to attach them to this message",

@@ -2,10 +2,10 @@
 //! WASAPI / ALSA). The webview never sees this audio.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
-use std::sync::{Arc, Mutex};
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use std::sync::mpsc::RecvTimeoutError;
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
+use std::sync::{Arc, Mutex};
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use std::time::Duration;
 
@@ -247,11 +247,7 @@ fn start_output(wav: &[u8]) -> Result<Live, String> {
             err_fn,
             None,
         ),
-        other => {
-            return Err(format!(
-                "unsupported audio output sample format: {other:?}"
-            ))
-        }
+        other => return Err(format!("unsupported audio output sample format: {other:?}")),
     }
     .map_err(|error| format!("failed to open audio output: {error}"))?;
     stream
@@ -263,10 +259,7 @@ fn start_output(wav: &[u8]) -> Result<Live, String> {
     })
 }
 
-#[cfg_attr(
-    any(target_os = "android", target_os = "ios"),
-    allow(dead_code)
-)]
+#[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
 fn write_frames<T: Copy>(
     output: &mut [T],
     channels: usize,

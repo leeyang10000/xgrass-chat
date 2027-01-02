@@ -8,6 +8,7 @@ use serde::Serialize;
 use crate::sensevoice::{
     audio_from_request, normalize_language, normalize_text_norm, SenseVoiceFiles, SenseVoiceModel,
 };
+use crate::vad::StreamSession;
 use crate::{ASR_MODE, SENSEVOICE_FAMILY};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +59,7 @@ pub struct LoadSpec {
     pub main: PathBuf,
     pub tokens: PathBuf,
     pub cmvn: PathBuf,
+    pub vad: PathBuf,
     pub config: Option<PathBuf>,
     pub bpe: Option<PathBuf>,
 }
@@ -77,6 +79,8 @@ pub struct Status {
     pub loaded: bool,
     pub model_id: Option<String>,
     pub family: Option<String>,
+    pub backend: String,
+    pub vad: bool,
     pub sessions: Vec<SessionInfo>,
 }
 
@@ -88,6 +92,18 @@ pub struct Transcript {
     pub duration_ms: u64,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamChunk {
+    pub utterances: Vec<String>,
+    /// Latest in-progress transcript. `None` means keep the previous overlay;
+    /// `Some("")` clears it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub partial: Option<String>,
+    pub speaking: bool,
+    pub language: String,
+}
+
 struct Loaded {
     info: SessionInfo,
     sensevoice: SenseVoiceModel,
@@ -96,6 +112,7 @@ struct Loaded {
 /// Host ONNX Runtime pool. Not responsible for downloads.
 pub struct Engine {
     sessions: HashMap<String, Loaded>,
+    stream: Option<StreamSession>,
 }
 
 impl Default for Engine {
@@ -108,6 +125,7 @@ impl Engine {
     pub fn new() -> Self {
         Self {
             sessions: HashMap::new(),
+            stream: None,
         }
     }
 
@@ -123,6 +141,8 @@ impl Engine {
             loaded: asr.is_some(),
             model_id: asr.map(|item| item.model_id.clone()),
             family: asr.map(|item| item.family.clone()),
+            backend: crate::preferred_backend().to_string(),
+            vad: asr.is_some(),
             sessions,
         }
     }
@@ -139,10 +159,12 @@ impl Engine {
             main: spec.main,
             tokens: spec.tokens,
             cmvn: spec.cmvn,
+            vad: spec.vad,
             config: spec.config,
             bpe: spec.bpe,
         };
         let sensevoice = SenseVoiceModel::load(&files)?;
+        self.stream = None;
         let info = SessionInfo {
             model_id: model_id.to_string(),
             family: spec.family.as_str().to_string(),
@@ -159,7 +181,11 @@ impl Engine {
     }
 
     pub fn unload(&mut self, model_id: &str) -> bool {
-        self.sessions.remove(model_id.trim()).is_some()
+        let removed = self.sessions.remove(model_id.trim()).is_some();
+        if removed {
+            self.stream = None;
+        }
+        removed
     }
 
     pub fn transcribe(
@@ -189,6 +215,120 @@ impl Engine {
             .sensevoice
             .transcribe(&samples, rate, &language, &text_norm)
     }
+
+    pub fn stream_push(
+        &mut self,
+        wav: Option<&[u8]>,
+        pcm: Option<&[f32]>,
+        pcm_rate: Option<u32>,
+        language: Option<&str>,
+        text_norm: Option<&str>,
+        model_id: Option<&str>,
+        reset: bool,
+        flush: bool,
+    ) -> Result<StreamChunk, String> {
+        let language = normalize_language(language);
+        let text_norm = normalize_text_norm(text_norm);
+        if reset {
+            self.stream = None;
+        }
+        if self.stream.is_none() {
+            self.stream = Some(StreamSession::new());
+        }
+        let Engine { sessions, stream } = self;
+        let loaded = match model_id.map(str::trim).filter(|id| !id.is_empty()) {
+            Some(id) => sessions
+                .get(id)
+                .ok_or_else(|| format!("ONNX model {id} is not loaded"))?,
+            None => sessions
+                .values()
+                .find(|item| item.info.mode == ASR_MODE)
+                .ok_or_else(|| "no SenseVoice ASR session is loaded".to_string())?,
+        };
+        let has_audio = wav.is_some() || pcm.map(|samples| !samples.is_empty()).unwrap_or(false);
+        let mut utterances = Vec::new();
+        let mut partial = None;
+        if has_audio {
+            let (samples, rate) = audio_from_request(wav, pcm, pcm_rate)?;
+            let pushed = stream.as_mut().expect("stream session").push(
+                loaded.sensevoice.vad(),
+                &samples,
+                rate,
+                false,
+            )?;
+            transcribe_clips(
+                &loaded.sensevoice,
+                &pushed.segments,
+                &language,
+                &text_norm,
+                &mut utterances,
+            )?;
+            if let Some(clip) = pushed.partial.as_deref() {
+                partial = transcribe_text(&loaded.sensevoice, clip, &language, &text_norm)?;
+            }
+        }
+        if flush {
+            let pushed = stream.as_mut().expect("stream session").push(
+                loaded.sensevoice.vad(),
+                &[],
+                crate::TARGET_SAMPLE_RATE,
+                true,
+            )?;
+            transcribe_clips(
+                &loaded.sensevoice,
+                &pushed.segments,
+                &language,
+                &text_norm,
+                &mut utterances,
+            )?;
+            *stream = None;
+            partial = Some(String::new());
+        }
+        let speaking = stream
+            .as_ref()
+            .map(StreamSession::speaking)
+            .unwrap_or(false);
+        if !speaking && partial.is_none() {
+            partial = Some(String::new());
+        }
+        Ok(StreamChunk {
+            utterances,
+            partial,
+            speaking,
+            language,
+        })
+    }
+}
+
+fn transcribe_clips(
+    model: &SenseVoiceModel,
+    clips: &[Vec<f32>],
+    language: &str,
+    text_norm: &str,
+    utterances: &mut Vec<String>,
+) -> Result<(), String> {
+    for clip in clips {
+        if let Some(text) = transcribe_text(model, clip, language, text_norm)? {
+            if !text.is_empty() {
+                utterances.push(text);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn transcribe_text(
+    model: &SenseVoiceModel,
+    clip: &[f32],
+    language: &str,
+    text_norm: &str,
+) -> Result<Option<String>, String> {
+    let out = model.transcribe(clip, crate::TARGET_SAMPLE_RATE, language, text_norm)?;
+    let text = out.text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(text.to_string()))
 }
 
 #[cfg(test)]
@@ -207,6 +347,7 @@ mod tests {
                 main: PathBuf::from("/nope/model.onnx"),
                 tokens: PathBuf::from("/nope/tokens.json"),
                 cmvn: PathBuf::from("/nope/am.mvn"),
+                vad: PathBuf::from("/nope/silero_vad.onnx"),
                 config: None,
                 bpe: None,
             })
@@ -220,5 +361,11 @@ mod tests {
         assert!(Family::parse("whisper").is_err());
         assert_eq!(Family::parse("sensevoice").unwrap().as_str(), "sensevoice");
         assert_eq!(Mode::parse("asr").unwrap().as_str(), "asr");
+        let expected = if cfg!(target_vendor = "apple") {
+            "coreml"
+        } else {
+            "cpu"
+        };
+        assert_eq!(Engine::new().status().backend, expected);
     }
 }

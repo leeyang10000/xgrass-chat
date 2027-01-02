@@ -64,11 +64,16 @@ import {
 import {
   ASR_LISTEN_ARM_MS,
   ASR_MAX_SECONDS,
+  ASR_STREAM_MS,
+  commitDictationUtterances,
+  composerActionSeats,
   dictationFailureReason,
   isDictationMicDenied,
   isDictationNeedModel,
+  mergeDictationPartial,
 } from "../lib/asr";
 import { transport } from "../transport";
+import { withVoiceEnsure } from "../lib/voiceEnsure";
 import type { Translator } from "../locale/translate";
 
 /** Read one OS-dropped path through the Tauri shell into a web File. */
@@ -101,15 +106,6 @@ function toastDroppedFileError(t: Translator, path: string, error: unknown) {
       size: TAURI_DROP_MAX_LABEL,
     }),
   );
-}
-
-/** Join dictated text to what is already written, spacing Latin words only. */
-function appendDictation(base: string, text: string): string {
-  if (!base) return text;
-  if (!text) return base;
-  if (/\s$/.test(base)) return base + text;
-  if (/[A-Za-z0-9]$/.test(base) && /^[A-Za-z0-9]/.test(text)) return `${base} ${text}`;
-  return base + text;
 }
 
 /** Last path segment, for the chip label; the full path stays in `title`. */
@@ -222,9 +218,14 @@ export function Composer({
   const picker = useRef<HTMLInputElement>(null);
   const composing = useRef(false);
   const capturing = useRef(false);
+  const ensuring = useRef(false);
   const captureGen = useRef(0);
   const armedAt = useRef(0);
   const maxTimer = useRef(0);
+  const pollTimer = useRef(0);
+  const polling = useRef(false);
+  const heardDictation = useRef(false);
+  const dictationTail = useRef("");
   const addFilesRef = useRef<(selected: FileList | File[] | null) => void>(() => {});
   const blockedRef = useRef(false);
   // The HTML5 drop handler runs first; the native Tauri fallback skips a drop it
@@ -248,6 +249,10 @@ export function Composer({
       if (maxTimer.current) {
         window.clearTimeout(maxTimer.current);
         maxTimer.current = 0;
+      }
+      if (pollTimer.current) {
+        window.clearInterval(pollTimer.current);
+        pollTimer.current = 0;
       }
       void transport.dictationCancel();
     };
@@ -547,14 +552,20 @@ export function Composer({
       window.clearTimeout(maxTimer.current);
       maxTimer.current = 0;
     }
+    if (pollTimer.current) {
+      window.clearInterval(pollTimer.current);
+      pollTimer.current = 0;
+    }
   }, []);
 
   const failDictation = useCallback(
     (error: unknown) => {
       capturing.current = false;
+      dictationTail.current = "";
       clearMaxTimer();
       setListening(false);
       setTranscribing(false);
+      void transport.dictationCancel();
       const reason = dictationFailureReason(error);
       toast.error(
         isDictationMicDenied(reason)
@@ -569,30 +580,81 @@ export function Composer({
     [clearMaxTimer, t],
   );
 
+  const applyStream = useCallback(
+    (result: {
+      utterances?: string[];
+      partial?: string | null;
+      speaking?: boolean;
+    }) => {
+      const current = textarea.current?.value ?? "";
+      const utterances = (result.utterances || []).map((item) => item.trim()).filter(Boolean);
+      let next = current;
+      let tail = dictationTail.current;
+      if (utterances.length) {
+        const committed = commitDictationUtterances(next, tail, utterances);
+        next = committed.value;
+        tail = committed.tail;
+        heardDictation.current = true;
+      }
+      if (typeof result.partial === "string") {
+        const merged = mergeDictationPartial(next, tail, result.partial);
+        next = merged.value;
+        tail = merged.tail;
+        if (merged.tail) heardDictation.current = true;
+      }
+      dictationTail.current = tail;
+      if (next !== current) onChange(next);
+    },
+    [onChange],
+  );
+
+  const pollDictation = useCallback(
+    async (gen: number) => {
+      if (polling.current || gen !== captureGen.current) return;
+      polling.current = true;
+      try {
+        const clip = await transport.dictationTake();
+        if (gen !== captureGen.current) return;
+        if (!clip?.pcmBase64) return;
+        const result = await transport.asrStream({
+          pcmBase64: clip.pcmBase64,
+          sampleRate: clip.sampleRate,
+          language: "auto",
+        });
+        if (gen !== captureGen.current) return;
+        applyStream(result);
+      } catch (error) {
+        if (gen !== captureGen.current) return;
+        failDictation(error);
+      } finally {
+        polling.current = false;
+      }
+    },
+    [applyStream, failDictation],
+  );
+
   const finishDictation = useCallback(async () => {
-    const gen = ++captureGen.current;
     capturing.current = false;
     clearMaxTimer();
     setListening(false);
     setTranscribing(true);
+    const waitStart = Date.now();
+    while (polling.current && Date.now() - waitStart < 5000) {
+      await new Promise((resolve) => window.setTimeout(resolve, 20));
+    }
+    const gen = ++captureGen.current;
     try {
       const clip = await transport.dictationStop();
       if (gen !== captureGen.current) return;
-      if (!clip?.pcmBase64) {
-        toast.error(t("composer.dictationFailed"));
-        return;
-      }
-      const result = await transport.asrTranscribe({
-        pcmBase64: clip.pcmBase64,
-        sampleRate: clip.sampleRate,
+      const result = await transport.asrStream({
+        pcmBase64: clip?.pcmBase64,
+        sampleRate: clip?.sampleRate,
         language: "auto",
+        flush: true,
       });
       if (gen !== captureGen.current) return;
-      const text = (result.text || "").trim();
-      if (text) {
-        const current = textarea.current?.value ?? "";
-        onChange(appendDictation(current, text));
-      } else {
+      applyStream({ ...result, partial: result.partial ?? "" });
+      if (!heardDictation.current) {
         toast.error(t("composer.dictationFailed"));
       }
     } catch (error) {
@@ -601,36 +663,65 @@ export function Composer({
       if (/no dictation session/i.test(reason)) return;
       failDictation(error);
     } finally {
-      if (gen === captureGen.current) setTranscribing(false);
+      if (gen === captureGen.current) {
+        dictationTail.current = "";
+        setTranscribing(false);
+      }
     }
-  }, [clearMaxTimer, failDictation, onChange, t]);
+  }, [applyStream, clearMaxTimer, failDictation, t]);
 
   const startDictation = useCallback(async () => {
-    if (capturing.current) return;
+    if (capturing.current || ensuring.current) return;
     if (!transport.capabilities().nativeDictation) {
       toast.error(t("composer.dictationUnsupported"));
       return;
     }
     const gen = ++captureGen.current;
-    capturing.current = true;
+    ensuring.current = true;
+    heardDictation.current = false;
+    dictationTail.current = "";
     armedAt.current = Date.now();
-    setListening(true);
     try {
-      await transport.dictationStart();
+      await withVoiceEnsure(
+        () => transport.asrEnsure(),
+        {
+          preparing: t("composer.dictationPreparing"),
+          ready: t("composer.dictationReady"),
+        },
+      );
       if (gen !== captureGen.current) {
         void transport.dictationCancel();
         return;
       }
+      capturing.current = true;
+      await transport.dictationStart();
+      if (gen !== captureGen.current) {
+        capturing.current = false;
+        void transport.dictationCancel();
+        return;
+      }
+      await transport.asrStream({ reset: true, language: "auto" });
+      if (gen !== captureGen.current) {
+        capturing.current = false;
+        void transport.dictationCancel();
+        return;
+      }
+      setListening(true);
       maxTimer.current = window.setTimeout(() => {
         void finishDictation();
       }, ASR_MAX_SECONDS * 1000);
+      pollTimer.current = window.setInterval(() => {
+        void pollDictation(gen);
+      }, ASR_STREAM_MS);
     } catch (error) {
       if (gen === captureGen.current) failDictation(error);
+    } finally {
+      if (gen === captureGen.current) ensuring.current = false;
     }
-  }, [failDictation, finishDictation, t]);
+  }, [failDictation, finishDictation, pollDictation, t]);
 
   const toggleDictation = () => {
-    if (transcribing) return;
+    if (transcribing || ensuring.current) return;
     if (capturing.current || listening) {
       if (Date.now() - armedAt.current < ASR_LISTEN_ARM_MS) return;
       void finishDictation();
@@ -644,12 +735,9 @@ export function Composer({
   };
 
   const submit = (alternate = false) => {
-    if (listening || capturing.current) {
-      captureGen.current += 1;
-      capturing.current = false;
-      clearMaxTimer();
-      setListening(false);
-      void transport.dictationCancel();
+    if (listening || capturing.current || transcribing) {
+      toggleDictation();
+      return;
     }
     if (!canSend) return;
     // While Plan is active the message goes through the same `/plan <body>`
@@ -765,11 +853,17 @@ export function Composer({
 
   // The model seat moved to Settings; the composer only keeps the plan chip.
   // The idle mic occupies the primary send seat; while a run is active it
-  // demotes to a secondary outlined button beside send/stop.
-  const micPrimary = !running && !canSend;
+  // demotes to a secondary outlined button beside send/stop. Dictation keeps
+  // the stop control in that seat even after transcript text arrives.
+  const { dictating, showMic, showSend, micPrimary } = composerActionSeats({
+    listening,
+    transcribing,
+    running,
+    canSend,
+  });
   const micClass = [
     micPrimary ? "send-button composer-mic" : "composer-icon-button composer-mic mic-secondary",
-    listening || transcribing ? "mic-listening" : "",
+    dictating ? "mic-listening" : "",
   ]
     .filter(Boolean)
     .join(" ");
@@ -796,15 +890,20 @@ export function Composer({
         toggleDictation();
       }}
     >
-      <AudioLines
-        size={listening || micPrimary ? 18 : 16}
-        strokeWidth={1.75}
-        aria-hidden="true"
-      />
+      {dictating ? (
+        <Square size={16} strokeWidth={1.75} fill="currentColor" aria-hidden="true" />
+      ) : (
+        <AudioLines
+          size={micPrimary ? 18 : 16}
+          strokeWidth={1.75}
+          aria-hidden="true"
+        />
+      )}
     </button>
   );
 
   // Idle empty: mic. Idle with a draft: send replaces mic.
+  // Dictating: stop occupies the send seat until listening ends.
   // Running empty: mic stays and send becomes stop. Running with a draft:
   // mic stays and the filled button is send (queue / send now).
   const showStop = running && !canSend;
@@ -1154,8 +1253,8 @@ export function Composer({
           <div className="toolbar-right">
             {approval || question ? null : (
               <>
-                {!canSend || running ? micButton : null}
-                {canSend || running ? sendButton : null}
+                {showMic ? micButton : null}
+                {showSend ? sendButton : null}
               </>
             )}
           </div>

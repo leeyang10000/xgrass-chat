@@ -273,10 +273,10 @@ Princeton University and LICENSEE agrees to preserve same.
 ## ONNX Runtime (MIT)
 
 The host links [ONNX Runtime](https://github.com/microsoft/onnxruntime) via
-the Rust `ort` crate (CPU, shared library `onnxruntime.dll` /
-`libonnxruntime.dylib` / `libonnxruntime.so` staged beside `xgrass-harness`).
-ONNX Runtime is MIT-licensed (Copyright (c) Microsoft Corporation). No CUDA
-or DirectML execution provider is bundled.
+the Rust `ort` crate (CPU everywhere; CoreML Neural Engine on Apple; shared
+library `onnxruntime.dll` / `libonnxruntime.dylib` / `libonnxruntime.so`
+staged beside `xgrass-harness`). ONNX Runtime is MIT-licensed (Copyright (c)
+Microsoft Corporation). No CUDA or DirectML execution provider is bundled.
 
 ## SenseVoice (MIT)
 

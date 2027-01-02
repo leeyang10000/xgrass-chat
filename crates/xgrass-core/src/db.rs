@@ -193,6 +193,7 @@ impl Db {
                 "previewMode" => settings.preview_mode = Some(value),
                 "linkOpen" => settings.link_open = Some(value),
                 "ttsVoice" => settings.tts_voice = Some(value),
+                "autoTts" => settings.auto_tts = Some(value != "0"),
                 "webSearchProvider" => settings.web_search_provider = Some(value),
                 "webSearchMode" => settings.web_search_mode = Some(value),
                 "webSearchApiKey" => settings.web_search_api_key = Some(value),
@@ -284,6 +285,9 @@ impl Db {
         push_field(&mut fields, "previewMode", &settings.preview_mode);
         push_field(&mut fields, "linkOpen", &settings.link_open);
         push_field(&mut fields, "ttsVoice", &settings.tts_voice);
+        if let Some(value) = settings.auto_tts {
+            fields.push(("autoTts", bool_field(value)));
+        }
         push_field(
             &mut fields,
             "webSearchProvider",

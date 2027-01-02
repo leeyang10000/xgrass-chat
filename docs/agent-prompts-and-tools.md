@@ -592,5 +592,5 @@ Lead 的固定提示词在 `crates/xgrass-core/src/chat.rs` 的 `Apps:` 段落�
 | Schedules host HTTP/SSE/focus、focus-only MCP、投递记录与 `ScheduleChanged` 事件 | `crates/xgrass-core/src/schedule_host.rs`、`crates/xgrass-core/src/schedule.rs`、`crates/xgrass-app/src/gateway.rs`、`crates/xgrass-core/src/events.rs` |
 | Local Models 内置 manifest/skill/静态 UI（mili-tts / onnxruntime SenseVoice 与其他模型同一套下载管理） | `built-in-apps/local-models/app/` |
 | 宿主 mili-tts 引擎、`/api/tts`、host MCP `voices`/`ensure`/`speak`/`focus`、`ChatEvent::TtsPlay` | `crates/xgrass-tts/`、`crates/xgrass-core/src/tts_host.rs`、`crates/xgrass-host/src/router.rs` |
-| 宿主 ONNX Runtime、SenseVoice ASR、`onnx.load`/`onnx.unload`、`GET /api/asr`、`POST /api/asr/transcribe` | `crates/xgrass-onnx/`、`crates/xgrass-core/src/onnx_host.rs`、`crates/xgrass-host/src/router.rs` |
+| 宿主 ONNX Runtime、SenseVoice ASR + Silero VAD、`onnx.load`/`onnx.unload`、`GET /api/asr`、`POST /api/asr/transcribe`、`POST /api/asr/stream` | `crates/xgrass-onnx/`、`crates/xgrass-core/src/onnx_host.rs`、`crates/xgrass-host/src/router.rs` |
 | Desktop control 工具过滤与同意 gate | `crates/xgrass-core/src/cua.rs` |

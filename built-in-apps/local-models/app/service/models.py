@@ -54,7 +54,7 @@ MODEL_ROLES = {
         "text_encoder",
         "other",
     ),
-    ONNX_ENGINE: ("main", "tokenizer", "config", "other"),
+    ONNX_ENGINE: ("main", "tokenizer", "config", "other", "vad"),
     MILI_TTS_ENGINE: ("main", "yomi", "voice"),
 }
 
@@ -509,6 +509,11 @@ def validate_model_spec(spec: dict) -> dict:
             raise StoreError("INVALID_ARGUMENTS", "onnxruntime ASR needs a tokenizer file (tokens.json)")
         if not any(item["path"].replace("\\", "/").rsplit("/", 1)[-1].lower() == "am.mvn" for item in others):
             raise StoreError("INVALID_ARGUMENTS", "onnxruntime SenseVoice needs am.mvn as role other")
+        vads = [f for f in normalized_files if f["role"] == "vad"]
+        if len(vads) != 1:
+            raise StoreError("INVALID_ARGUMENTS", "onnxruntime SenseVoice needs one Silero VAD ONNX file")
+        if not vads[0]["path"].lower().endswith(".onnx"):
+            raise StoreError("INVALID_ARGUMENTS", "onnxruntime VAD file must be .onnx")
     elif engine == MILI_TTS_ENGINE:
         mains = [f for f in normalized_files if f["role"] == "main"]
         yomis = [f for f in normalized_files if f["role"] == "yomi"]

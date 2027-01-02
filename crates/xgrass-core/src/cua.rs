@@ -21,7 +21,9 @@ use xgrass_harness::cua_mcp::{
     CUA_TOOL_REFERENCE, CUA_TOOL_RESET, CUA_TOOL_RUN_CODE,
 };
 use xgrass_harness::llm::{codes, ContentBlock, ToolSchema};
-use xgrass_harness::tool::{DynamicTools, Tool, ToolCallRequest, ToolContext, ToolGate, ToolOutcome};
+use xgrass_harness::tool::{
+    DynamicTools, Tool, ToolCallRequest, ToolContext, ToolGate, ToolOutcome,
+};
 
 use crate::chat::{ApprovalDecision, ApprovalRegistry};
 use crate::db::Db;
@@ -1323,8 +1325,7 @@ impl CuaRuntime {
                 version: None,
                 platform,
                 reason: Some(
-                    "The desktop CUA runtime is missing; rebuild or reinstall Xgrass Chat."
-                        .into(),
+                    "The desktop CUA runtime is missing; rebuild or reinstall Xgrass Chat.".into(),
                 ),
                 notes: Vec::new(),
             };
@@ -1443,7 +1444,10 @@ impl CuaRuntime {
         match result {
             Ok(()) => {
                 *self.state.lock().expect("cua state lock") = InstallState::Ready;
-                info!(version = runtime_version(&self.data_dir.join("runtime")).as_deref(), "cua-mcp runtime is ready");
+                info!(
+                    version = runtime_version(&self.data_dir.join("runtime")).as_deref(),
+                    "cua-mcp runtime is ready"
+                );
             }
             Err(error) => {
                 warn!("cua-mcp runtime check failed: {error}");
@@ -1492,9 +1496,7 @@ impl CuaRuntime {
         std::fs::create_dir_all(&home)
             .and_then(|_| std::fs::create_dir_all(&workspace))
             .map_err(|error| format!("create CUA probe directories: {error}"))?;
-        let deny: CuaConsentHandler = Arc::new(|_| {
-            Box::pin(async { CuaConsentOutcome::Cancel })
-        });
+        let deny: CuaConsentHandler = Arc::new(|_| Box::pin(async { CuaConsentOutcome::Cancel }));
         let result = async {
             let client = tokio::time::timeout(
                 PRELOAD_TIMEOUT,
@@ -1513,13 +1515,14 @@ impl CuaRuntime {
             .map_err(|_| "CUA runtime did not start within 60s".to_string())??;
             let tools = client.list_tools().await?;
             let tools = xgrass_harness::cua_mcp::validate_cua_tools(&tools)?;
-            let reference = tokio::time::timeout(
-                Duration::from_secs(30),
-                client.api_reference(),
+            let reference = tokio::time::timeout(Duration::from_secs(30), client.api_reference())
+                .await
+                .map_err(|_| "cua_get_api_reference timed out".to_string())??;
+            let _ = tokio::time::timeout(
+                Duration::from_secs(3),
+                client.shutdown(Duration::from_secs(3)),
             )
-            .await
-            .map_err(|_| "cua_get_api_reference timed out".to_string())??;
-            let _ = tokio::time::timeout(Duration::from_secs(3), client.shutdown(Duration::from_secs(3))).await;
+            .await;
             Ok::<_, String>((tools, reference))
         }
         .await;
@@ -1529,13 +1532,7 @@ impl CuaRuntime {
 
     async fn api_reference_for(&self, allow_system_input: bool) -> Result<String, String> {
         let block = !allow_system_input;
-        if let Some(text) = self
-            .api_reference_cache
-            .lock()
-            .await
-            .get(&block)
-            .cloned()
-        {
+        if let Some(text) = self.api_reference_cache.lock().await.get(&block).cloned() {
             return Ok(text);
         }
         let (tools, reference) = self.probe_runtime(block).await?;
@@ -1579,7 +1576,10 @@ impl CuaRuntime {
                 allow_system_input,
             },
         );
-        Ok(CUA_TOOL_NAMES.iter().map(|name| (*name).to_string()).collect())
+        Ok(CUA_TOOL_NAMES
+            .iter()
+            .map(|name| (*name).to_string())
+            .collect())
     }
 
     async fn ensure_slot(self: &Arc<Self>, task_id: i64) -> Result<Arc<CuaTaskSlot>, String> {
@@ -1592,7 +1592,9 @@ impl CuaRuntime {
             .expect("cua task meta lock")
             .get(&task_id)
             .cloned()
-            .ok_or_else(|| "NOT_PREPARED: desktop control was not prepared for this task".to_string())?;
+            .ok_or_else(|| {
+                "NOT_PREPARED: desktop control was not prepared for this task".to_string()
+            })?;
         let base = self
             .data_dir
             .join("cua-sessions")
@@ -1774,7 +1776,11 @@ impl CuaRuntime {
         let client = slot.client.lock().await.take();
         if let Some(client) = client {
             let _ = tokio::time::timeout(Duration::from_secs(3), client.reset()).await;
-            let _ = tokio::time::timeout(Duration::from_secs(3), client.shutdown(Duration::from_secs(3))).await;
+            let _ = tokio::time::timeout(
+                Duration::from_secs(3),
+                client.shutdown(Duration::from_secs(3)),
+            )
+            .await;
         }
         shared.unregister_prefs_file(&slot.home.join("xgrass-cua-prefs.json"));
         let base = slot.workspace.parent().map(Path::to_path_buf);
@@ -1809,7 +1815,11 @@ impl CuaRuntime {
     ) -> ToolOutcome {
         let tool = CUA_TOOL_RUN_CODE;
         let Some(object) = arguments.as_object() else {
-            return ToolOutcome::failure(tool, codes::INVALID_TOOL_ARGUMENTS, "cua_run_code arguments must be a JSON object");
+            return ToolOutcome::failure(
+                tool,
+                codes::INVALID_TOOL_ARGUMENTS,
+                "cua_run_code arguments must be a JSON object",
+            );
         };
         for forbidden in ["sandbox_permissions", "justification"] {
             if object.contains_key(forbidden) {
@@ -1836,19 +1846,18 @@ impl CuaRuntime {
                 "cua_run_code requires non-empty string arguments `description` and `code`",
             );
         };
-        let requested_timeout = match object.get("timeoutMs") {
-            None | Some(Value::Null) => 120_000u64,
-            Some(value) => match value.as_u64() {
-                Some(ms) if ms >= 1 => ms.min(600_000),
-                _ => {
-                    return ToolOutcome::failure(
+        let requested_timeout =
+            match object.get("timeoutMs") {
+                None | Some(Value::Null) => 120_000u64,
+                Some(value) => match value.as_u64() {
+                    Some(ms) if ms >= 1 => ms.min(600_000),
+                    _ => return ToolOutcome::failure(
                         tool,
                         codes::INVALID_TOOL_ARGUMENTS,
                         "timeoutMs must be a positive integer number of milliseconds (max 600000)",
-                    )
-                }
-            },
-        };
+                    ),
+                },
+            };
         let meta = self
             .task_meta
             .lock()
@@ -1887,26 +1896,22 @@ impl CuaRuntime {
             slot: slot.clone(),
             turn,
         };
-        let client = match tokio::time::timeout(
-            Duration::from_secs(60),
-            self.connect_slot(&slot),
-        )
-        .await
-        {
-            Ok(Ok(client)) => client,
-            Ok(Err(error)) => {
-                self.shared.release_lease(task_id);
-                return ToolOutcome::failure(tool, "DESKTOP_UNAVAILABLE", error);
-            }
-            Err(_) => {
-                self.shared.release_lease(task_id);
-                return ToolOutcome::failure(
-                    tool,
-                    "DESKTOP_UNAVAILABLE",
-                    "CUA runtime did not start within 60s",
-                );
-            }
-        };
+        let client =
+            match tokio::time::timeout(Duration::from_secs(60), self.connect_slot(&slot)).await {
+                Ok(Ok(client)) => client,
+                Ok(Err(error)) => {
+                    self.shared.release_lease(task_id);
+                    return ToolOutcome::failure(tool, "DESKTOP_UNAVAILABLE", error);
+                }
+                Err(_) => {
+                    self.shared.release_lease(task_id);
+                    return ToolOutcome::failure(
+                        tool,
+                        "DESKTOP_UNAVAILABLE",
+                        "CUA runtime did not start within 60s",
+                    );
+                }
+            };
         let mut forwarded = serde_json::Map::new();
         forwarded.insert("description".into(), Value::String(description.to_string()));
         forwarded.insert("code".into(), Value::String(code.to_string()));
@@ -1939,7 +1944,10 @@ impl CuaRuntime {
                 return ToolOutcome::failure(
                     tool,
                     "PROGRAM_TIMEOUT",
-                    format!("The cua_run_code program exceeded its {} ms limit and was cancelled.", deadline.as_millis()),
+                    format!(
+                        "The cua_run_code program exceeded its {} ms limit and was cancelled.",
+                        deadline.as_millis()
+                    ),
                 );
             }
         };
@@ -1955,7 +1963,10 @@ impl CuaRuntime {
                 .collect());
         }
         self.api_reference_for(false).await?;
-        Ok(CUA_TOOL_NAMES.iter().map(|name| (*name).to_string()).collect())
+        Ok(CUA_TOOL_NAMES
+            .iter()
+            .map(|name| (*name).to_string())
+            .collect())
     }
 
     pub async fn shutdown(&self) {
@@ -1964,7 +1975,13 @@ impl CuaRuntime {
             mobile.shutdown();
             return;
         }
-        let slots: Vec<Arc<CuaTaskSlot>> = self.sessions.lock().await.drain().map(|(_, slot)| slot).collect();
+        let slots: Vec<Arc<CuaTaskSlot>> = self
+            .sessions
+            .lock()
+            .await
+            .drain()
+            .map(|(_, slot)| slot)
+            .collect();
         for slot in slots {
             Self::cleanup_slot(&self.shared, slot).await;
         }
@@ -2005,8 +2022,13 @@ impl CuaRuntime {
         self.shared.fail_all_pending();
         let runtime = self.clone();
         tokio::spawn(async move {
-            let slots: Vec<Arc<CuaTaskSlot>> =
-                runtime.sessions.lock().await.drain().map(|(_, slot)| slot).collect();
+            let slots: Vec<Arc<CuaTaskSlot>> = runtime
+                .sessions
+                .lock()
+                .await
+                .drain()
+                .map(|(_, slot)| slot)
+                .collect();
             for slot in slots {
                 CuaRuntime::cleanup_slot(&runtime.shared, slot).await;
             }
@@ -2044,7 +2066,10 @@ impl CuaRuntime {
             Self::cleanup_slot(&self.shared, slot).await;
         }
         if let Some(task_id) = task_id {
-            self.task_meta.lock().expect("cua task meta lock").remove(&task_id);
+            self.task_meta
+                .lock()
+                .expect("cua task meta lock")
+                .remove(&task_id);
         } else {
             self.task_meta.lock().expect("cua task meta lock").clear();
         }
@@ -2148,11 +2173,7 @@ impl Tool for CuaApiReferenceTool {
             .unwrap_or(false);
         match self.runtime.api_reference_for(allow_system_input).await {
             Ok(text) => ToolOutcome::success(text),
-            Err(error) => ToolOutcome::failure(
-                &self.schema.name,
-                "DESKTOP_UNAVAILABLE",
-                error,
-            ),
+            Err(error) => ToolOutcome::failure(&self.schema.name, "DESKTOP_UNAVAILABLE", error),
         }
     }
 }
@@ -2339,7 +2360,6 @@ pub fn platform_note() -> String {
         notes.join(" ")
     )
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -2700,17 +2720,22 @@ mod tests {
         };
         let mut paused = false;
         for _ in 0..100 {
-            let prefs: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+            let prefs: Value =
+                serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
             if prefs["paused"] == true {
                 paused = true;
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert!(paused, "pending consent must set paused in the task prefs file");
+        assert!(
+            paused,
+            "pending consent must set paused in the task prefs file"
+        );
         shared.fail_pending_for(42);
         assert_eq!(waiter.await.unwrap(), ApprovalDecision::Deny);
-        let resumed: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        let resumed: Value =
+            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
         assert_eq!(resumed["paused"], false);
         shared.unregister_prefs_file(&file);
         let _ = std::fs::remove_dir_all(&dir);
@@ -3243,10 +3268,7 @@ mod tests {
         assert_eq!(outcome.error.unwrap().code, "CANCELLED");
     }
 
-    fn find_tool(
-        provider: &Arc<dyn DynamicTools>,
-        name: &str,
-    ) -> Option<Arc<dyn Tool>> {
+    fn find_tool(provider: &Arc<dyn DynamicTools>, name: &str) -> Option<Arc<dyn Tool>> {
         provider
             .tools()
             .into_iter()
@@ -3446,7 +3468,14 @@ mod tests {
             .collect();
         assert_eq!(
             tools,
-            vec!["observe", "click", "type_text", "scroll", "ask_user", "finish_review"]
+            vec![
+                "observe",
+                "click",
+                "type_text",
+                "scroll",
+                "ask_user",
+                "finish_review"
+            ]
         );
         assert!(!tools.contains(&"get_window_state"));
         assert_eq!(runtime.shared.lease_holder().unwrap().0, task_id);
@@ -3454,7 +3483,10 @@ mod tests {
         // Duplicate begin for the same epoch is idempotent; another epoch is busy.
         let again = runtime.begin_live(11, "com.example.notes").await.unwrap();
         assert_eq!(again["taskId"], task_id);
-        let other = runtime.begin_live(12, "com.example.notes").await.unwrap_err();
+        let other = runtime
+            .begin_live(12, "com.example.notes")
+            .await
+            .unwrap_err();
         assert_eq!(other.code, "CONTROL_BUSY");
 
         // Normal worker gate sees the Live lease and returns CONTROL_BUSY.
@@ -3533,7 +3565,13 @@ mod tests {
         assert_eq!(backend.calls().len(), 1);
 
         // Raw existing tool names / launch_app are not in the Live subset.
-        for tool in ["get_window_state", "launch_app", "list_apps", "swipe", "back"] {
+        for tool in [
+            "get_window_state",
+            "launch_app",
+            "list_apps",
+            "swipe",
+            "back",
+        ] {
             let error = runtime
                 .invoke_live(21, turn, "call-not-allowed", tool, json!({}))
                 .await
@@ -3543,7 +3581,13 @@ mod tests {
 
         // Short-lived element tokens are shape-checked before dispatch.
         let bad_token = runtime
-            .invoke_live(21, turn, "call-bad-token", "click", json!({"element_token": "a b"}))
+            .invoke_live(
+                21,
+                turn,
+                "call-bad-token",
+                "click",
+                json!({"element_token": "a b"}),
+            )
             .await
             .unwrap_err();
         assert_eq!(bad_token.code, "INVALID_TOOL_ARGUMENTS");
@@ -3577,7 +3621,13 @@ mod tests {
         // ask_user / finish_review never dispatch system actions.
         let calls_before_ask = backend.calls().len();
         let ask = runtime
-            .invoke_live(21, turn, "call-ask-1", "ask_user", json!({"question": "仓库地址?"}))
+            .invoke_live(
+                21,
+                turn,
+                "call-ask-1",
+                "ask_user",
+                json!({"question": "仓库地址?"}),
+            )
             .await
             .unwrap();
         assert_eq!(ask["status"], "waiting_for_user");

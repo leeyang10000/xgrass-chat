@@ -562,6 +562,7 @@ export default function App() {
     normalizeCodeBlockCollapsed(undefined),
   );
   const [previewMode, setPreviewMode] = useState<PreviewMode>(DEFAULT_PREVIEW_MODE);
+  const [autoTts, setAutoTts] = useState(false);
   const [dialogPreview, setDialogPreview] = useState<PreviewSource | null>(null);
   const [skills, setSkills] = useState<SkillInfo[]>([]);
   const [approvalQueue, setApprovalQueue] = useState<ApprovalAsk[]>([]);
@@ -663,6 +664,7 @@ export default function App() {
     setFoldedReplies(normalizeFoldedReplies(settings.foldedReplies));
     setCodeBlockCollapsed(normalizeCodeBlockCollapsed(settings.codeBlockCollapsed));
     setPreviewMode(normalizePreviewMode(settings.previewMode));
+    setAutoTts(settings.autoTts === true);
   }, []);
 
   // A 401 on a remembered LAN node behaves like a wrong Wi-Fi password:
@@ -3369,6 +3371,7 @@ export default function App() {
                 onOpenApp={openApp}
                 apps={appPlatform.apps}
                 sessionTasks={sidebarTasks}
+                autoSpeak={autoTts}
                 // Settled turns ignore the clock, so the memoized view and its
                 // Markdown skip the once-per-second timer re-render entirely.
                 now={live ? now : 0}

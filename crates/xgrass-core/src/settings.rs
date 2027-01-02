@@ -317,6 +317,9 @@ pub struct Settings {
     pub app_split_ratio: Option<f64>,
     /// On-device mili-tts voice: `suqing`, `linxi`, or `luchuan`.
     pub tts_voice: Option<String>,
+    /// Speak assistant replies with on-device TTS when a turn finishes.
+    /// Absent means false.
+    pub auto_tts: Option<bool>,
 }
 
 impl Settings {
@@ -436,6 +439,9 @@ impl Settings {
             if matches!(value.as_str(), "suqing" | "linxi" | "luchuan") {
                 self.tts_voice = Some(value);
             }
+        }
+        if let Some(value) = patch.auto_tts {
+            self.auto_tts = Some(value);
         }
 
         // Search settings need their own merge: `off` must erase the stored key
@@ -750,6 +756,11 @@ impl Settings {
             Some("luchuan") => "luchuan",
             _ => "suqing",
         }
+    }
+
+    /// Speak assistant replies automatically; absent means off.
+    pub fn auto_tts(&self) -> bool {
+        self.auto_tts.unwrap_or(false)
     }
 
     /// Whether local thinking length/time caps are lifted, defaulting to true.

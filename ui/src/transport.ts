@@ -1317,9 +1317,20 @@ export const transport = {
     engine: string;
     voice?: string;
     ready?: boolean;
+    loaded?: boolean;
     error?: string;
   }> {
     return requestJson("/api/tts");
+  },
+
+  async ttsEnsure(): Promise<{
+    engine?: string;
+    ready?: boolean;
+    loaded?: boolean;
+    prepared?: boolean;
+    error?: string;
+  }> {
+    return requestJson("/api/tts/ensure", { method: "POST", body: {} });
   },
 
   async ttsSpeak(input: {
@@ -1376,6 +1387,15 @@ export const transport = {
     return requestJson("/api/asr");
   },
 
+  async asrEnsure(): Promise<{
+    ready?: boolean;
+    loaded?: boolean;
+    prepared?: boolean;
+    error?: string;
+  }> {
+    return requestJson("/api/asr/ensure", { method: "POST", body: {} });
+  },
+
   async asrTranscribe(input: {
     pcmBase64?: string;
     wavBase64?: string;
@@ -1384,6 +1404,26 @@ export const transport = {
     textNorm?: string;
   }): Promise<{ text: string; language?: string; durationMs?: number }> {
     return requestJson("/api/asr/transcribe", {
+      method: "POST",
+      body: input,
+    });
+  },
+
+  async asrStream(input: {
+    pcmBase64?: string;
+    wavBase64?: string;
+    sampleRate?: number;
+    language?: string;
+    textNorm?: string;
+    reset?: boolean;
+    flush?: boolean;
+  }): Promise<{
+    utterances: string[];
+    partial?: string | null;
+    speaking?: boolean;
+    language?: string;
+  }> {
+    return requestJson("/api/asr/stream", {
       method: "POST",
       body: input,
     });
@@ -1691,6 +1731,13 @@ export const transport = {
       throw new Error("Voice input is only available in the desktop app");
     }
     return desktop.dictationStart();
+  },
+
+  async dictationTake(): Promise<desktop.DictationClip> {
+    if (!this.capabilities().nativeDictation) {
+      throw new Error("Voice input is only available in the desktop app");
+    }
+    return desktop.dictationTake();
   },
 
   async dictationStop(): Promise<desktop.DictationClip> {

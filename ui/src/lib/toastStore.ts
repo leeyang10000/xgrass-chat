@@ -7,7 +7,7 @@ export interface ToastItem {
 }
 
 export interface ToastStore {
-  show(kind: ToastKind, text: string): number | null;
+  show(kind: ToastKind, text: string, durationMs?: number): number | null;
   dismiss(id: number): void;
   subscribe(listener: () => void): () => void;
   getSnapshot(): ToastItem[];
@@ -46,7 +46,7 @@ export function createToastStore(options?: {
     emit();
   };
 
-  const show = (kind: ToastKind, text: string) => {
+  const show = (kind: ToastKind, text: string, durationMs?: number) => {
     if (!text.trim()) return null;
     const item: ToastItem = { id: nextId++, kind, text };
     let next = [...items, item];
@@ -56,7 +56,7 @@ export function createToastStore(options?: {
       clearTimer(dropped.id);
     }
     items = next;
-    const timer = setTimeout(() => dismiss(item.id), duration);
+    const timer = setTimeout(() => dismiss(item.id), durationMs ?? duration);
     (timer as unknown as { unref?: () => void }).unref?.();
     timers.set(item.id, timer);
     emit();
@@ -79,13 +79,17 @@ export function createToastStore(options?: {
 export const toastStore = createToastStore();
 
 export const toast = {
-  success(text: string) {
-    return toastStore.show("success", text);
+  success(text: string, durationMs?: number) {
+    return toastStore.show("success", text, durationMs);
   },
   error(text: string) {
     return toastStore.show("error", text);
   },
-  info(text: string) {
-    return toastStore.show("info", text);
+  info(text: string, durationMs?: number) {
+    return toastStore.show("info", text, durationMs);
+  },
+  dismiss(id: number | null | undefined) {
+    if (id == null) return;
+    toastStore.dismiss(id);
   },
 };

@@ -13,7 +13,7 @@ from engines import EngineSupervisor
 from manager import ApiError, Manager
 from mcp import McpHandler
 from models import SourceHttp, plan_model_download
-from store import AppStore, FileLock
+from store import AppStore, FileLock, StoreError
 
 
 def sha(data: bytes) -> str:
@@ -194,7 +194,7 @@ class ManagerTests(unittest.TestCase):
         env = ManagerEnv(self.root, host=host, web=web, http=http)
         try:
             args = dict(spec, request_id="req-dl-1")
-            result = env.manager.execute_action("model_download", args)
+            result = env.manager.model_download(args)
             self.assertTrue(result["pending_approval"])
             self.assertEqual(result["status"], "pending_approval")
             op_id = result["operation_id"]
@@ -209,11 +209,11 @@ class ManagerTests(unittest.TestCase):
             self.assertFalse((env.store.models_dir / plan["model_id"]).exists())
             self.assertFalse(env.manager.state()["models"])
             # Repeat with the same request_id returns the same pending op.
-            again = env.manager.execute_action("model_download", args)
+            again = env.manager.model_download(args)
             self.assertEqual(again["operation_id"], op_id)
             self.assertEqual(len(host.approval_calls), 1)
-            with self.assertRaises(ApiError) as ctx:
-                env.manager.execute_action("model_download", dict(args, name="Other"))
+            with self.assertRaises(StoreError) as ctx:
+                env.manager.model_download(dict(args, name="Other"))
             self.assertEqual(ctx.exception.code, "CONFLICT")
             # Release the gate; approve executes once and links a download.
             host.gate.set()
@@ -227,14 +227,102 @@ class ManagerTests(unittest.TestCase):
             self.assertEqual(listed["status"], "ready")
             self.assertEqual(listed["files"][0]["sha256"], sha(b"main.gguf-data"))
             # Repeating the same request_id after completion returns the same op.
-            same = env.manager.execute_action("model_download", args)
+            same = env.manager.model_download(args)
             self.assertEqual(same["operation_id"], op_id)
             self.assertEqual(same["status"], "completed")
             # Same content without request_id is deduped as an existing no-op.
-            noop = env.manager.execute_action("model_download", dict(spec))
+            noop = env.manager.model_download(dict(spec))
             self.assertEqual(noop["status"], "completed")
             self.assertTrue(noop["result"].get("existing"))
             self.assertEqual(len(host.approval_calls), 1)
+        finally:
+            env.close()
+
+    def test_download_reuses_existing_model_and_fetches_only_missing_files(self):
+        web = helpers.FakeWeb()
+        content = {
+            "model_quant.onnx": b"MAIN" * 30,
+            "tokens.json": b"[]",
+            "am.mvn": b"mvn",
+            "silero_vad.onnx": b"VAD!" * 30,
+        }
+        spec, http, plan = model_fixture(
+            web,
+            name="SenseVoice Small",
+            engine="onnxruntime",
+            mode="asr",
+            family="sensevoice",
+            files=[
+                ("model_quant.onnx", "main"),
+                ("tokens.json", "tokenizer"),
+                ("am.mvn", "other"),
+                ("silero_vad.onnx", "vad"),
+            ],
+            content=content,
+        )
+        old_id = "sensevoice-small-legacy01"
+        env = ManagerEnv(self.root, web=web, http=http)
+        try:
+            env.store.write_model_manifest(
+                old_id,
+                {
+                    "name": "SenseVoice Small",
+                    "engine": "onnxruntime",
+                    "mode": "asr",
+                    "family": "sensevoice",
+                    "source": "modelscope",
+                    "repo": "iic/SenseVoiceSmall-onnx",
+                    "revision": "master",
+                    "identity_hash": "a" * 64,
+                    "total_bytes": 3,
+                    "files": [
+                        {
+                            "role": role,
+                            "path": path,
+                            "size": len(content[path]),
+                            "sha256": sha(content[path]),
+                            "verification": "sha256",
+                            "source": "modelscope",
+                            "repo": "iic/SenseVoiceSmall-onnx",
+                            "revision": "master",
+                            "remote_path": path,
+                        }
+                        for path, role in (
+                            ("model_quant.onnx", "main"),
+                            ("tokens.json", "tokenizer"),
+                            ("am.mvn", "other"),
+                        )
+                    ],
+                },
+            )
+            for path in ("model_quant.onnx", "tokens.json", "am.mvn"):
+                target = env.store.model_files_dir(old_id) / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(content[path])
+            calls_before = len(env.host.approval_calls)
+            op = env.manager.execute_action("model_download", dict(spec, request_id="sv-patch"))
+            self.assertFalse(op["pending_approval"])
+            self.assertEqual(op["approval_state"], "not_required")
+            self.assertEqual(len(env.host.approval_calls), calls_before)
+            done = self.wait_op(env.manager, op["operation_id"])
+            self.assertEqual(done["status"], "completed", done)
+            self.assertEqual(done["result"]["model_id"], old_id)
+            download_id = done.get("download_id") or done["result"].get("download_id")
+            task = env.downloads.wait_for(download_id, timeout=5)
+            self.assertEqual(task["phase"], "completed", task)
+            fetched = [call["url"] for call in web.calls]
+            self.assertTrue(any("silero_vad" in url for url in fetched), fetched)
+            self.assertFalse(any(url.endswith("model_quant.onnx") for url in fetched), fetched)
+            vad = env.store.model_files_dir(old_id) / "silero_vad.onnx"
+            self.assertEqual(vad.read_bytes(), content["silero_vad.onnx"])
+            self.assertEqual(
+                (env.store.model_files_dir(old_id) / "model_quant.onnx").read_bytes(),
+                content["model_quant.onnx"],
+            )
+            listed = env.manager.model_list({"model_id": old_id})["model"]
+            self.assertEqual(listed["status"], "ready")
+            self.assertIn("vad", {item["role"] for item in listed["files"]})
+            self.assertNotIn(plan["model_id"], {item["id"] for item in env.manager.model_list({})["models"]})
         finally:
             env.close()
 
@@ -259,10 +347,11 @@ class ManagerTests(unittest.TestCase):
 
         env = ManagerEnv(self.root, web=web, http=http, releases=releases, probe=probe)
         try:
-            # Install runtime with approval.
+            # App UI writes skip chat approval.
             op = env.manager.execute_action("runtime_install", {"engine": "llama.cpp", "backend": "cuda", "tag": "latest", "request_id": "rt-1"})
-            self.assertTrue(op["pending_approval"])
-            self.assertEqual(env.host.approval_calls[-1]["action"], "runtime_install")
+            self.assertFalse(op["pending_approval"])
+            self.assertEqual(op["approval_state"], "not_required")
+            self.assertEqual(len(env.host.approval_calls), 0)
             done = self.wait_op(env.manager, op["operation_id"])
             self.assertEqual(done["status"], "completed", done)
             self.assertEqual(done["result"]["runtime_id"], runtime_id)
@@ -272,8 +361,7 @@ class ManagerTests(unittest.TestCase):
             self.assertEqual(runtime["status"], "ready")
             self.assertEqual(runtime["engine"], "llama.cpp")
             self.assertEqual(runtime["occupied_by"], [])
-            # The exact tag was resolved before approval.
-            self.assertTrue(any(call["action"] == "runtime_install" for call in env.host.approval_calls))
+            self.assertEqual(len(env.host.approval_calls), 0)
 
             # Model preflight failure directly (no operation, no popup).
             before = len(env.host.approval_calls)
@@ -284,8 +372,12 @@ class ManagerTests(unittest.TestCase):
             self.assertEqual(ctx.exception.code, "NOT_FOUND")
             self.assertEqual(len(env.host.approval_calls), before)
 
-            # Download model.
+            # Download model from the app UI: no chat approval.
+            calls_before = len(env.host.approval_calls)
             op = env.manager.execute_action("model_download", dict(spec, request_id="mdl-1"))
+            self.assertFalse(op["pending_approval"])
+            self.assertEqual(op["approval_state"], "not_required")
+            self.assertEqual(len(env.host.approval_calls), calls_before)
             done = self.wait_op(env.manager, op["operation_id"])
             self.assertEqual(done["status"], "completed", done)
             env.downloads.wait_for(done["download_id"], timeout=5)
@@ -342,13 +434,19 @@ class ManagerTests(unittest.TestCase):
             self.assertTrue(again["result"].get("existing"))
             self.assertEqual(len(env.host.approval_calls), calls_before)
 
-            # Delete both resources.
+            # Delete both resources from the app UI: no chat approval.
+            calls_before = len(env.host.approval_calls)
             op = env.manager.execute_action("model_delete", {"model_id": model_id, "request_id": "del-model"})
+            self.assertFalse(op["pending_approval"])
+            self.assertEqual(op["approval_state"], "not_required")
             done = self.wait_op(env.manager, op["operation_id"])
             self.assertEqual(done["status"], "completed", done)
             self.assertEqual(env.manager.model_list({})["models"], [])
             self.assertFalse(env.store.model_dir(model_id).exists())
             op = env.manager.execute_action("runtime_delete", {"runtime_id": runtime_id, "request_id": "del-rt"})
+            self.assertFalse(op["pending_approval"])
+            self.assertEqual(op["approval_state"], "not_required")
+            self.assertEqual(len(env.host.approval_calls), calls_before)
             done = self.wait_op(env.manager, op["operation_id"])
             self.assertEqual(done["status"], "completed", done)
             leftover = env.manager.runtime_list({})["runtimes"]
@@ -364,18 +462,18 @@ class ManagerTests(unittest.TestCase):
         env = ManagerEnv(self.root, host=host, web=web, http=http)
         try:
             host.behavior = "deny"
-            op = env.manager.execute_action("model_download", dict(spec, request_id="deny-1"))
+            op = env.manager.model_download(dict(spec, request_id="deny-1"))
             done = self.wait_op(env.manager, op["operation_id"])
             self.assertEqual(done["status"], "denied")
             self.assertEqual(done["error"]["code"], "APPROVAL_DENIED")
             self.assertFalse((env.store.models_dir / plan["model_id"]).exists())
             # Denied operation is returned as-is; no retry of the write.
-            same = env.manager.execute_action("model_download", dict(spec, request_id="deny-1"))
+            same = env.manager.model_download(dict(spec, request_id="deny-1"))
             self.assertEqual(same["status"], "denied")
             self.assertEqual(len(host.approval_calls), 1)
 
             host.behavior = "timeout"
-            op = env.manager.execute_action("model_download", dict(spec, request_id="timeout-1"))
+            op = env.manager.model_download(dict(spec, request_id="timeout-1"))
             done = self.wait_op(env.manager, op["operation_id"])
             self.assertEqual(done["status"], "failed")
             self.assertEqual(done["error"]["code"], "APPROVAL_TIMEOUT")
@@ -384,7 +482,7 @@ class ManagerTests(unittest.TestCase):
 
             host.behavior = "allow"
             host.identity_change_on_approval = 2
-            op = env.manager.execute_action("model_download", dict(spec, request_id="gen-1"))
+            op = env.manager.model_download(dict(spec, request_id="gen-1"))
             done = self.wait_op(env.manager, op["operation_id"])
             self.assertEqual(done["status"], "denied")
             self.assertEqual(done["error"]["code"], "APPROVAL_DENIED")
@@ -393,14 +491,14 @@ class ManagerTests(unittest.TestCase):
             # Restore generation for the channel failure case.
             host.generation = 1
             host.behavior = "error"
-            op = env.manager.execute_action("model_download", dict(spec, request_id="err-1"))
+            op = env.manager.model_download(dict(spec, request_id="err-1"))
             done = self.wait_op(env.manager, op["operation_id"])
             self.assertEqual(done["status"], "failed")
             self.assertFalse((env.store.models_dir / plan["model_id"]).exists())
 
             # Mismatched approval payload is rejected as well.
             host.behavior = lambda h, payload: h.approve_payload(payload, "allow") | {"operationDigest": "0" * 64}
-            op = env.manager.execute_action("model_download", dict(spec, request_id="mismatch-1"))
+            op = env.manager.model_download(dict(spec, request_id="mismatch-1"))
             done = self.wait_op(env.manager, op["operation_id"])
             self.assertEqual(done["status"], "denied")
             self.assertFalse((env.store.models_dir / plan["model_id"]).exists())
@@ -435,9 +533,12 @@ class ManagerTests(unittest.TestCase):
             with self.assertRaises(ApiError) as ctx:
                 env.manager.execute_action("model_delete", {"model_id": model_id})
             self.assertEqual(ctx.exception.code, "RESOURCE_BUSY")
-            # Cancel through approval.
+            # App UI cancel skips chat approval.
+            calls_before = len(env.host.approval_calls)
             op = env.manager.execute_action("download_cancel", {"download_id": download_id, "request_id": "cancel-1"})
-            self.assertTrue(op["pending_approval"])
+            self.assertFalse(op["pending_approval"])
+            self.assertEqual(op["approval_state"], "not_required")
+            self.assertEqual(len(env.host.approval_calls), calls_before)
             done = self.wait_op(env.manager, op["operation_id"])
             self.assertEqual(done["status"], "completed", done)
             cancelled = env.downloads.wait_for(download_id, timeout=10)
@@ -634,6 +735,7 @@ class ManagerTests(unittest.TestCase):
                 {"role": "main", "path": "model_quant.onnx"},
                 {"role": "tokenizer", "path": "tokens.json"},
                 {"role": "other", "path": "am.mvn"},
+                {"role": "vad", "path": "silero_vad.onnx"},
             ]
             env.store.write_model_manifest(
                 "sv-small",
@@ -748,7 +850,7 @@ class ManagerTests(unittest.TestCase):
             done = self.wait_op(env.manager, stop["operation_id"])
             self.assertEqual(done["status"], "completed", done)
             self.assertNotIn("mili-small", env.host.loaded_tts)
-            # App UI start/stop skip approval.request.
+            # App UI writes skip approval.request.
             calls_before = len(env.host.approval_calls)
             op = env.manager.execute_action(
                 "engine_start",

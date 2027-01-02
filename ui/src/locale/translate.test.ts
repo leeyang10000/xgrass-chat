@@ -11,6 +11,13 @@ test("new interface keys reach both dictionaries", () => {
   assert.equal(translate("en", "settings.nav.search"), "Search");
   assert.equal(translate("zh", "settings.nav.search"), "搜索");
   assert.equal(translate("en", "settings.nav.general"), "General");
+  assert.equal(translate("zh", "settings.nav.voice"), "语音助手");
+  assert.equal(translate("en", "settings.nav.voice"), "Voice");
+  assert.equal(translate("zh", "settings.voice.autoTts.title"), "自动朗读回复");
+  assert.equal(translate("zh", "tts.preparing"), "正在下载并启动朗读模型，请稍候");
+  assert.equal(translate("zh", "tts.ready"), "朗读模型已就绪");
+  assert.equal(translate("zh", "composer.dictationPreparing"), "正在下载并启动语音识别，请稍候");
+  assert.equal(translate("zh", "composer.dictationReady"), "语音识别已就绪");
   assert.equal(translate("en", "settings.nav.skills"), "Skills");
   assert.equal(translate("en", "settings.nav.mcp"), "MCP");
   assert.equal(translate("en", "settings.nav.browser"), "Browser");

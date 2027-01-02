@@ -10,6 +10,7 @@ from store import (
     FileLock,
     StoreError,
     atomic_write_json,
+    host_onnx_backend,
     safe_join,
     safe_rmtree,
     validate_relative,
@@ -128,7 +129,10 @@ class StoreTests(unittest.TestCase):
         scanned = {item["dir"]: item for item in self.store.scan_runtimes()}
         self.assertEqual(scanned["host-onnxruntime"]["status"], "ready")
         self.assertEqual(scanned["host-onnxruntime"]["manifest"]["engine"], "onnxruntime")
-        self.assertEqual(self.store.read_runtime_manifest("host-onnxruntime")["backend"], "cpu")
+        self.assertEqual(
+            self.store.read_runtime_manifest("host-onnxruntime")["backend"],
+            host_onnx_backend(),
+        )
         self.assertEqual(scanned["host-mili-tts"]["status"], "ready")
         self.assertEqual(scanned["host-mili-tts"]["manifest"]["engine"], "mili-tts")
         self.assertEqual(self.store.read_runtime_manifest("host-mili-tts")["backend"], "cpu")

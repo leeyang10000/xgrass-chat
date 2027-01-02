@@ -138,6 +138,13 @@ test("model lifecycle collapses to five user-facing states", () => {
     }),
     "starting"
   );
+  assert.equal(
+    Lib.modelLifecycle(model({ status: "ready" }), {
+      ...empty,
+      operations: [{ kind: "engine_start", status: "running", resource_ids: { model_ids: ["model-a"] } }],
+    }),
+    "starting"
+  );
 });
 
 test("sorting name/size toggles direction and reset state", () => {
@@ -223,6 +230,13 @@ test("primary action maps states with one corner action and pending disable", ()
     operations: [{ operation_id: "op-start", status: "pending_approval", kind: "engine_start", resource_ids: { model_ids: ["model-a"] } }],
   };
   assert.equal(Lib.primaryAction(model(), pendingStart).key, "start");
+  const runningStart = {
+    ...ctx,
+    operations: [{ operation_id: "op-run", status: "running", kind: "engine_start", resource_ids: { model_ids: ["model-a"] } }],
+  };
+  const startingOp = Lib.primaryAction(model(), runningStart);
+  assert.equal(startingOp.key, "starting");
+  assert.equal(startingOp.disabled, true);
   const pendingInstance = {
     ...ctx,
     instances: [ready1],
@@ -272,6 +286,7 @@ test("SenseVoice recipe maps ModelScope files and builtin runtime starts ASR", (
   assert.equal(Lib.SENSEVOICE_RECIPE.repo, "iic/SenseVoiceSmall-onnx");
   assert.equal(Lib.sensevoiceRoleForPath("model_quant.onnx"), "main");
   assert.equal(Lib.sensevoiceRoleForPath("am.mvn"), "other");
+  assert.equal(Lib.sensevoiceRoleForPath("silero_vad.onnx"), "vad");
   const applied = Lib.applySenseVoiceRecipe([
     { path: "model_quant.onnx" },
     { path: "tokens.json" },
@@ -471,6 +486,46 @@ test("catalog presets merge with installed models and download as primary", () =
   assert.equal(installed[0].files[0].url.includes("model_quant.onnx"), true);
   assert.equal(installed[1].id, "catalog:mili-tts");
   assert.equal(Lib.primaryAction(installed[0], { runtimes: [{ id: "host-onnxruntime", engine: "onnxruntime", status: "ready" }], instances: [], downloads: [], operations: [] }).key, "start");
+});
+
+test("catalog download fills missing files on an installed preset", () => {
+  const catalog = [
+    {
+      id: "sensevoice-small",
+      engine: "onnxruntime",
+      family: "sensevoice",
+      repo: "iic/SenseVoiceSmall-onnx",
+      files: [
+        { path: "model_quant.onnx", role: "main" },
+        { path: "silero_vad.onnx", role: "vad" },
+      ],
+    },
+  ];
+  const merged = Lib.mergeCatalogModels(
+    [
+      model({
+        id: "sv-ready",
+        engine: "onnxruntime",
+        family: "sensevoice",
+        repo: "iic/SenseVoiceSmall-onnx",
+        files: [{ role: "main", path: "model_quant.onnx", remote_path: "model_quant.onnx" }],
+      }),
+    ],
+    catalog,
+    "en",
+  );
+  const gaps = Lib.catalogGaps(merged[0]);
+  assert.equal(gaps.length, 1);
+  assert.equal(gaps[0].role, "vad");
+  const action = Lib.primaryAction(merged[0], {
+    runtimes: [{ id: "host-onnxruntime", engine: "onnxruntime", status: "ready" }],
+    instances: [],
+    downloads: [],
+    operations: [],
+  });
+  assert.equal(action.key, "complete_download");
+  assert.equal(action.kind, "catalog_download");
+  assert.equal(action.catalogId, "sensevoice-small");
 });
 
 test("index.html data-i18n keys exist in both locales", () => {

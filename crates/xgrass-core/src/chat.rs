@@ -556,6 +556,8 @@ struct Inner {
     /// Serializes idle background writes with `flush_pending_log_idle` so two
     /// paths never open the same session log as writers at once.
     idle_write_lock: tokio::sync::Mutex<()>,
+    /// One Local Models download/start at a time for chat TTS/ASR auto-ensure.
+    voice_ensure_lock: tokio::sync::Mutex<()>,
 }
 
 #[derive(Clone)]
@@ -832,6 +834,7 @@ impl ChatService {
                 preview_cache: crate::task_preview::TaskPreviewCache::new(),
                 compaction_jobs: Mutex::new(CompactionJobsState::default()),
                 idle_write_lock: tokio::sync::Mutex::new(()),
+                voice_ensure_lock: tokio::sync::Mutex::new(()),
             }),
         };
         service.publish_host_settings();
@@ -1093,6 +1096,7 @@ impl ChatService {
             "previewMode": stored.preview_mode_name(),
             "linkOpen": stored.link_open_name(),
             "ttsVoice": stored.tts_voice_name(),
+            "autoTts": stored.auto_tts(),
             "contextSizeK": stored.context_size_k(),
             "workerContextSizeK": stored.worker_context_size_k(),
             "appSplitRatio": stored.app_split_ratio_value(),
@@ -1130,17 +1134,21 @@ impl ChatService {
     pub async fn tts_status(&self) -> Value {
         match self.inner.apps.tts_host() {
             Some(host) => host.status_value().await,
-            None => json!({ "engine": "mili-tts", "ready": false, "error": "tts host is not attached" }),
+            None => {
+                json!({ "engine": "mili-tts", "ready": false, "error": "tts host is not attached" })
+            }
         }
     }
 
+    pub(crate) fn voice_ensure_lock(&self) -> &tokio::sync::Mutex<()> {
+        &self.inner.voice_ensure_lock
+    }
+
     pub async fn tts_ensure(&self) -> Result<Value, String> {
-        let host = self
-            .inner
-            .apps
-            .tts_host()
-            .ok_or_else(|| "tts host is not attached".to_string())?;
-        host.ensure().await.map_err(|error| error.message)
+        if self.inner.apps.tts_host().is_none() {
+            return Err("tts host is not attached".into());
+        }
+        crate::voice_ensure::ensure(self, crate::voice_ensure::VoiceKind::Tts).await
     }
 
     pub async fn tts_speak(
@@ -1206,9 +1214,18 @@ impl ChatService {
                 "loaded": false,
                 "modelId": Value::Null,
                 "family": Value::Null,
+                "backend": xgrass_onnx::preferred_backend(),
+                "vad": false,
                 "error": "onnx host is not attached",
             }),
         }
+    }
+
+    pub async fn asr_ensure(&self) -> Result<Value, String> {
+        if self.inner.apps.onnx_host().is_none() {
+            return Err("onnx host is not attached".into());
+        }
+        crate::voice_ensure::ensure(self, crate::voice_ensure::VoiceKind::Asr).await
     }
 
     pub async fn asr_transcribe(&self, body: Value) -> Result<Value, String> {
@@ -1218,6 +1235,15 @@ impl ChatService {
             .onnx_host()
             .ok_or_else(|| "onnx host is not attached".to_string())?;
         host.transcribe(&body).await.map_err(|error| error.message)
+    }
+
+    pub async fn asr_stream(&self, body: Value) -> Result<Value, String> {
+        let host = self
+            .inner
+            .apps
+            .onnx_host()
+            .ok_or_else(|| "onnx host is not attached".to_string())?;
+        host.stream(&body).await.map_err(|error| error.message)
     }
 
     /// Forget every desktop grant: session scopes and the persisted allow list.
@@ -1334,6 +1360,17 @@ impl ChatService {
         self.inner
             .interrupt_stop
             .store(settings.on_interrupt_name() == "stop", Ordering::SeqCst);
+        *self.inner.settings.write().expect("settings lock") = settings;
+        self.publish_host_settings();
+        Ok(self.settings())
+    }
+
+    pub fn save_voice(&self, auto_tts: Option<bool>) -> Result<Value, String> {
+        let mut settings = self.inner.settings.read().expect("settings lock").clone();
+        if let Some(value) = auto_tts {
+            settings.auto_tts = Some(value);
+        }
+        Settings::save(&self.inner.db, &settings)?;
         *self.inner.settings.write().expect("settings lock") = settings;
         self.publish_host_settings();
         Ok(self.settings())
@@ -9739,7 +9776,8 @@ mod tests {
 
         let mut receiver = service.inner.apps.manager.subscribe_host_settings();
         let saved = service
-            .save_appearance(Some("dark".into()),
+            .save_appearance(
+                Some("dark".into()),
                 Some("forest".into()),
                 Some("en".into()),
                 None,
@@ -9808,7 +9846,8 @@ mod tests {
 
         // System theme resolves colorScheme while preserving the preference.
         service
-            .save_appearance(Some("system".into()),
+            .save_appearance(
+                Some("system".into()),
                 None,
                 None,
                 None,
@@ -12719,7 +12758,8 @@ mod tests {
         assert!(service.inner.interrupt_stop.load(Ordering::SeqCst));
 
         let saved = service
-            .save_appearance(None,
+            .save_appearance(
+                None,
                 None,
                 None,
                 None,
@@ -12743,7 +12783,8 @@ mod tests {
         assert_eq!(saved["onCrashTasks"], "continue");
 
         let saved = service
-            .save_appearance(None,
+            .save_appearance(
+                None,
                 None,
                 None,
                 None,
@@ -12768,7 +12809,8 @@ mod tests {
         assert!(service.inner.after_dispatch_wait.load(Ordering::SeqCst));
 
         let saved = service
-            .save_appearance(None,
+            .save_appearance(
+                None,
                 None,
                 None,
                 None,
@@ -12794,7 +12836,8 @@ mod tests {
 
         // The interrupt setting flips the flag the live runtime reads.
         let saved = service
-            .save_appearance(None,
+            .save_appearance(
+                None,
                 None,
                 None,
                 None,
@@ -12826,7 +12869,8 @@ mod tests {
         assert_eq!(service.settings()["imageRead"], "tool");
 
         let saved = service
-            .save_appearance(None,
+            .save_appearance(
+                None,
                 None,
                 None,
                 None,
@@ -12850,7 +12894,8 @@ mod tests {
         assert_eq!(saved["imageRead"], "direct");
 
         let saved = service
-            .save_appearance(None,
+            .save_appearance(
+                None,
                 None,
                 None,
                 None,
@@ -12881,7 +12926,8 @@ mod tests {
         assert_eq!(service.settings()["codeBlockCollapsed"], true);
 
         let saved = service
-            .save_appearance(None,
+            .save_appearance(
+                None,
                 None,
                 None,
                 None,
@@ -12906,31 +12952,16 @@ mod tests {
 
         // A patch without the field keeps the stored choice.
         let saved = service
-            .save_appearance(None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
+            .save_appearance(
+                None, None, None, None, None, None, None, None, None, None, None, None, None, None,
+                None, None, None, None, None,
             )
             .unwrap();
         assert_eq!(saved["codeBlockCollapsed"], false);
 
         let saved = service
-            .save_appearance(None,
+            .save_appearance(
+                None,
                 None,
                 None,
                 None,
@@ -12961,7 +12992,8 @@ mod tests {
         assert_eq!(service.settings()["allowUnlimitedThinking"], true);
 
         let saved = service
-            .save_appearance(None,
+            .save_appearance(
+                None,
                 None,
                 None,
                 None,
@@ -12985,31 +13017,16 @@ mod tests {
         assert_eq!(saved["allowUnlimitedThinking"], false);
 
         let saved = service
-            .save_appearance(None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
+            .save_appearance(
+                None, None, None, None, None, None, None, None, None, None, None, None, None, None,
+                None, None, None, None, None,
             )
             .unwrap();
         assert_eq!(saved["allowUnlimitedThinking"], false);
 
         let saved = service
-            .save_appearance(None,
+            .save_appearance(
+                None,
                 None,
                 None,
                 None,
@@ -13035,12 +13052,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn saving_auto_tts_defaults_false_and_keeps_none_patch() {
+        let (service, root) = test_service("auto-tts").await;
+        assert_eq!(service.settings()["autoTts"], false);
+
+        let saved = service.save_voice(Some(true)).unwrap();
+        assert_eq!(saved["autoTts"], true);
+
+        let saved = service.save_voice(None).unwrap();
+        assert_eq!(saved["autoTts"], true);
+
+        let saved = service.save_voice(Some(false)).unwrap();
+        assert_eq!(saved["autoTts"], false);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
     async fn saving_preview_mode_defaults_tab_and_keeps_none_patch() {
         let (service, root) = test_service("preview-mode").await;
         assert_eq!(service.settings()["previewMode"], "tab");
 
         let saved = service
-            .save_appearance(None,
+            .save_appearance(
+                None,
                 None,
                 None,
                 None,
@@ -13064,31 +13098,16 @@ mod tests {
         assert_eq!(saved["previewMode"], "dialog");
 
         let saved = service
-            .save_appearance(None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
+            .save_appearance(
+                None, None, None, None, None, None, None, None, None, None, None, None, None, None,
+                None, None, None, None, None,
             )
             .unwrap();
         assert_eq!(saved["previewMode"], "dialog");
 
         let saved = service
-            .save_appearance(None,
+            .save_appearance(
+                None,
                 None,
                 None,
                 None,
@@ -13150,10 +13169,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(saved["linkOpen"], "external");
-        let opened = service
-            .open_link("https://example.com/docs")
-            .await
-            .unwrap();
+        let opened = service.open_link("https://example.com/docs").await.unwrap();
         assert_eq!(opened["mode"], "external");
         assert_eq!(opened["url"], "https://example.com/docs");
         assert!(service.open_link("javascript:alert(1)").await.is_err());
@@ -13195,7 +13211,8 @@ mod tests {
         );
 
         let saved = service
-            .save_appearance(None,
+            .save_appearance(
+                None,
                 None,
                 None,
                 None,
@@ -13220,7 +13237,8 @@ mod tests {
 
         // A blank patch keeps the stored combination.
         let saved = service
-            .save_appearance(None,
+            .save_appearance(
+                None,
                 None,
                 None,
                 None,
@@ -13410,7 +13428,8 @@ mod tests {
             .set_sub_agent_status(sub.id, "working")
             .unwrap();
         service
-            .save_appearance(None,
+            .save_appearance(
+                None,
                 None,
                 None,
                 None,
@@ -14143,7 +14162,11 @@ mod tests {
         let task = service.inner.classes.get_task(task_id).unwrap();
         assert_eq!(task.title, "语音通话");
         assert_eq!(task.task, "wait for spoken instructions");
-        let sub = service.inner.classes.get_sub_agent(task.sub_agent_id).unwrap();
+        let sub = service
+            .inner
+            .classes
+            .get_sub_agent(task.sub_agent_id)
+            .unwrap();
         assert_eq!(sub.name, "voice");
         let class = service.inner.classes.get_class(task.class_id).unwrap();
         assert_eq!(class.name, "worker");
@@ -14814,7 +14837,8 @@ mod tests {
     async fn deleting_an_agent_cancels_even_when_interrupt_is_message() {
         let (service, root) = test_service("delete-stop").await;
         service
-            .save_appearance(None,
+            .save_appearance(
+                None,
                 None,
                 None,
                 None,
@@ -14954,7 +14978,8 @@ mod tests {
 
         let (service, root) = test_service("reclaim-continue").await;
         service
-            .save_appearance(None,
+            .save_appearance(
+                None,
                 None,
                 None,
                 None,
