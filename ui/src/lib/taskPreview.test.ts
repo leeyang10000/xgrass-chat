@@ -11,7 +11,9 @@ import {
   normalizeTaskPreview,
   taskCardHint,
   shouldDropWorkerLiveEvent,
+  taskDeliveryCount,
 } from "./taskPreview.ts";
+import { newAssistant } from "../turns.ts";
 import type { TaskPreviewPayload as Payload } from "../types";
 
 function payload(id: number, text: string, messages: Payload["messages"] = []): Payload {
@@ -197,4 +199,40 @@ test("the draft header swaps the placeholder for the derived title", () => {
   );
   assert.equal(draftPaneTitle("running", { hint, card: hint, task: card }).title, "周报");
   assert.deepEqual(draftPaneTitle("running", { hint }), { task: "", title: "新任务" });
+});
+
+test("the host catalog decides how many files a task delivered", () => {
+  const declared = [{ ...newAssistant(1), presented: [{ path: "/w/a.md" }] }];
+  assert.equal(taskDeliveryCount(null, []), 0);
+  assert.equal(taskDeliveryCount({ ...payload(1, "go"), deliveryCount: 0 }, declared), 0);
+  assert.equal(taskDeliveryCount({ ...payload(1, "go"), deliveryCount: 3 }, []), 3);
+});
+
+test("older hosts count each file declared in the transcript once", () => {
+  const row = { role: "assistant" as const, text: "", thinking: "", timestamp: 1, tools: [], stopReason: "stop" };
+  assert.equal(taskDeliveryCount(payload(1, "go", [row]), [newAssistant(1)]), 0);
+  const stored = payload(1, "go", [
+    { ...row, workerSummary: { summary: "one", files: [{ path: "/w/a.md" }] } },
+    { ...row, workerSummary: { summary: "two" } },
+  ]);
+  assert.equal(taskDeliveryCount(stored, []), 1);
+  assert.equal(
+    taskDeliveryCount({ ...payload(1, "go"), summary: { files: [{ path: "/w/a.md" }] } }, []),
+    1,
+  );
+  assert.equal(
+    taskDeliveryCount(stored, [
+      {
+        ...newAssistant(1),
+        presented: [{ path: "/w/a.md" }, { path: "/w/b.md" }],
+        workerSummary: { summary: "live", files: [{ path: "/w/c.md" }] },
+      },
+    ]),
+    3,
+  );
+});
+
+test("opening delivered files keeps the current task open", () => {
+  const appSrc = readFileSync(new URL("../App.tsx", import.meta.url), "utf8");
+  assert.match(appSrc, /onOpenLibrary=\{handleOpenLibraryTask\}/);
 });

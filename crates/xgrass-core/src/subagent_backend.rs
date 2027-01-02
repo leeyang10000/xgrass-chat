@@ -1442,6 +1442,53 @@ impl SubAgentRuntime {
         {
             warn!("worker {} status: {error}", handle.sub_agent_id);
         }
+        let mut report = if outcome == "completed" {
+            take_report(&handle.progress, agent)
+        } else {
+            None
+        };
+        let lead_requested = handle.progress.lead_requested.load(Ordering::SeqCst);
+        if handle.progress.manual {
+            let events = agent.session().events();
+            let run = &events[handle.progress.run_start.min(events.len())..];
+            if report.is_none() && outcome == "completed" {
+                let files = merge_files(Vec::new(), presented_files_in(run));
+                let title = self
+                    .classes
+                    .get_task(task_id)
+                    .map(|task| task.title)
+                    .unwrap_or_default();
+                if lead_requested {
+                    let reply = last_reply(run).unwrap_or_else(|| "Task completed.".into());
+                    report = Some(WorkerReport {
+                        title,
+                        summary: reply,
+                        files,
+                        citations: crate::history::harvest_citations(run),
+                        workspace_changes: xgrass_harness::workspace_changes::merge_session_events(
+                            run,
+                        ),
+                    });
+                } else if !files.is_empty() {
+                    let delivery_id = format!("delivery-{}", uuid::Uuid::new_v4().simple());
+                    self.record_artifacts(task_id, &handle.session_id, &delivery_id, title, &files);
+                }
+            }
+        }
+        let delivery_id = format!("delivery-{}", uuid::Uuid::new_v4().simple());
+        // Successful delivery: record the merged present + summary.files
+        // deliverable list once, before `subagent-settled` and the report, so
+        // clients refreshing on either event already see the files. Failures
+        // are diagnostics only and never swallow the report or completion card.
+        if let Some(report) = &report {
+            self.record_artifacts(
+                task_id,
+                &handle.session_id,
+                &delivery_id,
+                report.title.clone(),
+                &report.files,
+            );
+        }
         let tools = child_tool_names(agent);
         let settled_status = if outcome == "completed" {
             "completed"
@@ -1474,47 +1521,14 @@ impl SubAgentRuntime {
                     "tools": tools,
                 }),
             ));
-        let mut report = if outcome == "completed" {
-            take_report(&handle.progress, agent)
-        } else {
-            None
-        };
-        if handle.progress.manual {
-            let events = agent.session().events();
-            let run = &events[handle.progress.run_start.min(events.len())..];
-            let lead_requested = handle.progress.lead_requested.load(Ordering::SeqCst);
-            if report.is_none() && outcome == "completed" {
-                let files = merge_files(Vec::new(), presented_files_in(run));
-                let title = self
-                    .classes
-                    .get_task(task_id)
-                    .map(|task| task.title)
-                    .unwrap_or_default();
-                if lead_requested {
-                    let reply = last_reply(run).unwrap_or_else(|| "Task completed.".into());
-                    report = Some(WorkerReport {
-                        title,
-                        summary: reply,
-                        files,
-                        citations: crate::history::harvest_citations(run),
-                        workspace_changes: xgrass_harness::workspace_changes::merge_session_events(
-                            run,
-                        ),
-                    });
-                } else if !files.is_empty() {
-                    let delivery_id = format!("delivery-{}", uuid::Uuid::new_v4().simple());
-                    self.record_artifacts(task_id, &handle.session_id, &delivery_id, title, &files);
-                }
-            }
-            if report.is_none() && !lead_requested {
-                // The reply already reached the user in the task chat.
-                self.release_child(
-                    &handle,
-                    task_id,
-                    json!({ "taskId": task_id, "status": task_status, "reason": outcome }),
-                );
-                return;
-            }
+        if handle.progress.manual && report.is_none() && !lead_requested {
+            // The reply already reached the user in the task chat.
+            self.release_child(
+                &handle,
+                task_id,
+                json!({ "taskId": task_id, "status": task_status, "reason": outcome }),
+            );
+            return;
         }
         // Publish a report as an assistant reply on the lead transcript. The
         // completion card carries the task info, status and worker summary; the
@@ -1562,24 +1576,11 @@ impl SubAgentRuntime {
             .ok()
             .map(|task| elapsed_since_rfc3339_ms(&task.created_at))
             .unwrap_or(0);
-        let delivery_id = format!("delivery-{}", uuid::Uuid::new_v4().simple());
         let mut task_report = self.task_report(task_id, task_status, &title, &summary, &citations);
         if report.is_some() {
             if let Some(object) = task_report.as_object_mut() {
                 object.insert("reportId".into(), json!(delivery_id));
             }
-        }
-        // Successful delivery: record the merged present + summary.files
-        // deliverable list once, before publishing the report. Failures are
-        // diagnostics only and never swallow the report or completion card.
-        if let Some(report) = &report {
-            self.record_artifacts(
-                task_id,
-                &handle.session_id,
-                &delivery_id,
-                report.title.clone(),
-                &report.files,
-            );
         }
         let _ = self.env.events.send(ChatEvent::SubagentReport {
             summary: summary.clone(),

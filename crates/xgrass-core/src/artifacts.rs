@@ -447,6 +447,26 @@ impl ArtifactStore {
         Ok(counts)
     }
 
+    /// Delivered-file count of one task in the current workspace.
+    pub fn count_for_task(&self, workspace: &Path, task_id: i64) -> Result<u64, ArtifactError> {
+        let workspace_canon = std::fs::canonicalize(workspace).map_err(|error| {
+            ArtifactError::new(
+                "WORKSPACE_UNAVAILABLE",
+                format!("current workspace is not accessible: {error}"),
+            )
+        })?;
+        let key = workspace_key(&workspace_canon);
+        let conn = self.conn.lock().expect("artifact db lock");
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM artifacts WHERE workspace_key = ?1 AND task_id = ?2",
+                params![key, task_id],
+                |row| row.get(0),
+            )
+            .map_err(db_error)?;
+        Ok(count.max(0) as u64)
+    }
+
     /// Filtered listing for the Library UI: search across file name,
     /// description, task source and task id; filter by type and recent time.
     /// Everything is filtered before pagination and totals.

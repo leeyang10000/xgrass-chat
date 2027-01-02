@@ -1231,6 +1231,8 @@ export interface TaskPreviewPayload {
     citations?: Citation[];
   } | null;
   pendingQuestion?: TaskPreviewQuestion;
+  /** Files the Library lists for this task. Older hosts omit it. */
+  deliveryCount?: number;
   /** Worker-scoped skill catalog (class + built-in + running app skills). */
   skills?: SkillInfo[];
   /** Worker-owned Plan mode projection. */

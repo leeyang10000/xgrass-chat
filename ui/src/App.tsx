@@ -3472,10 +3472,7 @@ export default function App() {
           pendingApproval={approvalPending}
           onAnswerApproval={answerApproval}
           onClose={closeTask}
-          onOpenLibrary={(id) => {
-            closeTask();
-            handleOpenLibraryTask(id);
-          }}
+          onOpenLibrary={handleOpenLibraryTask}
           autoAsrSend={autoAsrSend}
         />
       ) : (

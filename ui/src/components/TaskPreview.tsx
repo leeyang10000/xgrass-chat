@@ -53,6 +53,7 @@ import {
   normalizeCompactRows,
 } from "../lib/compactJob";
 import {
+  catalogDeliveryCount,
   createPreviewLoader,
   draftPaneStatusAfterEvent,
   draftPaneTitle,
@@ -60,6 +61,7 @@ import {
   mergeStartedDraftPreview,
   normalizeTaskPreview,
   shouldDropWorkerLiveEvent,
+  taskDeliveryCount,
   type TaskPreviewHint,
 } from "../lib/taskPreview";
 import { taskComposerDraftKey } from "../lib/composerDraft";
@@ -277,6 +279,7 @@ export function TaskPreview({
   onDraftStarted?: (taskId: number) => void;
   layout?: "dialog" | "pane";
   onClose: () => void;
+  /** Offered in the header once the task has delivered files. */
   onOpenLibrary?: (taskId: number) => void;
   approval?: ApprovalAsk | null;
   pendingApproval?: ApprovalPending | null;
@@ -296,6 +299,7 @@ export function TaskPreview({
     hintToPayload(taskId, hint),
   );
   const [full, setFull] = useState(false);
+  const [settledDeliveries, setSettledDeliveries] = useState(0);
   const [todoSidebarOpen, setTodoSidebarOpen] = useState(detectTodoSidebarOpen);
   const fullRef = useRef(false);
   const [entries, setEntries] = useState<Entry[]>([]);
@@ -497,8 +501,10 @@ export function TaskPreview({
   useEffect(() => {
     let cancelled = false;
     let unlisten: (() => void) | null = null;
+    let catalogKnown = false;
     fullRef.current = false;
     setFull(false);
+    setSettledDeliveries(0);
     setPayload(hintToPayload(taskId, hintRef.current));
     setEntries([]);
     setError("");
@@ -528,6 +534,21 @@ export function TaskPreview({
 
     const compactionJobError = (job: CompactionJobView): string | undefined =>
       compactJobErrorMessage(tRef.current, job);
+
+    // The host records deliveries before announcing that the run settled.
+    const refreshDeliveries = () => {
+      if (!catalogKnown) return;
+      transport.taskPreview(taskId, { view: "meta" }).then(
+        (fresh) => {
+          const count = catalogDeliveryCount(fresh);
+          if (cancelled || count === undefined) return;
+          setSettledDeliveries((current) => Math.max(current, count));
+        },
+        () => {
+          // Keep the last known count.
+        },
+      );
+    };
 
     const apply = (event: ChatEvent) => {
       if (cancelled) return;
@@ -631,6 +652,7 @@ export function TaskPreview({
         setPlanReview(null);
         const reason =
           typeof event.agent.stopReason === "string" ? event.agent.stopReason : "";
+        if (reason === "completed") refreshDeliveries();
         setPayload((current) =>
           current
             ? {
@@ -960,6 +982,7 @@ export function TaskPreview({
     const accept = (data: TaskPreviewPayload, incomingFull: boolean) => {
       if (cancelled) return false;
       if (!incomingFull && fullRef.current) return false;
+      catalogKnown = catalogDeliveryCount(data) !== undefined;
       if (incomingFull) {
         fullRef.current = true;
         setFull(true);
@@ -1089,6 +1112,10 @@ export function TaskPreview({
     if (isDraft || (listFilled && !paneFilled)) void refreshStartedDraft();
   }, [fromDraft, full, listStatus, listFilled, paneFilled, isDraft, refreshStartedDraft]);
 
+  const deliveryCount = useMemo(
+    () => Math.max(settledDeliveries, taskDeliveryCount(payload, entries)),
+    [settledDeliveries, payload, entries],
+  );
   const todos = useMemo(() => latestTodos(entries), [entries]);
   const hasTodos = todos.length > 0;
   const showTodoSidebar = hasTodos && todoSidebarOpen;
@@ -1684,7 +1711,7 @@ export function TaskPreview({
     </button>
   ) : null;
 
-  const libraryAction = onOpenLibrary ? (
+  const libraryAction = onOpenLibrary && deliveryCount > 0 ? (
     <button
       type="button"
       className="attachment-preview-action task-preview-library"

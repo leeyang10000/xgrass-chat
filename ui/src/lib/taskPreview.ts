@@ -1,4 +1,5 @@
-import type { TaskCard, TaskPreviewPayload } from "../types";
+import type { Entry, PresentedFile, TaskCard, TaskPreviewPayload } from "../types";
+import { mergePresentedFiles, presentedFilesFrom, presentedFromTool } from "../present.ts";
 import { draftStatusAfterEvent, isDraftTaskStatus } from "./taskStatus.ts";
 
 /** Fields the chat cards already have before `/preview` returns. */
@@ -99,6 +100,39 @@ export function normalizeTaskPreview(data: TaskPreviewPayload): TaskPreviewPaylo
       : blank.class,
     messages: Array.isArray(data.messages) ? data.messages : [],
   };
+}
+
+/** The host's catalog count, or `undefined` when the host does not send one. */
+export function catalogDeliveryCount(data: TaskPreviewPayload | null): number | undefined {
+  const count = data?.deliveryCount;
+  return typeof count === "number" && Number.isFinite(count) && count >= 0
+    ? count
+    : undefined;
+}
+
+/**
+ * Delivered files of one task. The host catalog wins; older hosts fall back
+ * to the files declared in the transcript. Raw messages are read too because
+ * merging rounds into one entry keeps only the newest summary.
+ */
+export function taskDeliveryCount(
+  data: TaskPreviewPayload | null,
+  entries: Entry[],
+): number {
+  const catalog = catalogDeliveryCount(data);
+  if (catalog !== undefined) return catalog;
+  const files: PresentedFile[] = presentedFilesFrom(data?.summary?.files);
+  for (const item of data?.messages ?? []) {
+    if (item.role !== "assistant") continue;
+    files.push(...presentedFilesFrom(item.presented));
+    files.push(...presentedFilesFrom(item.workerSummary?.files));
+    for (const tool of item.tools ?? []) files.push(...presentedFromTool(tool));
+  }
+  for (const entry of entries) {
+    if (entry.kind !== "assistant") continue;
+    files.push(...entry.presented, ...(entry.workerSummary?.files ?? []));
+  }
+  return mergePresentedFiles([], files).length;
 }
 
 /** The task pane reads `running`; live worker events say `working`. */

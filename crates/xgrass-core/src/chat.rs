@@ -2665,6 +2665,21 @@ impl ChatService {
         if !stats.is_null() {
             payload["stats"] = stats;
         }
+        // Same catalog the Library lists. Omitted when it is unavailable so
+        // clients can fall back to the files named in the transcript.
+        if let Some(store) = self.inner.apps.artifact_store() {
+            let workdir = self
+                .inner
+                .runtime
+                .read()
+                .expect("runtime lock")
+                .config
+                .workdir
+                .clone();
+            if let Ok(count) = store.count_for_task(&workdir, task_id) {
+                payload["deliveryCount"] = json!(count);
+            }
+        }
         if let Some(pending) = pending {
             payload["pendingQuestion"] = json!({
                 "requestId": pending.request_id,
@@ -15670,6 +15685,72 @@ mod tests {
         let refreshed = service.task_preview(task.id).unwrap();
         assert_eq!(refreshed["summary"]["summary"], "Still done [1]");
         assert_eq!(service.task_preview_parse_count(), parsed + 2);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn task_preview_reports_the_catalog_delivery_count() {
+        let (service, root) = test_service("task-preview-deliveries").await;
+        let class = service
+            .inner
+            .classes
+            .create_class(
+                "worker",
+                "general",
+                "prompt",
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            )
+            .unwrap();
+        let sub = service
+            .inner
+            .classes
+            .create_sub_agent(class.id, "agent-1")
+            .unwrap();
+        let task = service
+            .inner
+            .classes
+            .create_task(class.id, sub.id, "write a report", None)
+            .unwrap();
+        let other = service
+            .inner
+            .classes
+            .create_task(class.id, sub.id, "say hello", None)
+            .unwrap();
+        assert_eq!(service.task_preview(task.id).unwrap()["deliveryCount"], 0);
+
+        let workdir = service
+            .inner
+            .runtime
+            .read()
+            .expect("runtime lock")
+            .config
+            .workdir
+            .clone();
+        std::fs::write(workdir.join("report.md"), "# report").unwrap();
+        let (inserted, _) = service
+            .inner
+            .apps
+            .artifact_store()
+            .expect("artifact store")
+            .record_delivery(
+                &workdir,
+                &workdir,
+                task.id,
+                "child",
+                "delivery-1",
+                &[json!({ "path": "report.md" })],
+            );
+        assert_eq!(inserted, 1);
+        for preview in [
+            service.task_preview(task.id).unwrap(),
+            service.task_preview_view(task.id, true).unwrap(),
+            service.task_preview_view(task.id, false).unwrap(),
+        ] {
+            assert_eq!(preview["deliveryCount"], 1);
+        }
+        assert_eq!(service.task_preview(other.id).unwrap()["deliveryCount"], 0);
         let _ = std::fs::remove_dir_all(root);
     }
 
