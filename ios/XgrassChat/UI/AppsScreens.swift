@@ -16,12 +16,31 @@ enum AppBridgePolicy {
     static let knowledgePrefix = "/apps/release/knowledge"
     static let maxSafeInteger: Int64 = 9_007_199_254_740_991
 
-    static func pathPrefix(for appKey: String) -> String {
+    /// Path of an app that may use the native bridge, or nil for every other
+    /// app. Navigation is scoped by the opened entry, see `allowsNavigation`.
+    static func pathPrefix(for appKey: String) -> String? {
         switch appKey {
+        case "release:tasks": return tasksPrefix
         case "release:library": return libraryPrefix
         case "release:knowledge": return knowledgePrefix
-        default: return tasksPrefix
+        default: return nil
         }
+    }
+
+    static func bridgePrefix(appKey: String, entry: AppEntry, builtin: Bool) -> String? {
+        guard builtin, let prefix = pathPrefix(for: appKey), prefix == entry.pathPrefix else { return nil }
+        return prefix
+    }
+
+    /// Keeps the WebView inside the opened app. Bridged apps confine their
+    /// subframes to the same `/ui/` documents that may reach the bridge.
+    static func allowsNavigation(_ rawURL: String, expectedOrigin: String, entry: AppEntry,
+                                 bridgePrefix: String?, isSubframe: Bool) -> Bool {
+        if rawURL == "about:blank" { return true }
+        if isSubframe, let bridgePrefix {
+            return isAllowedDocumentURL(rawURL, expectedOrigin: expectedOrigin, pathPrefix: bridgePrefix)
+        }
+        return AppUrlPolicy.isAllowedAbsoluteURL(rawURL, expectedOrigin: expectedOrigin, pathPrefix: entry.pathPrefix)
     }
 
     static func isAllowedDocumentURL(_ rawURL: String?, expectedOrigin: String, pathPrefix: String) -> Bool {
@@ -677,7 +696,7 @@ struct AppWKWebView: UIViewRepresentable {
         config.allowsInlineMediaPlayback = true
         config.limitsNavigationsToAppBoundDomains = false
         let controller = WKUserContentController()
-        if builtin && [AppBridgePolicy.tasksPrefix, AppBridgePolicy.libraryPrefix, AppBridgePolicy.knowledgePrefix].contains(entry.pathPrefix) {
+        if AppBridgePolicy.bridgePrefix(appKey: appKey, entry: entry, builtin: builtin) != nil {
             let shim = """
             (function(){
               if (window.xgrassTasksNative) return;
@@ -734,7 +753,9 @@ struct AppWKWebView: UIViewRepresentable {
             self.parent = parent
         }
 
-        private var pathPrefix: String { AppBridgePolicy.pathPrefix(for: parent.appKey) }
+        private var bridgePrefix: String? {
+            AppBridgePolicy.bridgePrefix(appKey: parent.appKey, entry: parent.entry, builtin: parent.builtin)
+        }
         private var expectedOrigin: String { parent.origin.trimmingCharacters(in: .whitespacesAndNewlines).trimmingTrailingSlash() }
 
         func syncActive() {
@@ -758,7 +779,8 @@ struct AppWKWebView: UIViewRepresentable {
             guard message.name == AppBridgePolicy.listenerName else { return }
             guard let webView, message.frameInfo.isMainFrame else { return }
             guard parent.builtin, parent.isStillValid() else { return }
-            guard AppBridgePolicy.isAllowedDocumentURL(webView.url?.absoluteString, expectedOrigin: expectedOrigin, pathPrefix: pathPrefix) else { return }
+            guard let pathPrefix = bridgePrefix,
+                  AppBridgePolicy.isAllowedDocumentURL(webView.url?.absoluteString, expectedOrigin: expectedOrigin, pathPrefix: pathPrefix) else { return }
             let origin = message.frameInfo.securityOrigin
             let originText = AppBridgePolicy.securityOriginString(scheme: origin.protocol, host: origin.host, port: origin.port == 0 ? nil : origin.port)
             guard AppBridgePolicy.sameOrigin(originText, expectedOrigin: expectedOrigin) else { return }
@@ -797,22 +819,11 @@ struct AppWKWebView: UIViewRepresentable {
         }
 
         func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-            if let url = navigationAction.request.url {
-                let raw = url.absoluteString
-                if raw == "about:blank" { decisionHandler(.allow); return }
-                if navigationAction.targetFrame?.isMainFrame == false {
-                    decisionHandler(AppBridgePolicy.isAllowedDocumentURL(raw, expectedOrigin: expectedOrigin, pathPrefix: pathPrefix) ? .allow : .cancel)
-                    return
-                }
-                if AppUrlPolicy.isAllowedAbsoluteURL(raw, expectedOrigin: expectedOrigin, pathPrefix: pathPrefix)
-                    || AppBridgePolicy.isAllowedDocumentURL(raw, expectedOrigin: expectedOrigin, pathPrefix: pathPrefix) {
-                    decisionHandler(.allow)
-                } else {
-                    decisionHandler(.cancel)
-                }
-            } else {
-                decisionHandler(.cancel)
-            }
+            guard let url = navigationAction.request.url else { decisionHandler(.cancel); return }
+            let allowed = AppBridgePolicy.allowsNavigation(
+                url.absoluteString, expectedOrigin: expectedOrigin, entry: parent.entry,
+                bridgePrefix: bridgePrefix, isSubframe: navigationAction.targetFrame?.isMainFrame == false)
+            decisionHandler(allowed ? .allow : .cancel)
         }
 
         func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse, decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {

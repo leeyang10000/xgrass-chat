@@ -48,13 +48,6 @@ struct TaskDetailScreen: View {
     private var screenHeader: some View {
         XScreenHeader(title: state.headerTitle(locale: locale), subtitle: state.headerSubtitle(locale: locale),
                       onBack: onBack,
-                      trailing: state.canInterrupt
-                      ? AnyView(XIconButton(
-                          systemName: "stop.circle",
-                          label: en ? "Interrupt sub-agent" : "中断子代理",
-                          tint: c.red,
-                          action: { controller.interruptSubAgent() }))
-                      : nil,
                       fillBackground: false,
                       titleLineLimit: 1)
     }

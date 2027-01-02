@@ -51,13 +51,6 @@ class TaskDraftStateTest {
     }
 
     @Test
-    fun interruptIsHiddenForDrafts() {
-        assertFalse(canInterruptTask("draft", 3))
-        assertTrue(canInterruptTask("running", 3))
-        assertFalse(canInterruptTask("running", 0))
-    }
-
-    @Test
     fun createdDraftSeedsTheDetailHint() {
         val card = TaskCard(taskId = 17, subAgentId = 3, title = "新任务", status = "draft")
         val hint = requireNotNull(taskHint(17, ChatState(), card))

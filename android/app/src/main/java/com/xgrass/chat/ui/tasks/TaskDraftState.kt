@@ -18,10 +18,6 @@ internal const val STARTING_USER_ID = "task-user-starting"
 internal val TaskDetailState.isDraftTask: Boolean
     get() = isDraftTaskStatus(status.ifBlank { payload?.status.orEmpty() })
 
-/** Interrupt is only offered once a worker exists for the task. */
-internal fun canInterruptTask(status: String, subAgentId: Int): Boolean =
-    subAgentId > 0 && !isDraftTaskStatus(status)
-
 internal fun draftTaskHint(en: Boolean): String =
     if (en) "Send a message to start this task" else "发送第一条消息开始这个任务"
 

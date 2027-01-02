@@ -331,6 +331,51 @@ final class AppsPolicyTests: XCTestCase {
         XCTAssertEqual(AppBridgePolicy.pathPrefix(for: "release:knowledge"), "/apps/release/knowledge")
     }
 
+    func testNavigationStaysInsideTheOpenedApp() throws {
+        let origin = "https://node.example/n/label"
+        for key in ["release:tasks", "release:library", "release:knowledge", "release:share",
+                    "release:terminal", "release:schedule", "dev:7:notes"] {
+            let prefix = try XCTUnwrap(AppKeys.parse(key)).pathPrefix
+            let entry = try AppUrlPolicy.validateEntryURL(prefix + "/ui/index.html#access=abc", appKey: key)
+            let bridge = AppBridgePolicy.bridgePrefix(appKey: key, entry: entry, builtin: true)
+            func allows(_ url: String, subframe: Bool = false) -> Bool {
+                AppBridgePolicy.allowsNavigation(url, expectedOrigin: origin, entry: entry,
+                                                 bridgePrefix: bridge, isSubframe: subframe)
+            }
+            XCTAssertTrue(allows(origin + entry.relativeURL), key)
+            XCTAssertTrue(allows(origin + prefix + "/service/page"), key)
+            XCTAssertTrue(allows(origin + prefix + "/ui/frame.html", subframe: true), key)
+            XCTAssertTrue(allows("about:blank"), key)
+            for blocked in [origin + "/apps/release/other/ui/index.html", origin + prefix + "x/ui/index.html",
+                            origin + "/api/settings", "https://evil.example" + prefix + "/ui/index.html"] {
+                XCTAssertFalse(allows(blocked), blocked)
+                XCTAssertFalse(allows(blocked, subframe: true), blocked)
+            }
+            if key != "release:tasks" {
+                XCTAssertFalse(allows(origin + "/apps/release/tasks/ui/index.html"), key)
+            }
+        }
+    }
+
+    func testNativeBridgeIsLimitedToTrustedApps() throws {
+        func prefix(_ key: String, builtin: Bool = true) throws -> String? {
+            let path = try XCTUnwrap(AppKeys.parse(key)).pathPrefix
+            let entry = try AppUrlPolicy.validateEntryURL(path + "/ui/index.html", appKey: key)
+            return AppBridgePolicy.bridgePrefix(appKey: key, entry: entry, builtin: builtin)
+        }
+        XCTAssertEqual(try prefix("release:tasks"), "/apps/release/tasks")
+        XCTAssertEqual(try prefix("release:library"), "/apps/release/library")
+        XCTAssertEqual(try prefix("release:knowledge"), "/apps/release/knowledge")
+        XCTAssertNil(try prefix("release:tasks", builtin: false))
+        XCTAssertNil(try prefix("release:share"))
+        XCTAssertNil(try prefix("dev:7:tasks"))
+
+        let entry = try AppUrlPolicy.validateEntryURL("/apps/release/tasks/ui/index.html", appKey: "release:tasks")
+        XCTAssertFalse(AppBridgePolicy.allowsNavigation(
+            "https://node.example/apps/release/tasks/evil.html", expectedOrigin: "https://node.example",
+            entry: entry, bridgePrefix: AppBridgePolicy.tasksPrefix, isSubframe: true))
+    }
+
     func testUsableLanIpv4MatchesAndroid() {
         XCTAssertEqual(LanAddress.parseUsableIpv4("192.168.1.8"), "192.168.1.8")
         XCTAssertEqual(LanAddress.parseUsableIpv4(" 10.0.2.15 "), "10.0.2.15")

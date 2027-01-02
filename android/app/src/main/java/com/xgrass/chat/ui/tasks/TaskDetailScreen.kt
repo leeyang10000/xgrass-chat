@@ -27,8 +27,6 @@ import androidx.compose.foundation.lazy.layout.LazyLayoutCacheWindow
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.StopCircle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -79,7 +77,6 @@ import com.xgrass.chat.ui.components.ErrorBanner
 import com.xgrass.chat.ui.components.LoadingChatState
 import com.xgrass.chat.ui.components.LocalChatCodeBlockState
 import com.xgrass.chat.ui.components.QuestionCardView
-import com.xgrass.chat.ui.components.XInlineIconButton
 import com.xgrass.chat.ui.components.rememberChatFollowController
 import com.xgrass.chat.ui.components.taskStatusLabel
 import com.xgrass.chat.ui.rememberVoiceInput
@@ -132,7 +129,7 @@ fun TaskDetailScreen(
             .imePadding(),
     ) {
         if (payload == null) {
-            TaskDetailHeader(taskId = taskId, payload = payload, en = en, status = status, subAgentId = state.subAgentId, onBack = onBack, onInterrupt = controller::interruptSubAgent)
+            TaskDetailHeader(taskId = taskId, payload = payload, en = en, status = status, onBack = onBack)
             DividerLine()
             Column(
                 Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(24.dp),
@@ -170,7 +167,7 @@ fun TaskDetailScreen(
                     .onSizeChanged { headerOverlayHeightPx = it.height }
                     .chatSurface(ChatSurface.Header),
             ) {
-                TaskDetailHeader(taskId = taskId, payload = payload, en = en, status = status, subAgentId = state.subAgentId, onBack = onBack, onInterrupt = controller::interruptSubAgent)
+                TaskDetailHeader(taskId = taskId, payload = payload, en = en, status = status, onBack = onBack)
             }
         }
     }
@@ -368,26 +365,13 @@ private fun TaskDetailHeader(
     payload: TaskPreviewPayload?,
     en: Boolean,
     status: String,
-    subAgentId: Int,
     onBack: () -> Unit,
-    onInterrupt: () -> Unit,
 ) {
-    val c = LocalXColors.current
     val header = taskHeaderText(taskId, payload, status.takeIf { it.isNotBlank() }?.let { statusLabel(it, en) }, en)
     TopBar(
         title = header.title,
         subtitle = header.subtitle,
         onBack = onBack,
-        actions = {
-            if (canInterruptTask(status, subAgentId)) {
-                XInlineIconButton(
-                    icon = Icons.Outlined.StopCircle,
-                    contentDescription = if (en) "Interrupt sub-agent" else "中断子代理",
-                    onClick = onInterrupt,
-                    tint = c.red,
-                )
-            }
-        },
     )
 }
 
