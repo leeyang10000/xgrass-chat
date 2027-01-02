@@ -1780,6 +1780,24 @@ async fn protocol_fixture_dynamic_port_http_mcp_host_api_and_revocation() {
     let mcp_url = http_mcp.url.clone();
     assert!(!format!("{mcp:?}").contains(&token));
 
+    // A later capability snapshot (task preview, settings meta) must not
+    // rotate the token out from under a worker still holding the first one.
+    let caps_again = manager.worker_capabilities(7);
+    let token_again = caps_again
+        .iter()
+        .find(|cap| cap.key == key)
+        .expect("app capability")
+        .mcp
+        .iter()
+        .find(|server| server.name == "fixture")
+        .expect("http mcp capability")
+        .http
+        .as_ref()
+        .expect("http mcp metadata")
+        .token
+        .clone();
+    assert_eq!(token, token_again);
+
     async fn rpc(url: &str, token: Option<&str>, body: Value) -> reqwest::Response {
         let client = reqwest::Client::new();
         let mut request = client

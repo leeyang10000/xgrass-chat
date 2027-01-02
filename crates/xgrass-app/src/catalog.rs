@@ -312,7 +312,7 @@ pub(crate) struct ManagerInner {
 }
 
 /// Authorization binding for one short-lived HTTP MCP bearer token.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpTokenBinding {
     pub key: AppKey,
     pub server: String,
@@ -350,38 +350,8 @@ impl ManagerInner {
         task_id: i64,
         generation: u64,
     ) -> String {
-        let token = format!("xgm_{}", uuid::Uuid::new_v4().simple());
         let mut tokens = self.mcp_tokens.lock().expect("mcp tokens lock");
-        // Bound per app: drop stale tokens from older generations and cap
-        // accumulation from repeated worker turns.
-        tokens.retain(|_, binding| {
-            !(&binding.key == key
-                && (binding.generation != generation
-                    || binding.server == server && binding.task_id == task_id))
-        });
-        let app_count = tokens
-            .values()
-            .filter(|binding| &binding.key == key)
-            .count();
-        if app_count >= 128 {
-            let oldest = tokens
-                .iter()
-                .find(|(_, binding)| &binding.key == key)
-                .map(|(token, _)| token.clone());
-            if let Some(oldest) = oldest {
-                tokens.remove(&oldest);
-            }
-        }
-        tokens.insert(
-            token.clone(),
-            McpTokenBinding {
-                key: key.clone(),
-                server: server.to_string(),
-                task_id,
-                generation,
-            },
-        );
-        token
+        issue_or_reuse_mcp_token(&mut tokens, key, server, task_id, generation)
     }
 
     pub(crate) fn resolve_mcp_token(
@@ -425,6 +395,52 @@ impl ManagerInner {
         }
         Ok(binding)
     }
+}
+
+/// Reuse the live token for this app/server/task/generation. Snapshots
+/// (task preview, settings meta, later worker turns) used to mint a new
+/// token and drop the previous one, so a worker still holding the old
+/// bearer got HTTP 401 `invalid or expired MCP bearer token` on initialize.
+fn issue_or_reuse_mcp_token(
+    tokens: &mut HashMap<String, McpTokenBinding>,
+    key: &AppKey,
+    server: &str,
+    task_id: i64,
+    generation: u64,
+) -> String {
+    tokens.retain(|_, binding| !(&binding.key == key && binding.generation != generation));
+    if let Some((existing, _)) = tokens.iter().find(|(_, binding)| {
+        &binding.key == key
+            && binding.server == server
+            && binding.task_id == task_id
+            && binding.generation == generation
+    }) {
+        return existing.clone();
+    }
+    let app_count = tokens
+        .values()
+        .filter(|binding| &binding.key == key)
+        .count();
+    if app_count >= 128 {
+        let oldest = tokens
+            .iter()
+            .find(|(_, binding)| &binding.key == key)
+            .map(|(token, _)| token.clone());
+        if let Some(oldest) = oldest {
+            tokens.remove(&oldest);
+        }
+    }
+    let token = format!("xgm_{}", uuid::Uuid::new_v4().simple());
+    tokens.insert(
+        token.clone(),
+        McpTokenBinding {
+            key: key.clone(),
+            server: server.to_string(),
+            task_id,
+            generation,
+        },
+    );
+    token
 }
 
 /// Cached static UI file body plus validators for 304 responses.
@@ -1193,8 +1209,9 @@ impl AppManager {
     }
 
     /// Build the MCP capability snapshot for one running app and task. HTTP
-    /// MCP entries receive a fresh short-lived bearer token bound to the app's
-    /// current run generation and task.
+    /// MCP entries reuse the bearer token already bound to this app, server,
+    /// task and run generation so preview/meta snapshots cannot 401 a live
+    /// worker's `load_tools` connection.
     fn command_mcp_capabilities(&self, app: &InstalledApp, task_id: i64) -> Vec<AppMcpCapability> {
         let gateway_port = self.gateway_port();
         let env = app.process_env(gateway_port);
@@ -2353,7 +2370,9 @@ fn load_app_skill(app: &InstalledApp, relative: &str) -> Result<AppSkillCapabili
 
 #[cfg(test)]
 mod tests {
-    use super::version_is_newer;
+    use super::{issue_or_reuse_mcp_token, version_is_newer, McpTokenBinding};
+    use crate::AppKey;
+    use std::collections::HashMap;
 
     #[test]
     fn builtin_browser_patch_is_newer_than_previous_seed() {
@@ -2364,5 +2383,35 @@ mod tests {
         assert!(version_is_newer("0.4.0", "0.3.0"));
         assert!(version_is_newer("0.3.0", "0.2.0"));
         assert!(version_is_newer("0.2.0", "0.1.0"));
+    }
+
+    #[test]
+    fn mcp_token_snapshots_reuse_the_live_binding() {
+        let key = AppKey::Release {
+            id: "browser".into(),
+        };
+        let mut tokens = HashMap::new();
+        let first = issue_or_reuse_mcp_token(&mut tokens, &key, "browser", 36, 1);
+        let second = issue_or_reuse_mcp_token(&mut tokens, &key, "browser", 36, 1);
+        assert_eq!(first, second);
+        assert_eq!(tokens.len(), 1);
+
+        let other_task = issue_or_reuse_mcp_token(&mut tokens, &key, "browser", 37, 1);
+        assert_ne!(first, other_task);
+        assert_eq!(tokens.len(), 2);
+
+        let rotated = issue_or_reuse_mcp_token(&mut tokens, &key, "browser", 36, 2);
+        assert_ne!(first, rotated);
+        assert!(!tokens.contains_key(&first));
+        assert_eq!(tokens.len(), 1);
+        assert_eq!(
+            tokens.get(&rotated),
+            Some(&McpTokenBinding {
+                key,
+                server: "browser".into(),
+                task_id: 36,
+                generation: 2,
+            })
+        );
     }
 }
