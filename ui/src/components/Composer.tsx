@@ -61,7 +61,13 @@ import {
   markLocalFile,
   osFilePath,
 } from "../lib/localAttachment";
-import { ASR_MAX_SECONDS, prepareHostAsrPcm } from "../lib/asr";
+import {
+  ASR_LISTEN_ARM_MS,
+  ASR_MAX_SECONDS,
+  dictationFailureReason,
+  pickRecorderMime,
+  prepareHostAsrPcm,
+} from "../lib/asr";
 import { transport } from "../transport";
 import type { Translator } from "../locale/translate";
 
@@ -134,6 +140,10 @@ function dictationConstructor(): DictationConstructor | null {
     webkitSpeechRecognition?: DictationConstructor;
   };
   return scope.SpeechRecognition ?? scope.webkitSpeechRecognition ?? null;
+}
+
+function mediaDictationAvailable(): boolean {
+  return typeof navigator !== "undefined" && Boolean(navigator.mediaDevices?.getUserMedia);
 }
 
 /** Join dictated text to what is already written, spacing Latin words only. */
@@ -256,12 +266,17 @@ export function Composer({
   const composing = useRef(false);
   const dictation = useRef<Dictation | null>(null);
   const dictationBase = useRef("");
+  const hostCapture = useRef(false);
+  const hostCaptureGen = useRef(0);
+  const hostArmedAt = useRef(0);
   const hostRecord = useRef<{
     stream: MediaStream;
-    context: AudioContext;
-    processor: ScriptProcessorNode;
-    chunks: Float32Array[];
-    startedAt: number;
+    startedAtMs: number;
+    recorder?: MediaRecorder;
+    blobs?: Blob[];
+    context?: AudioContext;
+    processor?: ScriptProcessorNode;
+    chunks?: Float32Array[];
   } | null>(null);
   const addFilesRef = useRef<(selected: FileList | File[] | null) => void>(() => {});
   const blockedRef = useRef(false);
@@ -269,7 +284,6 @@ export function Composer({
   // already saw so the same files are never added twice.
   const htmlDropAtRef = useRef(0);
 
-  const [micSupported, setMicSupported] = useState(false);
   const [hostAsrReady, setHostAsrReady] = useState(false);
   const [listening, setListening] = useState(false);
   const [transcribing, setTranscribing] = useState(false);
@@ -295,17 +309,24 @@ export function Composer({
     };
     refresh();
     const timer = window.setInterval(refresh, 8000);
-    setMicSupported(Boolean(dictationConstructor()));
     return () => {
       cancelled = true;
       window.clearInterval(timer);
       dictation.current?.abort();
       dictation.current = null;
+      hostCapture.current = false;
       const session = hostRecord.current;
       hostRecord.current = null;
-      session?.processor.disconnect();
+      if (session?.recorder && session.recorder.state !== "inactive") {
+        try {
+          session.recorder.stop();
+        } catch {
+          // already stopped
+        }
+      }
+      session?.processor?.disconnect();
       session?.stream.getTracks().forEach((track) => track.stop());
-      void session?.context.close();
+      void session?.context?.close();
     };
   }, []);
 
@@ -606,16 +627,55 @@ export function Composer({
   const finishHostClip = useCallback(async () => {
     const session = hostRecord.current;
     hostRecord.current = null;
+    hostCapture.current = false;
     setListening(false);
     if (!session) return;
-    session.processor.disconnect();
-    session.stream.getTracks().forEach((track) => track.stop());
-    const sampleRate = session.context.sampleRate || 16_000;
-    void session.context.close();
-    if (!session.chunks.length) return;
+    const recorder = session.recorder;
+    session.processor?.disconnect();
+    void session.context?.close();
     setTranscribing(true);
     try {
-      const prepared = prepareHostAsrPcm(session.chunks, sampleRate);
+      let samples: Float32Array = new Float32Array(0);
+      let sampleRate = session.context?.sampleRate || 16_000;
+      if (recorder) {
+        const blob = await new Promise<Blob>((resolve) => {
+          const blobs = session.blobs ?? [];
+          recorder.ondataavailable = (event) => {
+            if (event.data.size) blobs.push(event.data);
+          };
+          recorder.onstop = () =>
+            resolve(new Blob(blobs, { type: recorder.mimeType || "audio/mp4" }));
+          if (recorder.state === "inactive") {
+            resolve(new Blob(blobs, { type: recorder.mimeType || "audio/mp4" }));
+            return;
+          }
+          try {
+            recorder.stop();
+          } catch {
+            resolve(new Blob(blobs, { type: recorder.mimeType || "audio/mp4" }));
+          }
+        });
+        session.stream.getTracks().forEach((track) => track.stop());
+        if (!blob.size) return;
+        const AudioCtx =
+          window.AudioContext ||
+          (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+        if (!AudioCtx) throw new Error("no AudioContext");
+        const context = new AudioCtx();
+        try {
+          const decoded = await context.decodeAudioData(await blob.arrayBuffer());
+          samples = decoded.getChannelData(0);
+          sampleRate = decoded.sampleRate;
+        } finally {
+          void context.close();
+        }
+      } else if (session.chunks?.length) {
+        session.stream.getTracks().forEach((track) => track.stop());
+        samples = prepareHostAsrPcm(session.chunks, sampleRate).samples;
+      } else {
+        session.stream.getTracks().forEach((track) => track.stop());
+      }
+      const prepared = prepareHostAsrPcm([samples], sampleRate);
       if (!prepared.samples.length) return;
       const result = await transport.asrTranscribe({
         pcmBase64: prepared.pcmBase64,
@@ -627,15 +687,22 @@ export function Composer({
         const current = textarea.current?.value ?? value;
         onChange(appendDictation(current, text));
       }
-    } catch {
-      toast.error(t("composer.dictationFailed"));
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error ?? "");
+      toast.error(
+        /not loaded|no SenseVoice|onnx host is not attached/i.test(message)
+          ? t("composer.dictationNeedModel")
+          : t("composer.dictationError", { reason: dictationFailureReason(error) }),
+      );
     } finally {
       setTranscribing(false);
     }
   }, [onChange, t, value]);
 
   const stopHostDictation = useCallback(() => {
+    hostCaptureGen.current += 1;
     if (!hostRecord.current) {
+      hostCapture.current = false;
       setListening(false);
       return;
     }
@@ -643,7 +710,7 @@ export function Composer({
   }, [finishHostClip]);
 
   const stopDictation = useCallback(() => {
-    if (hostRecord.current) stopHostDictation();
+    if (hostCapture.current || hostRecord.current) stopHostDictation();
     else stopWebDictation();
   }, [stopHostDictation, stopWebDictation]);
 
@@ -689,74 +756,126 @@ export function Composer({
     }
   }, [onChange, value]);
 
+  const failHostDictation = useCallback(
+    (error: unknown) => {
+      hostCapture.current = false;
+      hostRecord.current = null;
+      setListening(false);
+      const reason = dictationFailureReason(error);
+      toast.error(
+        reason === "NotAllowedError" || reason === "PermissionDeniedError"
+          ? t("composer.dictationMicDenied")
+          : t("composer.dictationError", { reason }),
+      );
+    },
+    [t],
+  );
+
   const startHostDictation = useCallback(async () => {
+    if (hostCapture.current || hostRecord.current) return;
     if (!navigator.mediaDevices?.getUserMedia) {
-      toast.error(t("composer.dictationUnsupported"));
+      failHostDictation("no getUserMedia");
       return;
     }
+    const gen = ++hostCaptureGen.current;
+    hostCapture.current = true;
+    hostArmedAt.current = Date.now();
+    setListening(true);
     let stream: MediaStream;
     try {
-      stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1 } });
-    } catch {
-      toast.error(t("composer.dictationMicDenied"));
-      return;
-    }
-    const AudioCtx =
-      window.AudioContext ||
-      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-    if (!AudioCtx) {
-      stream.getTracks().forEach((track) => track.stop());
-      toast.error(t("composer.dictationUnsupported"));
-      return;
-    }
-    const context = new AudioCtx();
-    const source = context.createMediaStreamSource(stream);
-    const processor = context.createScriptProcessor(4096, 1, 1);
-    const mute = context.createGain();
-    mute.gain.value = 0;
-    const chunks: Float32Array[] = [];
-    const session = { stream, context, processor, chunks, startedAt: context.currentTime };
-    hostRecord.current = session;
-    processor.onaudioprocess = (event) => {
-      chunks.push(new Float32Array(event.inputBuffer.getChannelData(0)));
-      if (context.currentTime - session.startedAt >= ASR_MAX_SECONDS) {
-        void finishHostClip();
+      // First statement that needs the user gesture. Do not construct
+      // AudioContext first — that spends the gesture and WKWebView denies the mic.
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    } catch (error) {
+      if (hostCaptureGen.current === gen) failHostDictation(error);
+      else {
+        hostCapture.current = false;
+        setListening(false);
       }
-    };
-    source.connect(processor);
-    processor.connect(mute);
-    mute.connect(context.destination);
-    setListening(true);
-  }, [finishHostClip, t]);
-
-  const voiceAvailable = hostAsrReady || micSupported;
+      return;
+    }
+    if (hostCaptureGen.current !== gen) {
+      stream.getTracks().forEach((track) => track.stop());
+      return;
+    }
+    try {
+      const mime = pickRecorderMime();
+      if (typeof MediaRecorder !== "undefined") {
+        const recorder = mime
+          ? new MediaRecorder(stream, { mimeType: mime })
+          : new MediaRecorder(stream);
+        const blobs: Blob[] = [];
+        const session = { stream, startedAtMs: Date.now(), recorder, blobs };
+        hostRecord.current = session;
+        recorder.ondataavailable = (event) => {
+          if (event.data.size) blobs.push(event.data);
+        };
+        recorder.onerror = () => {
+          if (hostRecord.current === session) void finishHostClip();
+        };
+        try {
+          recorder.start(250);
+        } catch {
+          recorder.start();
+        }
+        window.setTimeout(() => {
+          if (hostRecord.current === session) void finishHostClip();
+        }, ASR_MAX_SECONDS * 1000);
+        return;
+      }
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (!AudioCtx) throw new Error("no AudioContext");
+      const context = new AudioCtx();
+      if (context.state === "suspended") await context.resume();
+      const source = context.createMediaStreamSource(stream);
+      const processor = context.createScriptProcessor(4096, 1, 1);
+      const mute = context.createGain();
+      mute.gain.value = 0;
+      const chunks: Float32Array[] = [];
+      const session = {
+        stream,
+        startedAtMs: Date.now(),
+        context,
+        processor,
+        chunks,
+      };
+      hostRecord.current = session;
+      processor.onaudioprocess = (event) => {
+        chunks.push(new Float32Array(event.inputBuffer.getChannelData(0)));
+        if (Date.now() - session.startedAtMs >= ASR_MAX_SECONDS * 1000) {
+          void finishHostClip();
+        }
+      };
+      source.connect(processor);
+      processor.connect(mute);
+      mute.connect(context.destination);
+    } catch (error) {
+      stream.getTracks().forEach((track) => track.stop());
+      if (hostCaptureGen.current === gen) failHostDictation(error);
+    }
+  }, [failHostDictation, finishHostClip]);
 
   const toggleDictation = () => {
     if (transcribing) return;
-    if (listening) {
+    const live = Boolean(hostCapture.current || hostRecord.current || listening);
+    if (live) {
+      if (Date.now() - hostArmedAt.current < ASR_LISTEN_ARM_MS) return;
       stopDictation();
       return;
     }
-    void (async () => {
-      let ready = hostAsrReady;
-      try {
-        const status = await transport.asrStatus();
-        ready = Boolean(status.ready);
-        setHostAsrReady(ready);
-      } catch {
-        ready = false;
-        setHostAsrReady(false);
-      }
-      if (ready) {
-        await startHostDictation();
-        return;
-      }
-      if (micSupported) {
-        startWebDictation();
-        return;
-      }
-      toast.error(t("composer.dictationUnsupported"));
-    })();
+    const webSpeech = Boolean(dictationConstructor());
+    const canHostCapture = mediaDictationAvailable();
+    if (canHostCapture && (hostAsrReady || !webSpeech)) {
+      void startHostDictation();
+      return;
+    }
+    if (webSpeech) {
+      startWebDictation();
+      return;
+    }
+    toast.error(t("composer.dictationUnsupported"));
   };
 
   const changeValue = (next: string) => {
@@ -768,11 +887,20 @@ export function Composer({
     if (listening) {
       // Drop any trailing dictation results so they don't refill the cleared draft.
       dictation.current?.abort();
+      hostCaptureGen.current += 1;
+      hostCapture.current = false;
       const session = hostRecord.current;
       hostRecord.current = null;
-      session?.processor.disconnect();
+      if (session?.recorder && session.recorder.state !== "inactive") {
+        try {
+          session.recorder.stop();
+        } catch {
+          // already stopped
+        }
+      }
+      session?.processor?.disconnect();
       session?.stream.getTracks().forEach((track) => track.stop());
-      void session?.context.close();
+      void session?.context?.close();
       setListening(false);
     }
     if (!canSend) return;
@@ -891,11 +1019,12 @@ export function Composer({
   // The idle mic occupies the primary send seat; while a run is active it
   // demotes to a secondary outlined button beside send/stop.
   const micPrimary = !running && !canSend;
-  const micClass = listening || transcribing
-    ? "composer-mic mic-listening"
-    : micPrimary
-      ? "send-button composer-mic"
-      : "composer-icon-button composer-mic mic-secondary";
+  const micClass = [
+    micPrimary ? "send-button composer-mic" : "composer-icon-button composer-mic mic-secondary",
+    listening || transcribing ? "mic-listening" : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
   const micLabel = transcribing
     ? t("composer.dictationTranscribing")
     : listening
@@ -906,14 +1035,18 @@ export function Composer({
       type="button"
       className={micClass}
       aria-label={micLabel}
-      title={
-        voiceAvailable || transcribing
-          ? micLabel
-          : t("composer.dictationUnsupported")
-      }
-      aria-pressed={listening}
-      disabled={!voiceAvailable || transcribing}
-      onClick={toggleDictation}
+      title={micLabel}
+      disabled={transcribing}
+      onPointerDown={(event) => {
+        if (event.button !== 0) return;
+        event.preventDefault();
+        toggleDictation();
+      }}
+      onKeyDown={(event) => {
+        if (event.key !== " " && event.key !== "Enter") return;
+        event.preventDefault();
+        toggleDictation();
+      }}
     >
       <AudioLines
         size={listening || micPrimary ? 18 : 16}
@@ -1117,9 +1250,13 @@ export function Composer({
                 rows={1}
                 value={value}
                 placeholder={
-                  planActive
-                    ? t("composer.planPlaceholder")
-                    : placeholder ?? t("composer.placeholder")
+                  transcribing
+                    ? t("composer.dictationTranscribing")
+                    : listening
+                      ? t("composer.dictationListening")
+                      : planActive
+                        ? t("composer.planPlaceholder")
+                        : placeholder ?? t("composer.placeholder")
                 }
                 autoComplete="off"
                 spellCheck={false}

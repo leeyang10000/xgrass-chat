@@ -13,6 +13,7 @@ use futures::StreamExt;
 use serde_json::{json, Value};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::webview::{PermissionKind, PermissionResponse};
 use tauri::{Emitter, Manager, State, WebviewWindowBuilder};
 use tauri_plugin_notification::NotificationExt;
 
@@ -184,6 +185,10 @@ fn create_main_window(
     let handle = app.handle().clone();
     let builder = WebviewWindowBuilder::from_config(app.handle(), &window_config)?
         .initialization_script_for_all_frames(WEBVIEW_LINK_NEW_TAB_SCRIPT)
+        .on_permission_request(|_, kind| match kind {
+            PermissionKind::Microphone => PermissionResponse::Allow,
+            _ => PermissionResponse::Default,
+        })
         .on_new_window(move |url, _features| {
             emit_desktop_open_url(&handle, &url);
             tauri::webview::NewWindowResponse::Deny
@@ -198,7 +203,12 @@ fn create_main_window(
         .decorations(true)
         .hidden_title(true)
         .title_bar_style(tauri::TitleBarStyle::Overlay)
-        .initialization_script("document.documentElement.classList.add('tauri-macos');");
+        .initialization_script("document.documentElement.classList.add('tauri-macos');")
+        .on_page_load(|window, payload| {
+            if payload.event() == tauri::webview::PageLoadEvent::Finished {
+                restyle_macos_ns_handle(&window);
+            }
+        });
     Ok(builder.build()?)
 }
 
@@ -667,86 +677,299 @@ const MACOS_TRAFFIC_LIGHT_X: f64 = 16.0;
 /// back into the next layout and make the lights jitter.
 #[cfg(target_os = "macos")]
 const MACOS_TRAFFIC_LIGHT_SPACING: f64 = 20.0;
-/// Caption-button view height used for a stable origin.y. Measuring the live
-/// frame jitters because hover and live-resize both change the control size.
+/// Caption-button view height. In a 42pt bar, origin.y 14 puts the 12pt
+/// glyph on the same midline as the 32px HTML collapse control.
 #[cfg(target_os = "macos")]
 const MACOS_TRAFFIC_LIGHT_SIZE: f64 = 14.0;
 
+/// AppKit resets the overlay titlebar on every live-resize layout pass,
+/// *after* Tauri's `Resized` event. An invisible NSView in the titlebar
+/// (and the content view) re-pins from `layout` / `drawRect` the same way
+/// wry's `WryWebViewParent` does — late enough to stick.
+#[cfg(target_os = "macos")]
+mod macos_caption_pin {
+    use std::cell::Cell;
+
+    use objc2::rc::Retained;
+    use objc2::{define_class, msg_send, ClassType, MainThreadMarker, MainThreadOnly};
+    use objc2_app_kit::{NSAutoresizingMaskOptions, NSView};
+    use objc2_foundation::{NSPoint, NSRect, NSSize};
+
+    thread_local! {
+        static PINNING: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(super) struct CaptionPinIvars;
+
+    define_class!(
+        #[unsafe(super(NSView))]
+        #[thread_kind = MainThreadOnly]
+        #[name = "XgrassCaptionPinView"]
+        #[ivars = CaptionPinIvars]
+        pub(super) struct CaptionPinView;
+
+        impl CaptionPinView {
+            #[unsafe(method_id(hitTest:))]
+            fn hit_test(&self, _point: NSPoint) -> Option<Retained<NSView>> {
+                None
+            }
+
+            #[unsafe(method(isOpaque))]
+            fn is_opaque(&self) -> bool {
+                false
+            }
+
+            #[unsafe(method(layout))]
+            fn layout(&self) {
+                unsafe {
+                    let _: () = msg_send![super(self), layout];
+                }
+                self.repin();
+                self.setNeedsDisplay(true);
+            }
+
+            #[unsafe(method(viewWillDraw))]
+            fn view_will_draw(&self) {
+                unsafe {
+                    let _: () = msg_send![super(self), viewWillDraw];
+                }
+                self.repin();
+            }
+
+            #[unsafe(method(drawRect:))]
+            fn draw_rect(&self, _dirty: NSRect) {
+                self.repin();
+            }
+
+            #[unsafe(method(resizeWithOldSuperviewSize:))]
+            fn resize_with_old_superview_size(&self, old_size: NSSize) {
+                unsafe {
+                    let _: () = msg_send![super(self), resizeWithOldSuperviewSize: old_size];
+                }
+                self.repin();
+            }
+
+            #[unsafe(method(viewDidEndLiveResize))]
+            fn view_did_end_live_resize(&self) {
+                unsafe {
+                    let _: () = msg_send![super(self), viewDidEndLiveResize];
+                }
+                self.repin();
+            }
+        }
+    );
+
+    impl CaptionPinView {
+        fn repin(&self) {
+            if let Some(window) = self.window() {
+                super::position_macos_caption_buttons(&window);
+            }
+        }
+
+        pub(super) fn attach(parent: &NSView) {
+            for sub in parent.subviews().iter() {
+                if sub.class() == Self::class() {
+                    return;
+                }
+            }
+            let mtm = MainThreadMarker::from(parent);
+            let bounds = parent.bounds();
+            let this = Self::alloc(mtm).set_ivars(CaptionPinIvars);
+            let pin: Retained<Self> =
+                unsafe { msg_send![super(this), initWithFrame: bounds] };
+            pin.setAutoresizingMask(
+                NSAutoresizingMaskOptions::ViewWidthSizable
+                    | NSAutoresizingMaskOptions::ViewHeightSizable,
+            );
+            parent.addSubview(&pin);
+        }
+    }
+
+    pub(super) fn with_pin_guard(body: impl FnOnce()) {
+        if PINNING.with(|flag| flag.replace(true)) {
+            return;
+        }
+        body();
+        PINNING.with(|flag| flag.set(false));
+    }
+}
+
 /// Put close / miniaturize / zoom on the vertical center of the 42pt top bar.
 ///
-/// AppKit resets these views on layout. Pin them with fixed geometry and
-/// autoresizing masks so width/height changes cannot drift the lights.
+/// Button frames live in the widget superview (`NSTitlebarView`), which may
+/// fill the 42pt container or sit as a short strip. Always specify the
+/// target in **titlebar** space and convert, so y=0 cannot pin the lights
+/// to the content-card edge on first show.
 #[cfg(target_os = "macos")]
 fn position_macos_caption_buttons(ns_window: &objc2_app_kit::NSWindow) {
     use objc2_app_kit::{NSAutoresizingMaskOptions, NSWindowButton};
     use objc2_foundation::NSPoint;
 
-    let Some(close) = ns_window.standardWindowButton(NSWindowButton::CloseButton) else {
-        return;
-    };
-    let Some(miniaturize) = ns_window.standardWindowButton(NSWindowButton::MiniaturizeButton)
-    else {
-        return;
-    };
-    let zoom = ns_window.standardWindowButton(NSWindowButton::ZoomButton);
-    // SAFETY: caption buttons are attached to the live titlebar view tree.
-    let Some(button_bar) = (unsafe { close.superview() }) else {
-        return;
-    };
-    let Some(title_bar) = (unsafe { button_bar.superview() }) else {
-        return;
-    };
+    macos_caption_pin::with_pin_guard(|| {
+        let Some(close) = ns_window.standardWindowButton(NSWindowButton::CloseButton) else {
+            return;
+        };
+        let Some(miniaturize) = ns_window.standardWindowButton(NSWindowButton::MiniaturizeButton)
+        else {
+            return;
+        };
+        let zoom = ns_window.standardWindowButton(NSWindowButton::ZoomButton);
+        // SAFETY: caption buttons are attached to the live titlebar view tree.
+        let Some(button_bar) = (unsafe { close.superview() }) else {
+            return;
+        };
+        let Some(title_bar) = (unsafe { button_bar.superview() }) else {
+            return;
+        };
+        let Some(parent_view) = (unsafe { title_bar.superview() }) else {
+            return;
+        };
 
-    // Position in the titlebar's superview, not `NSWindow.frame`: during live
-    // resize those two sizes disagree for a frame and the lights jump.
-    let parent = unsafe { title_bar.superview() }
-        .map(|view| view.frame())
-        .unwrap_or_else(|| ns_window.frame());
+        title_bar.setAutoresizingMask(
+            NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewMinYMargin,
+        );
+        button_bar.setAutoresizingMask(
+            NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
+        );
 
-    let mut title_bar_rect = title_bar.frame();
-    title_bar_rect.origin.x = 0.0;
-    title_bar_rect.origin.y = (parent.size.height - MACOS_TOPBAR_HEIGHT).max(0.0);
-    title_bar_rect.size.width = parent.size.width;
-    title_bar_rect.size.height = MACOS_TOPBAR_HEIGHT;
-    // Full width, glued to the top. Omit MinXMargin so the bar stays left
-    // anchored while the window grows.
-    title_bar.setAutoresizingMask(
-        NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewMinYMargin,
-    );
-    title_bar.setFrame(title_bar_rect);
+        // Keep the overlay bar 42pt even while AppKit tries to collapse it to
+        // the 28pt system titlebar during live-resize. Always write the frame:
+        // a drifted-check lets AppKit win the pass after Tauri's Resized event.
+        let parent_bounds = parent_view.bounds();
+        let mut title_bar_rect = title_bar.frame();
+        let origin_y = (parent_bounds.size.height - MACOS_TOPBAR_HEIGHT).max(0.0);
+        title_bar_rect.origin.x = 0.0;
+        title_bar_rect.origin.y = origin_y;
+        title_bar_rect.size.width = parent_bounds.size.width;
+        title_bar_rect.size.height = MACOS_TOPBAR_HEIGHT;
+        title_bar.setFrame(title_bar_rect);
 
-    // Widget cluster stays top-left inside the 42pt bar and does not stretch
-    // with window width (that stretch was the horizontal jitter).
-    button_bar.setAutoresizingMask(
-        NSAutoresizingMaskOptions::ViewMaxXMargin | NSAutoresizingMaskOptions::ViewMinYMargin,
-    );
+        let title_bounds = title_bar.bounds();
+        if (button_bar.frame().size.height - title_bounds.size.height).abs() > 0.5
+            || (button_bar.frame().size.width - title_bounds.size.width).abs() > 0.5
+            || button_bar.frame().origin.x.abs() > 0.5
+            || button_bar.frame().origin.y.abs() > 0.5
+        {
+            button_bar.setFrame(title_bounds);
+        }
 
-    let origin_y = ((MACOS_TOPBAR_HEIGHT - MACOS_TRAFFIC_LIGHT_SIZE) / 2.0).max(0.0);
-    let pin = NSAutoresizingMaskOptions::ViewMaxXMargin
-        | NSAutoresizingMaskOptions::ViewMinYMargin
-        | NSAutoresizingMaskOptions::ViewMaxYMargin;
-    let mut buttons = vec![close, miniaturize];
-    if let Some(zoom) = zoom {
-        buttons.push(zoom);
-    }
-    for (index, button) in buttons.into_iter().enumerate() {
-        button.setAutoresizingMask(pin);
-        button.setFrameOrigin(NSPoint {
-            x: MACOS_TRAFFIC_LIGHT_X + index as f64 * MACOS_TRAFFIC_LIGHT_SPACING,
-            y: origin_y,
-        });
-    }
+        let desired_y = ((MACOS_TOPBAR_HEIGHT - MACOS_TRAFFIC_LIGHT_SIZE) / 2.0).max(0.0);
+        let mut buttons = vec![close, miniaturize];
+        if let Some(zoom) = zoom {
+            buttons.push(zoom);
+        }
+        for (index, button) in buttons.into_iter().enumerate() {
+            // Horizontal only: vertical position is the converted titlebar y.
+            button.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMaxXMargin);
+            let in_titlebar = NSPoint {
+                x: MACOS_TRAFFIC_LIGHT_X + index as f64 * MACOS_TRAFFIC_LIGHT_SPACING,
+                y: desired_y,
+            };
+            button.setFrameOrigin(title_bar.convertPoint_toView(in_titlebar, Some(&button_bar)));
+        }
+
+        macos_caption_pin::CaptionPinView::attach(&title_bar);
+        if let Some(content) = ns_window.contentView() {
+            macos_caption_pin::CaptionPinView::attach(&content);
+        }
+    });
 }
 
 #[cfg(target_os = "macos")]
-fn restyle_macos_caption(window: &tauri::Window) {
-    let Ok(ptr) = window.ns_window() else {
-        return;
-    };
+fn restyle_macos_ns_window(ptr: *mut std::ffi::c_void) {
     // SAFETY: Tauri returns the live NSWindow for this labeled window.
     let ns_window: &objc2_app_kit::NSWindow =
         unsafe { &*ptr.cast::<objc2_app_kit::NSWindow>() };
     position_macos_caption_buttons(ns_window);
+}
+
+#[cfg(target_os = "macos")]
+static MACOS_CAPTION_PIN_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(target_os = "macos")]
+fn restyle_macos_caption_now(window: &tauri::Window) {
+    let Ok(ptr) = window.ns_window() else {
+        return;
+    };
+    restyle_macos_ns_window(ptr);
+}
+
+#[cfg(target_os = "macos")]
+fn restyle_macos_caption(window: &tauri::Window) {
+    restyle_macos_caption_now(window);
+    // AppKit resets the overlay bar after the last Resized event of a drag.
+    // Re-pin once the live-resize has actually ended.
+    use std::sync::atomic::Ordering;
+    let gen = MACOS_CAPTION_PIN_GEN.fetch_add(1, Ordering::Relaxed) + 1;
+    let window = window.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(48)).await;
+        if MACOS_CAPTION_PIN_GEN.load(Ordering::Relaxed) != gen {
+            return;
+        }
+        let posted = window.clone();
+        let _ = window.run_on_main_thread(move || restyle_macos_caption_now(&posted));
+    });
+}
+
+#[cfg(target_os = "macos")]
+fn restyle_macos_ns_handle(window: &tauri::WebviewWindow) {
+    let Ok(ptr) = window.ns_window() else {
+        return;
+    };
+    restyle_macos_ns_window(ptr);
+}
+
+/// AppKit rebuilds the overlay titlebar after the first display and stomps
+/// the frames we set in `style_window`. Re-pin after layout has settled —
+/// the same pass that a manual resize already triggered.
+#[cfg(target_os = "macos")]
+fn schedule_macos_caption(window: &tauri::WebviewWindow) {
+    restyle_macos_ns_handle(window);
+    let window = window.clone();
+    tauri::async_runtime::spawn(async move {
+        for delay_ms in [0_u64, 16, 64, 250] {
+            if delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            }
+            let posted = window.clone();
+            let _ = window.run_on_main_thread(move || restyle_macos_ns_handle(&posted));
+        }
+    });
+}
+
+/// WKWebView keeps getUserMedia off until `_mediaCaptureEnabled` is set. wry
+/// never flips it, so the composer mic would paint listening then fail instantly.
+#[cfg(target_os = "macos")]
+fn enable_macos_media_capture(view: &objc2_app_kit::NSView) {
+    use objc2::msg_send;
+    use objc2::rc::Retained;
+    use objc2::runtime::{AnyObject, NSObjectProtocol, Sel};
+    use objc2_foundation::{NSNumber, NSString};
+
+    let selector = Sel::register(c"_setMediaCaptureEnabled:");
+    if view.respondsToSelector(selector) {
+        // SAFETY: WKWebView implements this private BOOL setter when the
+        // selector exists (macOS 10.13+). The view is alive on the main thread.
+        let _: () = unsafe { msg_send![view, _setMediaCaptureEnabled: true] };
+    }
+
+    let config_sel = Sel::register(c"configuration");
+    if !view.respondsToSelector(config_sel) {
+        return;
+    }
+    // SAFETY: WKWebView.configuration returns a WKWebViewConfiguration.
+    let config: Option<Retained<AnyObject>> = unsafe { msg_send![view, configuration] };
+    let Some(config) = config else { return };
+    let yes = NSNumber::numberWithBool(true);
+    let prefs: Option<Retained<AnyObject>> = unsafe { msg_send![&*config, preferences] };
+    for key in ["mediaCaptureEnabled", "mediaDevicesEnabled"] {
+        let name = NSString::from_str(key);
+        let _: () = unsafe { msg_send![&*config, setValue: &*yes, forKey: &*name] };
+        if let Some(prefs) = prefs.as_deref() {
+            let _: () = unsafe { msg_send![prefs, setValue: &*yes, forKey: &*name] };
+        }
+    }
 }
 
 /// Clip the content view to the same radius the OS draws so the rounded shape
@@ -755,11 +978,28 @@ fn restyle_macos_caption(window: &tauri::Window) {
 fn style_window(window: &tauri::WebviewWindow) {
     use objc2_app_kit::{NSColor, NSWindow};
 
+    let _ = window.with_webview(|webview| {
+        let ptr = webview.inner();
+        if ptr.is_null() {
+            return;
+        }
+        // SAFETY: Tauri's macOS PlatformWebview::inner is the live WKWebView.
+        let view = unsafe { &*ptr.cast::<objc2_app_kit::NSView>() };
+        enable_macos_media_capture(view);
+    });
+
     let Ok(ptr) = window.ns_window() else { return };
     // SAFETY: Tauri returns the live NSWindow owned by this webview and setup
     // runs on the main thread, which NSWindow requires.
     let ns_window: &NSWindow = unsafe { &*ptr.cast::<NSWindow>() };
-    position_macos_caption_buttons(ns_window);
+    schedule_macos_caption(window);
+
+    if let Some(view) = ns_window.contentView() {
+        enable_macos_media_capture(&view);
+        for sub in view.subviews().iter() {
+            enable_macos_media_capture(&sub);
+        }
+    }
 
     let radius = chrome_corner_radius(window);
     if radius <= 0.0 {
@@ -1865,8 +2105,7 @@ fn main() {
                 match event {
                     tauri::WindowEvent::Resized(_)
                     | tauri::WindowEvent::ScaleFactorChanged { .. }
-                    | tauri::WindowEvent::ThemeChanged(_)
-                    | tauri::WindowEvent::Focused(_) => {
+                    | tauri::WindowEvent::ThemeChanged(_) => {
                         restyle_macos_caption(window);
                     }
                     _ => {}
@@ -1929,6 +2168,10 @@ fn main() {
         .expect("error while building Xgrass Chat")
         .run(|app, event| match event {
             tauri::RunEvent::Ready => {
+                #[cfg(target_os = "macos")]
+                if let Some(window) = app.get_webview_window("main") {
+                    restyle_macos_ns_handle(&window);
+                }
                 if let Err(error) = setup_tray(app) {
                     tray_log(app, &format!("failed to create tray icon: {error}"));
                 }

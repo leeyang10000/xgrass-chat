@@ -3,8 +3,10 @@ import test from "node:test";
 import {
   ASR_SAMPLE_RATE,
   clipToMaxSeconds,
+  dictationFailureReason,
   encodePcmF32LeBase64,
   mergeFloat32,
+  pickRecorderMime,
   prepareHostAsrPcm,
   resampleLinear,
 } from "./asr.ts";
@@ -26,4 +28,9 @@ test("merges, resamples and encodes little-endian f32 PCM", () => {
   assert.equal(prepared.sampleRate, ASR_SAMPLE_RATE);
   assert.equal(prepared.samples.length, 2);
   assert.ok(prepared.pcmBase64.length > 0);
+});
+
+test("dictation failure reason prefers DOMException names", () => {
+  assert.equal(dictationFailureReason(new DOMException("denied", "NotAllowedError")), "NotAllowedError");
+  assert.equal(pickRecorderMime(), undefined);
 });

@@ -21,6 +21,13 @@ test("new interface keys reach both dictionaries", () => {
   assert.equal(translate("zh", "settings.nav.browser"), "浏览器");
   assert.equal(translate("zh", "settings.nav.desktop"), "桌面");
   assert.equal(translate("en", "composer.placeholder"), "How can I help?");
+  assert.equal(translate("zh", "composer.dictationListening"), "正在听… 再次点击麦克风结束");
+  assert.equal(translate("zh", "composer.dictationError", { reason: "NotAllowedError" }), "语音输入失败：NotAllowedError");
+  assert.equal(translate("zh", "composer.dictationNeedModel"), "请先在本地模型中启动 SenseVoice，再使用语音输入");
+  assert.equal(
+    translate("en", "composer.dictationNeedModel"),
+    "Start SenseVoice in Local Models first, then try voice input again",
+  );
   assert.equal(
     translate("zh", "connection.keychainReadFailed"),
     "无法读取钥匙串中的登录信息。请重试读取，或重新登录。",
