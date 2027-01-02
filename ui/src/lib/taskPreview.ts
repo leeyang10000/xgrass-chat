@@ -1,4 +1,5 @@
-import type { TaskPreviewPayload } from "../types";
+import type { TaskCard, TaskPreviewPayload } from "../types";
+import { draftStatusAfterEvent, isDraftTaskStatus } from "./taskStatus.ts";
 
 /** Fields the chat cards already have before `/preview` returns. */
 export type TaskPreviewHint = {
@@ -18,6 +19,19 @@ export type PreviewLoadState = {
   payload: TaskPreviewPayload | null;
   full: boolean;
 };
+
+export function taskCardHint(card: TaskCard): TaskPreviewHint {
+  return {
+    task: card.task,
+    title: card.title,
+    status: card.status,
+    subAgentId: card.subAgentId,
+    subAgentName: card.subAgentName,
+    classId: card.classId,
+    className: card.className,
+    sessionId: card.sessionId,
+  };
+}
 
 /** Paint task/class fields immediately from a dispatch or report card. */
 export function hintToPayload(
@@ -60,6 +74,102 @@ export function hintToPayload(
     messages: [],
     summary: null,
   };
+}
+
+/** Fill the parts a draft without a worker or session may leave null. */
+export function normalizeTaskPreview(data: TaskPreviewPayload): TaskPreviewPayload {
+  const complete =
+    data.subAgent &&
+    data.class &&
+    Array.isArray(data.class.skills) &&
+    Array.isArray(data.messages) &&
+    typeof data.task.task === "string" &&
+    typeof data.task.subAgentId === "number" &&
+    typeof data.task.classId === "number";
+  if (complete) return data;
+  const subAgentId = data.task.subAgentId ?? data.subAgent?.id ?? 0;
+  const classId = data.task.classId ?? data.class?.id ?? 0;
+  const blank = hintToPayload(data.task.id, { subAgentId, classId })!;
+  return {
+    ...data,
+    task: { ...data.task, subAgentId, classId, task: data.task.task ?? "" },
+    subAgent: data.subAgent ?? blank.subAgent,
+    class: data.class
+      ? { ...data.class, skills: Array.isArray(data.class.skills) ? data.class.skills : [] }
+      : blank.class,
+    messages: Array.isArray(data.messages) ? data.messages : [],
+  };
+}
+
+/** The task pane reads `running`; live worker events say `working`. */
+function paneStatus(status: string): string {
+  return status === "working" ? "running" : status;
+}
+
+/** Pane status after a live event reaches a draft, else `undefined`. */
+export function draftPaneStatusAfterEvent(
+  kind: string,
+  status?: string,
+): string | undefined {
+  const next = draftStatusAfterEvent(kind, status);
+  if (!next) return undefined;
+  return next === "pending" ? "running" : paneStatus(next);
+}
+
+/**
+ * Fold refreshed metadata of a started draft into the open pane. The
+ * transcript and any status already learned from live events are kept.
+ */
+export function mergeStartedDraftPreview(
+  current: TaskPreviewPayload,
+  fresh: TaskPreviewPayload,
+): TaskPreviewPayload {
+  if (isDraftTaskStatus(fresh.task.status)) return current;
+  const keepStatus = !isDraftTaskStatus(current.task.status);
+  return {
+    ...current,
+    task: {
+      ...current.task,
+      ...fresh.task,
+      sessionId: fresh.task.sessionId ?? current.task.sessionId ?? null,
+      status: keepStatus ? current.task.status : paneStatus(fresh.task.status),
+    },
+    subAgent: fresh.subAgent,
+    class: fresh.class,
+  };
+}
+
+type TitleSource = { task?: string; title?: string; status?: string };
+
+/**
+ * Header fields for a task that was opened as a draft. After the first
+ * message the placeholder title gives way to the host's derived title, or to
+ * the message itself until that arrives.
+ */
+export function draftPaneTitle(
+  status: string,
+  sources: {
+    hint?: TitleSource | null;
+    card?: TitleSource | null;
+    task?: TitleSource | null;
+    sent?: string;
+  },
+): { task: string; title?: string } {
+  const { hint, card, task, sent = "" } = sources;
+  if (isDraftTaskStatus(status)) {
+    return { task: "", title: card?.title || task?.title || hint?.title };
+  }
+  const placeholder = (hint?.title ?? "").trim();
+  const started = [card, task].filter(
+    (source): source is TitleSource =>
+      Boolean(source?.status) && !isDraftTaskStatus(source?.status),
+  );
+  const filled =
+    started.find((source) => source.task?.trim()) ??
+    started.find((source) => source.title?.trim() && source.title.trim() !== placeholder);
+  if (filled) return { task: filled.task ?? "", title: filled.title };
+  if (sent.trim()) return { task: sent };
+  return { task: "", title: started[0]?.title || hint?.title || task?.title };
 }
 
 /** A late metadata response must not replace a complete transcript payload. */

@@ -127,21 +127,35 @@ object TtsSpeak {
 }
 
 data class VoicePrefs(
-    val autoTtsModel: String = VoiceCatalog.OFF,
-    val autoAsrModel: String = VoiceCatalog.OFF,
+    val autoTts: Boolean = false,
+    val ttsModel: String = VoiceCatalog.ttsIds.first(),
+    val autoAsr: Boolean = false,
+    val asrModel: String = VoiceCatalog.asrIds.first(),
     val autoAsrSend: Boolean = false,
 ) {
-    val autoTts: Boolean get() = autoTtsModel != VoiceCatalog.OFF
-}
-
-fun voicePrefsFrom(autoTtsModel: String?, autoAsrModel: String?, autoAsrSend: Boolean, autoTts: Boolean = false): VoicePrefs {
-    val fallbackTts = if (autoTts) "mili-tts" else VoiceCatalog.OFF
-    return VoicePrefs(
-        autoTtsModel = VoiceCatalog.normalizeTts(autoTtsModel ?: fallbackTts),
-        autoAsrModel = VoiceCatalog.normalizeAsr(autoAsrModel),
-        autoAsrSend = autoAsrSend,
+    /** Engines to start after a settings change: newly enabled, or switched while enabled. */
+    fun modelsToStart(previous: VoicePrefs): VoicePrefs = copy(
+        autoTts = autoTts && (!previous.autoTts || previous.ttsModel != ttsModel),
+        autoAsr = autoAsr && (!previous.autoAsr || previous.asrModel != asrModel),
     )
 }
+
+/** [legacyTts] and [legacyAsr] come from older builds, where "off" disabled auto mode. */
+fun voicePrefsFrom(
+    autoTts: Boolean? = null,
+    ttsModel: String? = null,
+    autoAsr: Boolean? = null,
+    asrModel: String? = null,
+    autoAsrSend: Boolean = false,
+    legacyTts: String? = null,
+    legacyAsr: String? = null,
+): VoicePrefs = VoicePrefs(
+    autoTts = autoTts ?: (VoiceCatalog.normalizeTts(legacyTts) != VoiceCatalog.OFF),
+    ttsModel = VoiceCatalog.ensureTtsId(ttsModel ?: legacyTts),
+    autoAsr = autoAsr ?: (VoiceCatalog.normalizeAsr(legacyAsr) != VoiceCatalog.OFF),
+    asrModel = VoiceCatalog.ensureAsrId(asrModel ?: legacyAsr),
+    autoAsrSend = autoAsrSend,
+)
 
 object DictationText {
     fun append(base: String, text: String): String {

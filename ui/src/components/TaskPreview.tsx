@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { ArrowDown, PanelLeft, PanelLeftClose, X } from "lucide-react";
+import { ArrowDown, MessageSquarePlus, PanelLeft, PanelLeftClose, X } from "lucide-react";
 import type {
   ApprovalAsk,
   AssistantEntry,
@@ -16,6 +16,7 @@ import type {
   QuestionAsk,
   QuestionSpec,
   SkillInfo,
+  TaskCard,
   TaskPreviewPayload,
   TodoItem,
   UserEntry,
@@ -44,7 +45,7 @@ import {
   useCodeBlockCollapsedDefault,
   usePresentationPolicy,
 } from "../lib/presentation-context";
-import { isTerminalTaskStatus, taskStatusKey } from "../lib/taskStatus";
+import { isDraftTaskStatus, isTerminalTaskStatus, taskStatusKey } from "../lib/taskStatus";
 import {
   applyCompactJob,
   compactCommandError,
@@ -53,7 +54,11 @@ import {
 } from "../lib/compactJob";
 import {
   createPreviewLoader,
+  draftPaneStatusAfterEvent,
+  draftPaneTitle,
   hintToPayload,
+  mergeStartedDraftPreview,
+  normalizeTaskPreview,
   shouldDropWorkerLiveEvent,
   type TaskPreviewHint,
 } from "../lib/taskPreview";
@@ -119,8 +124,8 @@ import {
 import { TurnRail } from "./TurnRail";
 import { CompactRow, UserRow } from "./UserRow";
 
-const loadTaskPreview = createPreviewLoader((taskId, view) =>
-  transport.taskPreview(taskId, { view }),
+const loadTaskPreview = createPreviewLoader(async (taskId, view) =>
+  normalizeTaskPreview(await transport.taskPreview(taskId, { view })),
 );
 
 function summaryFiles(value: unknown, taskId?: number): PresentedFile[] {
@@ -251,6 +256,9 @@ function modeLabel(t: ReturnType<typeof useLocale>["t"], status: string): string
 export function TaskPreview({
   taskId,
   hint,
+  card: listCard,
+  focusRequest = 0,
+  onDraftStarted,
   layout = "dialog",
   onClose,
   onOpenLibrary,
@@ -261,6 +269,12 @@ export function TaskPreview({
 }: {
   taskId: number;
   hint?: TaskPreviewHint;
+  /** Live sidebar row; supplies the title a started draft receives. */
+  card?: TaskCard;
+  /** Bumped to move focus back into an already open composer. */
+  focusRequest?: number;
+  /** The host accepted a draft's first message. */
+  onDraftStarted?: (taskId: number) => void;
   layout?: "dialog" | "pane";
   onClose: () => void;
   onOpenLibrary?: (taskId: number) => void;
@@ -330,6 +344,24 @@ export function TaskPreview({
   const [planReview, setPlanReview] = useState<PlanReviewAsk | null>(null);
   const [focusSignal, setFocusSignal] = useState(1);
   useEffect(() => {
+    if (focusRequest > 0) setFocusSignal((value) => value + 1);
+  }, [focusRequest]);
+  // Tasks opened as drafts swap their placeholder title once started.
+  const [fromDraft, setFromDraft] = useState(() => isDraftTaskStatus(hint?.status));
+  const [draftMessage, setDraftMessage] = useState("");
+  const fromDraftRef = useRef(fromDraft);
+  const draftSentRef = useRef(false);
+  const draftRefreshRef = useRef<Promise<void> | null>(null);
+  const onDraftStartedRef = useRef(onDraftStarted);
+  onDraftStartedRef.current = onDraftStarted;
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  useEffect(() => {
     return registerTaskQuoteSink((text) => {
       setQuotes((current) => [...current, text]);
       setFocusSignal((value) => value + 1);
@@ -397,6 +429,36 @@ export function TaskPreview({
     sessionIdRef.current = task.sessionId ?? null;
   }
   const deleted = subAgent?.status === "deleted";
+  const isDraft = isDraftTaskStatus(status);
+
+  /** Pull the derived title, worker and session of a started draft. */
+  const refreshStartedDraft = useCallback(() => {
+    if (draftRefreshRef.current) return draftRefreshRef.current;
+    const request = (async () => {
+      for (const delay of [0, 600, 2000]) {
+        if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
+        if (!mountedRef.current) return;
+        try {
+          const fresh = await loadTaskPreview(taskId, "meta");
+          if (!mountedRef.current) return;
+          if (isDraftTaskStatus(fresh.task.status)) continue;
+          setPayload((current) =>
+            current ? mergeStartedDraftPreview(current, fresh) : current,
+          );
+          setSkills(skillsFromPayload(fresh));
+          const title = fresh.task.title?.trim() ?? "";
+          const retitled = title !== "" && title !== (hintRef.current?.title ?? "").trim();
+          if (fresh.task.task.trim() || retitled) return;
+        } catch {
+          // The sidebar refresh still supplies the title.
+        }
+      }
+    })().finally(() => {
+      draftRefreshRef.current = null;
+    });
+    draftRefreshRef.current = request;
+    return request;
+  }, [taskId]);
   const running =
     !deleted &&
     (status === "running" || status === "retrying" || status === "waiting_user");
@@ -451,6 +513,10 @@ export function TaskPreview({
     setSkills([]);
     answeredQuestionRef.current = null;
     sessionIdRef.current = hintRef.current?.sessionId ?? null;
+    fromDraftRef.current = isDraftTaskStatus(hintRef.current?.status);
+    draftSentRef.current = false;
+    setFromDraft(fromDraftRef.current);
+    setDraftMessage("");
 
     const rememberCatalog = (incoming: Citation[]) => {
       if (incoming.length === 0) return;
@@ -598,6 +664,44 @@ export function TaskPreview({
       if (event.type !== "subagent") return;
       const agent = event.agent;
       const kind = typeof agent.event === "string" ? agent.event : "";
+      if (fromDraftRef.current) {
+        const childId = typeof agent.childId === "string" ? agent.childId : "";
+        if (childId && !sessionIdRef.current && kind !== "mode") {
+          // Starting may hand the draft to a different worker instance.
+          const workerId =
+            typeof agent.subAgentId === "number" ? agent.subAgentId : subAgentIdRef.current;
+          sessionIdRef.current = childId;
+          subAgentIdRef.current = workerId;
+          setPayload((current) =>
+            current && !current.task.sessionId
+              ? {
+                  ...current,
+                  task: { ...current.task, sessionId: childId, subAgentId: workerId },
+                  subAgent: { ...current.subAgent, id: workerId },
+                }
+              : current,
+          );
+        }
+        if (kind === "message" && typeof agent.text === "string" && agent.text) {
+          const text = agent.text;
+          setDraftMessage((current) => current || text);
+        }
+        const started = isDraftTaskStatus(statusRef.current)
+          ? draftPaneStatusAfterEvent(
+              kind,
+              typeof agent.status === "string" ? agent.status : undefined,
+            )
+          : undefined;
+        if (started) {
+          // Another client started this draft.
+          setPayload((current) =>
+            current && isDraftTaskStatus(current.task.status)
+              ? { ...current, task: { ...current.task, status: started } }
+              : current,
+          );
+          void refreshStartedDraft();
+        }
+      }
       if (!kind) return;
       if (shouldDropWorkerLiveEvent(stopRequestedRef.current, kind)) return;
       const turn = typeof agent.turn === "number" ? agent.turn : 0;
@@ -860,9 +964,31 @@ export function TaskPreview({
         fullRef.current = true;
         setFull(true);
       }
+      if (isDraftTaskStatus(data.task.status) && !fromDraftRef.current) {
+        fromDraftRef.current = true;
+        setFromDraft(true);
+      }
       const incoming = stopRequestedRef.current
         ? { ...data, task: { ...data.task, status: "interrupted" } }
         : data;
+      if (draftSentRef.current) {
+        // The first message went out before this response arrived.
+        setPayload((current) =>
+          current
+            ? {
+                ...incoming,
+                task: {
+                  ...incoming.task,
+                  status: current.task.status,
+                  sessionId: incoming.task.sessionId ?? current.task.sessionId ?? null,
+                },
+              }
+            : incoming,
+        );
+        setSkills(skillsFromPayload(data));
+        sessionIdRef.current = data.task.sessionId ?? sessionIdRef.current;
+        return incomingFull;
+      }
       setPayload(incoming);
       setSkills(skillsFromPayload(data));
       if (data.mode) setPlanMode(data.mode);
@@ -933,7 +1059,9 @@ export function TaskPreview({
             },
           });
         }
-        setEntries(entries);
+        setEntries((previous) =>
+          draftSentRef.current && previous.length > 0 ? previous : entries,
+        );
         unlisten = await transport.subscribe(apply);
         if (cancelled) {
           unlisten();
@@ -950,7 +1078,16 @@ export function TaskPreview({
       cancelled = true;
       unlisten?.();
     };
-  }, [taskId, commitQueue, commitLiveStream]);
+  }, [taskId, commitQueue, commitLiveStream, refreshStartedDraft]);
+
+  // The sidebar row can learn about a start this pane missed.
+  const listStatus = listCard?.status;
+  const listFilled = Boolean(listCard?.task.trim());
+  const paneFilled = Boolean(task?.task.trim());
+  useEffect(() => {
+    if (!fromDraft || !full || !listStatus || isDraftTaskStatus(listStatus)) return;
+    if (isDraft || (listFilled && !paneFilled)) void refreshStartedDraft();
+  }, [fromDraft, full, listStatus, listFilled, paneFilled, isDraft, refreshStartedDraft]);
 
   const todos = useMemo(() => latestTodos(entries), [entries]);
   const hasTodos = todos.length > 0;
@@ -1114,6 +1251,12 @@ export function TaskPreview({
     stopRequestedRef.current = false;
     const entry = options.entry ?? userEntry(text, picked, { plan });
     const previousStatus = options.previousStatus ?? statusRef.current;
+    const startsDraft = isDraftTaskStatus(previousStatus);
+    if (startsDraft) {
+      draftSentRef.current = true;
+      statusRef.current = "running";
+      setDraftMessage(text);
+    }
     if (!options.keepDraft) {
       setDraft("");
       setFiles([]);
@@ -1156,26 +1299,34 @@ export function TaskPreview({
     );
     transport
       .sendTaskMessage(taskId, text, picked, refs, options.now ?? false, plan)
-      .catch((reason) => {
-        const raw = (reason as Error)?.message || String(reason);
-        const message = raw
-          ? tRef.current("task.sendFailed", { message: raw })
-          : tRef.current("task.sendFailedUnknown");
-        setEntries((previous) =>
-          withLatestAssistant(previous, (assistant) =>
-            settleAssistant({ ...assistant, error: message }, "error"),
-          ),
-        );
-        // A failed send keeps the draft so the user can retry without retyping.
-        setDraft((current) => (current ? current : text));
-        setFiles((current) => (current.length > 0 ? current : picked));
-        setMentions((current) => (current.length > 0 ? current : refs));
-        setPayload((current) =>
-          current && current.task.status === "running"
-            ? { ...current, task: { ...current.task, status: previousStatus } }
-            : current,
-        );
-      });
+      .then(
+        () => {
+          if (!startsDraft) return;
+          onDraftStartedRef.current?.(taskId);
+          if (mountedRef.current) void refreshStartedDraft();
+        },
+        (reason) => {
+          if (startsDraft) setDraftMessage("");
+          const raw = (reason as Error)?.message || String(reason);
+          const message = raw
+            ? tRef.current("task.sendFailed", { message: raw })
+            : tRef.current("task.sendFailedUnknown");
+          setEntries((previous) =>
+            withLatestAssistant(previous, (assistant) =>
+              settleAssistant({ ...assistant, error: message }, "error"),
+            ),
+          );
+          // A failed send keeps the draft so the user can retry without retyping.
+          setDraft((current) => (current ? current : text));
+          setFiles((current) => (current.length > 0 ? current : picked));
+          setMentions((current) => (current.length > 0 ? current : refs));
+          setPayload((current) =>
+            current && current.task.status === "running"
+              ? { ...current, task: { ...current.task, status: previousStatus } }
+              : current,
+          );
+        },
+      );
   };
 
   const interjectQueue = () => {
@@ -1400,7 +1551,9 @@ export function TaskPreview({
   };
 
   const stop = () => {
-    const subAgentId = subAgent?.id ?? payload?.task.subAgentId;
+    const subAgentId =
+      (subAgent?.id ?? payload?.task.subAgentId) ||
+      (fromDraft ? listCard?.subAgentId : undefined);
     if (!subAgentId) return;
     stopRequestedRef.current = true;
     setQuestion(null);
@@ -1541,13 +1694,30 @@ export function TaskPreview({
     </button>
   ) : null;
 
-  const paneTitle = taskRowTitle(
-    taskId,
-    task?.task ?? hint?.task ?? "",
-    hint?.title ?? payload?.summary?.title,
-  );
-  const paneAgent = subAgent?.name || hint?.subAgentName;
   const paneStatus = status || hint?.status;
+  const draftTitle = fromDraft
+    ? draftPaneTitle(paneStatus ?? "", {
+        hint,
+        card: listCard,
+        task,
+        sent: draftMessage,
+      })
+    : null;
+  const paneTitle = draftTitle
+    ? taskRowTitle(taskId, draftTitle.task, draftTitle.title)
+    : taskRowTitle(
+        taskId,
+        task?.task ?? hint?.task ?? "",
+        hint?.title ?? payload?.summary?.title,
+      );
+  const paneAgent =
+    subAgent?.name || hint?.subAgentName || (fromDraft ? listCard?.subAgentName : "");
+  const draftHint = (
+    <div className="task-preview-draft">
+      <MessageSquarePlus size={22} strokeWidth={1.5} aria-hidden="true" />
+      <p>{t("task.draftHint")}</p>
+    </div>
+  );
 
   const card = (
       <div
@@ -1635,13 +1805,23 @@ export function TaskPreview({
             >
               <div className="task-preview-transcript" ref={messagesRef}>
                 {!full && !error ? (
-                  <TranscriptSkeleton label={t("task.loading")} />
+                  // A draft has no transcript to wait for.
+                  isDraft ? (
+                    draftHint
+                  ) : fromDraft && transcript ? (
+                    transcript
+                  ) : (
+                    <TranscriptSkeleton label={t("task.loading")} />
+                  )
                 ) : full ? (
-                  transcript ?? (
+                  transcript ??
+                  (isDraft ? (
+                    draftHint
+                  ) : (
                     <div className="attachment-preview-note">
                       {t("task.noTranscript")}
                     </div>
-                  )
+                  ))
                 ) : null}
                 {retry ? (
                   <div className="attachment-preview-note task-preview-retry">

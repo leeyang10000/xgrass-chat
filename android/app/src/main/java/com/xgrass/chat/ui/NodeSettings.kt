@@ -35,6 +35,7 @@ import com.xgrass.chat.ui.components.NoticeBanner
 import com.xgrass.chat.ui.components.XCardRowDivider
 import com.xgrass.chat.ui.components.showAppToast
 import com.xgrass.chat.domain.VoiceCatalog
+import com.xgrass.chat.domain.VoicePrefs
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
@@ -319,70 +320,73 @@ private val generalChoices = listOf(
 )
 
 @Composable
-@Composable
 internal fun VoicePage(container: AppContainer, session: SessionInfo?, onBack: () -> Unit) {
     val prefs by container.settingsRepository.voicePrefs.collectAsState()
     val scope = rememberCoroutineScope()
     val en = LocalAppLocale.current == "en"
     var busy by remember { mutableStateOf(false) }
+    fun save(next: VoicePrefs) {
+        if (next == prefs) return
+        container.settingsRepository.setVoicePrefs(next)
+        val start = next.modelsToStart(prefs)
+        if (!start.autoTts && !start.autoAsr) return
+        val api = container.chatController.currentApi() ?: return
+        busy = true
+        scope.launch {
+            try {
+                VoiceEnsure.autoStart(api, start, en)
+            } finally {
+                busy = false
+            }
+        }
+    }
     SettingsSubScaffold("语音助手", session, onBack) {
-        Text(
-            "语音助手只保存在这台设备上，不会同步到其他客户端。",
-            color = LocalXColors.current.tertiary,
-            style = XType.caption(),
-            modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp),
-        )
-        SettingsGroup {
-            SelectRow(
-                "自动朗读回复",
-                listOf(VoiceCatalog.OFF to "关闭") + VoiceCatalog.ttsIds.map { it to VoiceCatalog.ttsLabel(it) },
-                prefs.autoTtsModel,
-                !busy,
-                hint = "助手回复完成后，用节点上的 TTS 朗读。关闭则不自动朗读。识别和合成都在节点上运行。",
-            ) { next ->
-                val nextPrefs = prefs.copy(autoTtsModel = next)
-                container.settingsRepository.setVoicePrefs(nextPrefs)
-                busy = true
-                scope.launch {
-                    try {
-                        container.chatController.currentApi()?.let { api ->
-                            VoiceEnsure.autoStart(api, nextPrefs, en)
-                        }
-                    } finally {
-                        busy = false
-                    }
-                }
+        SettingsPageScroll {
+            Text(
+                "语音助手只保存在这台设备上，不会同步到其他客户端。",
+                color = LocalXColors.current.tertiary,
+                style = XType.caption(),
+                modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp),
+            )
+            SettingsGroup {
+                SectionSwitchRow(
+                    "自动朗读回复",
+                    "助手回复完成后，自动用所选 TTS 模型朗读。",
+                    prefs.autoTts,
+                    enabled = !busy,
+                ) { save(prefs.copy(autoTts = it)) }
+                XCardRowDivider(14.dp)
+                SelectRow(
+                    "使用 TTS 模型",
+                    VoiceCatalog.ttsIds.map { it to VoiceCatalog.ttsLabel(it) },
+                    prefs.ttsModel,
+                    !busy,
+                    hint = "手动朗读和自动朗读都使用这个模型，在节点上运行。",
+                ) { save(prefs.copy(ttsModel = it)) }
             }
-            XCardRowDivider(14.dp)
-            SelectRow(
-                "自动语音识别",
-                listOf(VoiceCatalog.OFF to "关闭") + VoiceCatalog.asrIds.map { it to VoiceCatalog.asrLabel(it) },
-                prefs.autoAsrModel,
-                !busy,
-                hint = "点击麦克风时使用节点上的 ASR。关闭则需先在模型中心启动。",
-            ) { next ->
-                val nextPrefs = prefs.copy(autoAsrModel = next)
-                container.settingsRepository.setVoicePrefs(nextPrefs)
-                busy = true
-                scope.launch {
-                    try {
-                        container.chatController.currentApi()?.let { api ->
-                            VoiceEnsure.autoStart(api, nextPrefs, en)
-                        }
-                    } finally {
-                        busy = false
-                    }
-                }
-            }
-            XCardRowDivider(14.dp)
-            SelectRow(
-                "停止识别后自动发送",
-                listOf("true" to "自动发送", "false" to "仅填入输入框"),
-                if (prefs.autoAsrSend) "true" else "false",
-                !busy,
-                hint = "结束语音输入后，把识别结果作为消息发出。",
-            ) { next ->
-                container.settingsRepository.setVoicePrefs(prefs.copy(autoAsrSend = next == "true"))
+            SettingsGroup {
+                SectionSwitchRow(
+                    "自动语音识别",
+                    "连接节点后提前启动所选 ASR 模型。关闭则在按住说话时再启动。",
+                    prefs.autoAsr,
+                    enabled = !busy,
+                ) { save(prefs.copy(autoAsr = it)) }
+                XCardRowDivider(14.dp)
+                SelectRow(
+                    "使用 ASR 模型",
+                    VoiceCatalog.asrIds.map { it to VoiceCatalog.asrLabel(it) },
+                    prefs.asrModel,
+                    !busy,
+                    hint = "语音输入使用这个模型识别，在节点上运行。",
+                ) { save(prefs.copy(asrModel = it)) }
+                XCardRowDivider(14.dp)
+                SelectRow(
+                    "停止识别后自动发送",
+                    listOf("true" to "自动发送", "false" to "仅填入输入框"),
+                    if (prefs.autoAsrSend) "true" else "false",
+                    !busy,
+                    hint = "结束语音输入后，把识别结果作为消息发出。",
+                ) { save(prefs.copy(autoAsrSend = it == "true")) }
             }
         }
     }

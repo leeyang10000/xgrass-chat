@@ -274,6 +274,32 @@ impl TaskPreviewCache {
         }
     }
 
+    /// See [`crate::history::adapt_manual_preview`].
+    pub(crate) fn adapt_manual(
+        &self,
+        store: &SessionStoreConfig,
+        cwd: &str,
+        session_id: &str,
+        messages: &mut Value,
+        summary: &mut Value,
+    ) {
+        let cached = self
+            .inner
+            .lock()
+            .expect("preview cache lock")
+            .entries
+            .get(session_id)
+            .and_then(|entry| entry.events.clone());
+        let events = match cached {
+            Some(events) => events,
+            None => match read_session_events(store, Some(cwd), session_id) {
+                Ok((_header, events)) => Arc::new(events),
+                Err(_) => return,
+            },
+        };
+        crate::history::adapt_manual_preview(&events, messages, summary);
+    }
+
     pub(crate) fn load_turn(
         &self,
         store: &SessionStoreConfig,

@@ -140,6 +140,7 @@
       "action.start": "Start",
       "action.starting": "Starting…",
       "action.stop": "Stop",
+      "action.restart": "Restart",
       "action.cancelDownload": "Cancel download",
       "action.waitingApproval": "Waiting for approval",
       "action.continueDownload": "Continue download",
@@ -222,6 +223,7 @@
       "manage.title": "Manage",
       "manage.voice": "Voice",
       "manage.voiceHint": "Pick a voice, then Start. Starting later from the card reuses this voice.",
+      "manage.voiceHintRunning": "Pick a voice, then Restart. Starting later from the card reuses this voice.",
       "manage.voiceSaved": "Voice set to {voice}.",
       "manage.noVoiceAsr": "This is a speech-recognition model. It has no speaking voice to switch.",
       "manage.noVoiceFixed": "This model has no switchable voice. Voice, if any, is fixed when the model starts.",
@@ -382,6 +384,7 @@
       "toast.pending": "Waiting for approval in the chat card.",
       "toast.accepted": "Request accepted.",
       "toast.starting": "Starting…",
+      "toast.restarting": "Restarting…",
       "toast.failed": "Request failed: {code} {message}",
       "toast.copied": "Copied to clipboard.",
       "toast.copyFailed": "Could not copy to clipboard.",
@@ -484,6 +487,7 @@
       "action.start": "启动",
       "action.starting": "启动中…",
       "action.stop": "停止",
+      "action.restart": "重启",
       "action.cancelDownload": "取消下载",
       "action.waitingApproval": "等待聊天确认",
       "action.continueDownload": "继续下载",
@@ -566,6 +570,7 @@
       "manage.title": "管理",
       "manage.voice": "音色",
       "manage.voiceHint": "选择音色后点启动。之后在卡片上启动时会沿用这次选择。",
+      "manage.voiceHintRunning": "选择音色后点重启。之后在卡片上启动时会沿用这次选择。",
       "manage.voiceSaved": "已将音色设为{voice}。",
       "manage.noVoiceAsr": "这是语音识别模型，没有可切换的朗读音色。",
       "manage.noVoiceFixed": "这个模型没有可切换的音色。如有声音，在启动时即由权重决定。",
@@ -725,6 +730,7 @@
       "toast.pending": "等待聊天审批卡片确认。",
       "toast.accepted": "请求已受理。",
       "toast.starting": "正在启动…",
+      "toast.restarting": "正在重启…",
       "toast.failed": "请求失败：{code} {message}",
       "toast.copied": "已复制到剪贴板。",
       "toast.copyFailed": "复制到剪贴板失败。",
@@ -936,6 +942,7 @@
   function writeToastKey(action, result) {
     if (result && result.pending_approval) return tr("toast.pending");
     if (action === "engine_start") return tr("toast.starting");
+    if (action === "engine_restart") return tr("toast.restarting");
     return tr("toast.accepted");
   }
 
@@ -2902,29 +2909,25 @@
     showManageDialog(model, opener, null);
   }
 
+  function manageBusyKey(action, model) {
+    return action.key === "restart" ? "stop:" + action.instanceId : "start:" + model.id;
+  }
+
   function manageActionFooter(model, ctx) {
-    var action = Lib.primaryAction(model, ctx);
+    var action = Lib.manageAction(model, ctx);
     var footer = [el("button", { type: "button", class: "lm-btn", "data-dlg-close": "1", text: tr("action.close") })];
-    if (action.kind === "start") {
+    if (action) {
+      var restart = action.key === "restart";
       footer.push(
         el("button", {
           type: "button",
           class: "lm-btn lm-btn-primary",
-          "data-act": "manage-start",
+          "data-act": restart ? "manage-restart" : "manage-start",
           "data-model-id": model.id,
-          disabled: isBusy("start:" + model.id) ? true : null,
-          text: tr("action.start"),
-        })
-      );
-    } else if (action.kind === "engine_stop" && action.key === "stop") {
-      footer.push(
-        el("button", {
-          type: "button",
-          class: "lm-btn lm-btn-primary",
-          "data-act": "manage-stop",
-          "data-instance-id": action.instanceId,
-          disabled: isBusy("stop:" + action.instanceId) ? true : null,
-          text: tr("action.stop"),
+          "data-instance-id": restart ? action.instanceId : null,
+          disabled: action.disabled || isBusy(manageBusyKey(action, model)) ? true : null,
+          "aria-busy": action.disabled ? "true" : null,
+          text: tr("action." + action.key),
         })
       );
     }
@@ -2945,6 +2948,7 @@
       var mix = cloneMix(
         rememberedTtsMix(model.id) || mixForVoice(model.engine, current, ttsStatus.mix)
       );
+      var running = Lib.modelLifecycle(model, ctx) === "running";
       var persistTimer = 0;
       function persistNow(announceVoice) {
         persistTtsVoice(current, model.id, mix)
@@ -3036,7 +3040,7 @@
       body.push(
         el("div", { class: "lm-detail-group" }, [
           el("h3", { id: "lm-voice-label", text: tr("manage.voice") }),
-          el("p", { class: "lm-hint", text: tr("manage.voiceHint") }),
+          el("p", { class: "lm-hint", text: tr(running ? "manage.voiceHintRunning" : "manage.voiceHint") }),
           list,
         ])
       );
@@ -3050,7 +3054,7 @@
         el("div", { class: "lm-detail-group" }, [
           el("h3", { id: "lm-place-label", text: tr("manage.place") }),
           place,
-          el("p", { class: "lm-hint", text: ttsStatus.loaded ? tr("manage.loaded") : tr("manage.notLoaded") }),
+          el("p", { class: "lm-hint", text: running ? tr("manage.loaded") : tr("manage.notLoaded") }),
         ])
       );
       body.push(manageModelFacts(model, ctx));
@@ -3099,6 +3103,9 @@
       bindManageActions(content, model, function () {
         return current;
       }, function () {
+        // The caller saves this mix now; drop any pending debounced save.
+        if (persistTimer) clearTimeout(persistTimer);
+        persistTimer = 0;
         return mix;
       });
       openDialogNode(content, opener);
@@ -3124,35 +3131,37 @@
   }
 
   function bindManageActions(root, model, currentVoice, currentMix) {
-    var startBtn = root.querySelector('[data-act="manage-start"]');
-    if (startBtn) {
-      startBtn.addEventListener("click", function () {
-        if (startBtn.disabled) return;
-        var voice = currentVoice ? currentVoice() : "";
-        var mix = currentMix ? currentMix() : null;
-        function go() {
-          closeDialog();
+    var button = root.querySelector('[data-act="manage-start"], [data-act="manage-restart"]');
+    if (!button) return;
+    button.addEventListener("click", function () {
+      if (button.disabled) return;
+      var voice = isHostTtsModel(model) && currentVoice ? currentVoice() : "";
+      var mix = currentMix ? currentMix() : null;
+      var instanceId = button.dataset.instanceId;
+      function go() {
+        closeDialog();
+        if (!instanceId) {
           startModelsNow([model.id]);
-        }
-        if (isHostTtsModel(model) && voice) {
-          persistTtsVoice(voice, model.id, mix)
-            .then(go)
-            .catch(function (error) {
-              toast(tr("toast.failed", { code: error.code || "SERVICE_FAILED", message: error.message || "" }), true);
-            });
           return;
         }
+        var payload = { instance_id: instanceId };
+        if (voice) payload.voice = voice;
+        submitWrite("engine_restart", payload, manageBusyKey({ key: "restart", instanceId: instanceId }, model));
+      }
+      if (!voice) {
         go();
-      });
-    }
-    var stopBtn = root.querySelector('[data-act="manage-stop"]');
-    if (stopBtn) {
-      stopBtn.addEventListener("click", function () {
-        if (stopBtn.disabled) return;
-        closeDialog();
-        submitWrite("engine_stop", { instance_id: stopBtn.dataset.instanceId }, "stop:" + stopBtn.dataset.instanceId);
-      });
-    }
+        return;
+      }
+      button.disabled = true;
+      button.setAttribute("aria-busy", "true");
+      persistTtsVoice(voice, model.id, mix)
+        .then(go)
+        .catch(function (error) {
+          button.disabled = false;
+          button.removeAttribute("aria-busy");
+          toast(tr("toast.failed", { code: error.code || "SERVICE_FAILED", message: error.message || "" }), true);
+        });
+    });
   }
 
   // --- Download model dialog --------------------------------------------------

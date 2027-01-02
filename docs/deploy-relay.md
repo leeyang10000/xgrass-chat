@@ -74,7 +74,7 @@
 - 握手：`hello -> welcome -> ready -> check{nonce} -> checked{nonce} -> active`。`check` 由 Host 对自身受限回环 listener `/api/meta` 做无 key 自检（必须 401）通过后才登记在线；心跳不替代业务通路检查。
 - 数据协议：文本 JSON `request_head -> 二进制正文块(<=64 KiB) -> request_end`，反向 `response_head -> 二进制块 -> response_end`；头为有序键值对数组保留重复 `Set-Cookie`，总量 <=32 KiB，URI <=8 KiB，每方向最多 4 个排队块，背压流式。错误只携带枚举。响应头发出后出错直接中止流，不拼接 JSON。
 - Apps WS：先通过 `app_ws` 数据连接发送受限路径、Origin、允许的 `xg_app_*` Cookie 与子协议候选，Host 在固定回环路径完成真正上游鉴权与升级后返回 `ws_accept {subprotocol?}`/`ws_reject`，随后 Server 才向浏览器返回 101；数据相位以二进制首字节 `0=text/1=binary/2=close` 区分，单消息上限 1 MiB。
-- 路由白名单（Server/Host 共用 `xgrass-relay-protocol::policy`）：仅 `router.rs` 的 `tunnel_api_routes` 方法与路径（chat/steer/abort/compact/approval/question/mode/plan-review、meta/events/history/attachment/workspace-entries/tasks/{id}/preview/kb/page/schedules/settings/providers/apps、sub-agents/{id}/interrupt、apps 操作）加受保护 `/apps/__launch*` 与 `/apps/release|dev/...`。拒绝 `/api/node*`、设置/提供商/Apps 安装写入、`/internal`、`/_xgrass`、`/v1`、`/health`、绝对 URI、反斜杠/控制字符、编码分隔符/遍历与重复解码。
+- 路由白名单（Server/Host 共用 `xgrass-relay-protocol::policy`）：仅 `router.rs` 的 `tunnel_api_routes` 方法与路径（chat/steer/abort/compact/approval/question/mode/plan-review、meta/events/history/attachment/workspace-entries/tasks/{id}/preview/kb/page/schedules/settings/providers/apps、POST tasks/new、sub-agents/{id}/interrupt、apps 操作）加受保护 `/apps/__launch*` 与 `/apps/release|dev/...`。拒绝 `/api/node*`、设置/提供商/Apps 安装写入、`/internal`、`/_xgrass`、`/v1`、`/health`、绝对 URI、反斜杠/控制字符、编码分隔符/遍历与重复解码。
 
 ## 5. 构建与发布门禁
 

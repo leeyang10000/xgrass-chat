@@ -3,6 +3,8 @@ package com.xgrass.chat.ui.components
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
@@ -62,5 +64,40 @@ class ChatDrawerTasksUiTest {
             }
         }
         compose.onNodeWithText("没有匹配的任务").assertIsDisplayed()
+    }
+
+    @Test
+    fun newTaskButtonIsDisabledWhileCreating() {
+        val creating = mutableStateOf(false)
+        var clicks = 0
+        compose.setContent {
+            XgrassTheme(AppearanceState(locale = "zh")) {
+                DrawerNewTaskButton(en = false, creating = creating.value, onClick = {
+                    clicks++
+                    creating.value = true
+                })
+            }
+        }
+        compose.onNodeWithText("新建任务").assertIsEnabled().performClick()
+        compose.onNodeWithText("新建任务").assertIsNotEnabled().performClick()
+        compose.runOnIdle { assertEquals(1, clicks) }
+    }
+
+    @Test
+    fun draftRowShowsPlaceholderTitleAndIdleStatus() {
+        compose.setContent {
+            XgrassTheme(AppearanceState(locale = "en")) {
+                DrawerTaskListBody(
+                    tasks = listOf(TaskCard(taskId = 17, title = "New task", status = "draft")),
+                    loading = false,
+                    query = "",
+                    en = true,
+                    listState = rememberLazyListState(),
+                    onOpenTask = {},
+                )
+            }
+        }
+        compose.onNodeWithText("New task").assertIsDisplayed()
+        compose.onNodeWithText("Not started  #17").assertIsDisplayed()
     }
 }

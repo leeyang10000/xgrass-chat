@@ -26,6 +26,7 @@ Unknown `/api/*` paths return JSON `404 {code:"not_found",message}`.
 | `GET /api/workspace-entries` | HTTP | same |
 | `GET /api/history` (`beforeSeq`) | HTTP | same |
 | `GET /api/tasks/{id}/preview` | HTTP | same |
+| `POST /api/tasks/new` | HTTP | Body `{"title"?}` (default `新任务`, max 80 chars). Creates a blank task with status `draft` and empty `task` on its own worker instance, or returns the existing untouched draft: `{ok, taskId, reused, task}` where `task` matches a `GET /api/tasks` item; `400 {ok:false,error}`. No worker runs until the first `POST /api/tasks/{id}/message`, which starts it on the same id and derives the title from that message. The start `subagent` event and its `message` events carry the new `title` and `task`. For the life of such a task `summary` is optional: a finished turn completes it with `subagent-settled` only, and `subagent-report` plus the lead reminder happen only when the worker calls `summary` or the lead itself sent work to that run. Its preview rows carry per-round `citations` and `workspaceChanges`. Also allowed through the relay. |
 | `GET /api/kb/page` (`docId`, `page`) | HTTP | same |
 | `GET /api/attachment` | HTTP | Bearer protected; path confined to uploads/workspace; Range preserved |
 | `POST /api/attachment/open` | REMOVED | Local OS action, not exposed remotely; Tauri local-only open uses desktop bridge only for own-machine paths |

@@ -176,7 +176,7 @@ internal class HostDictation(
             capturing = true
             recording = true
             startRecorder()
-            VoiceEnsure.run(api, VoiceEnsure.Kind.Asr, VoiceCatalog.ensureAsrId(prefs.autoAsrModel), en, immediate = false)
+            VoiceEnsure.run(api, VoiceEnsure.Kind.Asr, VoiceCatalog.ensureAsrId(prefs.asrModel), en, immediate = false)
             if (token != generation) return
             if (pendingSend == false) {
                 pendingSend = null

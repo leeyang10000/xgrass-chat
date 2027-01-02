@@ -910,25 +910,36 @@ struct VoiceSettingsPage: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 4)
             SettingsGroup {
-                XSelectRow(
-                    label: "自动朗读回复",
-                    hint: "助手回复完成后，用节点上的 TTS 朗读。关闭则不自动朗读。识别和合成都在节点上运行。",
-                    options: [(VoiceCatalog.off, "关闭")] + VoiceCatalog.ttsIds.map { ($0, VoiceCatalog.ttsLabel($0)) },
-                    value: prefs.autoTtsModel,
+                XToggleRow(
+                    title: "自动朗读回复",
+                    subtitle: "助手回复完成后，自动用所选 TTS 模型朗读。",
+                    isOn: binding(\.autoTts),
                     enabled: !saving
-                ) { next in
-                    save(VoicePrefs(autoTtsModel: next, autoAsrModel: prefs.autoAsrModel, autoAsrSend: prefs.autoAsrSend))
-                }
+                )
                 XDivider()
                 XSelectRow(
-                    label: "自动语音识别",
-                    hint: "点击麦克风时使用节点上的 ASR。关闭则需先在模型中心启动。",
-                    options: [(VoiceCatalog.off, "关闭")] + VoiceCatalog.asrIds.map { ($0, VoiceCatalog.asrLabel($0)) },
-                    value: prefs.autoAsrModel,
+                    label: "使用 TTS 模型",
+                    hint: "手动朗读和自动朗读都使用这个模型，在节点上运行。",
+                    options: VoiceCatalog.ttsIds.map { ($0, VoiceCatalog.ttsLabel($0)) },
+                    value: prefs.ttsModel,
                     enabled: !saving
-                ) { next in
-                    save(VoicePrefs(autoTtsModel: prefs.autoTtsModel, autoAsrModel: next, autoAsrSend: prefs.autoAsrSend))
-                }
+                ) { update(\.ttsModel, $0) }
+            }
+            SettingsGroup {
+                XToggleRow(
+                    title: "自动语音识别",
+                    subtitle: "连接节点后提前启动所选 ASR 模型。关闭则在按住说话时再启动。",
+                    isOn: binding(\.autoAsr),
+                    enabled: !saving
+                )
+                XDivider()
+                XSelectRow(
+                    label: "使用 ASR 模型",
+                    hint: "语音输入使用这个模型识别，在节点上运行。",
+                    options: VoiceCatalog.asrIds.map { ($0, VoiceCatalog.asrLabel($0)) },
+                    value: prefs.asrModel,
+                    enabled: !saving
+                ) { update(\.asrModel, $0) }
                 XDivider()
                 XSelectRow(
                     label: "停止识别后自动发送",
@@ -936,21 +947,27 @@ struct VoiceSettingsPage: View {
                     options: [("true", "自动发送"), ("false", "仅填入输入框")],
                     value: prefs.autoAsrSend ? "true" : "false",
                     enabled: !saving
-                ) { next in
-                    save(VoicePrefs(autoTtsModel: prefs.autoTtsModel, autoAsrModel: prefs.autoAsrModel, autoAsrSend: next == "true"))
-                }
+                ) { update(\.autoAsrSend, $0 == "true") }
             }
         }
     }
 
-    private func save(_ next: VoicePrefs) {
-        if next == prefs { return }
+    private func binding(_ field: WritableKeyPath<VoicePrefs, Bool>) -> Binding<Bool> {
+        Binding(get: { prefs[keyPath: field] }, set: { update(field, $0) })
+    }
+
+    private func update<Value>(_ field: WritableKeyPath<VoicePrefs, Value>, _ value: Value) {
+        let previous = prefs
+        var next = previous
+        next[keyPath: field] = value
+        if next == previous { return }
         settings.setVoicePrefs(next)
+        let start = next.modelsToStart(after: previous)
+        guard start.autoTts || start.autoAsr, let api else { return }
         saving = true
         Task {
             defer { saving = false }
-            guard let api else { return }
-            await VoiceEnsure.autoStart(api: api, prefs: next, locale: locale)
+            await VoiceEnsure.autoStart(api: api, prefs: start, locale: locale)
         }
     }
 }

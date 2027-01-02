@@ -5,10 +5,10 @@ import {
   defaultVoiceForTtsCatalog,
   normalizeAsrCatalogId,
   normalizeTtsCatalogId,
-  preferredAsrCatalogId,
-  preferredTtsCatalogId,
-  setVoiceCatalogPrefs,
+  resolveAsrCatalogId,
+  resolveTtsCatalogId,
   speakVoiceForCatalog,
+  ttsStatusForCatalog,
 } from "./voiceCatalog.ts";
 
 test("normalizes voice catalog ids and off", () => {
@@ -33,11 +33,22 @@ test("speak keeps the selected knob when it belongs to that catalog", () => {
   assert.equal(speakVoiceForCatalog("off", "zhima"), "zhima");
 });
 
-test("preferred catalogs follow the last saved prefs", () => {
-  setVoiceCatalogPrefs({ tts: "zhima-tts", asr: "sensevoice-small" });
-  assert.equal(preferredTtsCatalogId(), "zhima-tts");
-  assert.equal(preferredAsrCatalogId(), "sensevoice-small");
-  setVoiceCatalogPrefs({ tts: "off", asr: "off" });
-  assert.equal(preferredTtsCatalogId(), VOICE_OFF);
-  assert.equal(preferredAsrCatalogId(), VOICE_OFF);
+test("selected catalogs fall back to the default model", () => {
+  assert.equal(resolveTtsCatalogId("zhima-tts"), "zhima-tts");
+  assert.equal(resolveTtsCatalogId("off"), "mili-tts");
+  assert.equal(resolveTtsCatalogId(undefined), "mili-tts");
+  assert.equal(resolveAsrCatalogId("nope"), "sensevoice-small");
+});
+
+test("tts probe only counts the selected engine", () => {
+  const status = {
+    engine: "mili-tts",
+    loaded: true,
+    ready: true,
+    engines: [{ engine: "mili-tts", loaded: true, ready: true }],
+  };
+  assert.equal(ttsStatusForCatalog(status, "mili-tts").loaded, true);
+  assert.equal(ttsStatusForCatalog(status, "zhima-tts").loaded, false);
+  assert.equal(ttsStatusForCatalog({ engine: "mili-tts", loaded: true }, "mili-tts").ready, true);
+  assert.equal(ttsStatusForCatalog({ engine: "mili-tts", loaded: false, engines: [] }, "mili-tts").ready, false);
 });

@@ -541,10 +541,30 @@ test("index.html data-i18n keys exist in both locales", () => {
   }
 });
 
+test("manage dialog offers start or restart and never stop", () => {
+  const ctx = { instances: [], downloads: [], operations: [], runtimes: [runtime] };
+  const instance = (status, id = "i-1") => ({ id, status, model_ids: ["model-a"] });
+  assert.deepEqual(Lib.manageAction(model(), ctx), { key: "start", disabled: false });
+  assert.deepEqual(Lib.manageAction(model(), { ...ctx, instances: [instance("ready")] }), {
+    key: "restart",
+    instanceId: "i-1",
+    disabled: false,
+  });
+  assert.deepEqual(Lib.manageAction(model(), { ...ctx, instances: [instance("starting")] }), { key: "starting", disabled: true });
+  assert.deepEqual(Lib.manageAction(model(), { ...ctx, instances: [instance("stopping")] }), { key: "stopping", disabled: true });
+  const restarting = [{ operation_id: "op", status: "running", kind: "engine_start", resource_ids: { model_ids: ["model-a"], instance_id: "i-1" } }];
+  assert.equal(Lib.manageAction(model(), { ...ctx, instances: [instance("stopping")], operations: restarting }).key, "starting");
+  assert.equal(Lib.manageAction(model(), { ...ctx, instances: [instance("ready"), instance("ready", "i-2")] }), null);
+  assert.equal(Lib.manageAction(model(), { ...ctx, runtimes: [] }), null);
+});
+
 test("manage dialog copy keys exist in both locales", () => {
   const app = readFileSync(join(here, "app.js"), "utf8");
   for (const key of [
     "action.manage",
+    "action.restart",
+    "toast.restarting",
+    "manage.voiceHintRunning",
     "manage.title",
     "manage.voice",
     "manage.voiceHint",
@@ -559,7 +579,9 @@ test("manage dialog copy keys exist in both locales", () => {
     assert.equal(matches.length, 2, "locale copy missing " + key);
   }
   assert.match(app, /data-act": "open-manage"/);
-  assert.match(app, /data-act": "manage-start"/);
+  assert.match(app, /"manage-restart" : "manage-start"/);
+  assert.match(app, /submitWrite\("engine_restart"/);
+  assert.doesNotMatch(app, /manage-stop/);
   assert.doesNotMatch(app, /data-act": "open-start"/);
   assert.doesNotMatch(app, /data-act": "view-services"/);
 });

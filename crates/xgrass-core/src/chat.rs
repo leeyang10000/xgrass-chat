@@ -74,6 +74,7 @@ use crate::schedule::ScheduleStore;
 use crate::settings::{
     env_value, sanitize_api_key, Provider, ProviderInput, ProviderModel, Settings, WorkerModel,
 };
+use crate::task_draft::{placeholder_title, DraftSeed};
 use crate::web_backend::ConfigWebBackend;
 use xgrass_app::{
     AppEvent, AppExportResult, AppKey, AppListPayload, AppMessageInput, AppMessageRecord,
@@ -101,6 +102,40 @@ pub struct TaskMessageInput {
     pub attachments: Vec<AttachmentInput>,
     pub mentions: Vec<WorkspaceMention>,
     pub plan: bool,
+}
+
+impl DraftSeed {
+    fn new(text: &str, attachments: &[AttachmentInput], mentions: &[WorkspaceMention]) -> Self {
+        let files = attachments.iter().map(|attachment| {
+            if attachment.name.trim().is_empty() {
+                attachment.path.clone().unwrap_or_default()
+            } else {
+                attachment.name.clone()
+            }
+        });
+        Self {
+            text: text.to_string(),
+            names: files
+                .chain(mentions.iter().map(|mention| mention.path.clone()))
+                .collect(),
+        }
+    }
+}
+
+/// One item of `GET /api/tasks`.
+fn task_list_item(task: &TaskRecord, sub_agent_name: &str, class_name: &str) -> Value {
+    json!({
+        "taskId": task.id,
+        "sessionId": task.session_id,
+        "subAgentId": task.sub_agent_id,
+        "subAgentName": sub_agent_name,
+        "classId": task.class_id,
+        "className": class_name,
+        "task": task.task,
+        "title": task.title,
+        "status": task.status,
+        "createdAt": task.created_at,
+    })
 }
 
 /// One workspace path referenced from the composer with `@`.
@@ -207,6 +242,17 @@ impl QuestionBridge {
 
     pub(crate) fn snapshot(&self) -> Option<PendingSubagentQuestion> {
         self.inner.lock().expect("question bridge lock").clone()
+    }
+
+    /// Older mobile clients answer a live worker question as `live`. The
+    /// bridge holds one question at a time, so that names the pending one.
+    fn client_request_id(&self, request_id: &str) -> String {
+        if request_id == "live" {
+            if let Some(pending) = self.snapshot() {
+                return pending.request_id;
+            }
+        }
+        request_id.to_string()
     }
 
     pub(crate) fn take(&self) -> Option<PendingSubagentQuestion> {
@@ -2307,18 +2353,16 @@ impl ChatService {
             .tasks
             .iter()
             .map(|task| {
-                json!({
-                    "taskId": task.id,
-                    "sessionId": task.session_id,
-                    "subAgentId": task.sub_agent_id,
-                    "subAgentName": subs.get(&task.sub_agent_id).map(|sub| sub.name.as_str()).unwrap_or(""),
-                    "classId": task.class_id,
-                    "className": classes.get(&task.class_id).map(|class| class.name.as_str()).unwrap_or(""),
-                    "task": task.task,
-                    "title": task.title,
-                    "status": task.status,
-                    "createdAt": task.created_at,
-                })
+                task_list_item(
+                    task,
+                    subs.get(&task.sub_agent_id)
+                        .map(|sub| sub.name.as_str())
+                        .unwrap_or(""),
+                    classes
+                        .get(&task.class_id)
+                        .map(|class| class.name.as_str())
+                        .unwrap_or(""),
+                )
             })
             .collect();
         json!({
@@ -2520,6 +2564,15 @@ impl ChatService {
                 messages = loaded.messages;
                 summary = loaded.summary;
                 stats = loaded.stats;
+                if self.inner.classes.is_manual_task(task_id)? {
+                    self.inner.preview_cache.adapt_manual(
+                        &store,
+                        &cwd,
+                        session_id,
+                        &mut messages,
+                        &mut summary,
+                    );
+                }
             }
             let window = {
                 let runtime = self.inner.runtime.read().expect("runtime lock");
@@ -2624,6 +2677,9 @@ impl ChatService {
     /// One collapsed process row's tool bodies, keyed by the outline `seq`.
     pub fn task_preview_turn(&self, task_id: i64, seq: u64) -> Result<Value, String> {
         let task: TaskRecord = self.inner.classes.get_task(task_id)?;
+        if task.is_draft() {
+            return Ok(json!({ "seq": seq, "thinking": "", "tools": [] }));
+        }
         let Some(session_id) = task.session_id.as_deref() else {
             return Err("task has no child session".into());
         };
@@ -2828,7 +2884,8 @@ impl ChatService {
 
     /// Send a full composer message (attachments, mentions, plan extra) to a
     /// task's own sub-agent. A message from the task popup is explicit user
-    /// intent to continue that task, so a completed task reopens in place.
+    /// intent to continue that task, so a completed task reopens in place and
+    /// a draft starts its worker.
     pub async fn send_task_message(
         &self,
         task_id: i64,
@@ -2873,14 +2930,9 @@ impl ChatService {
             (message, runtime.subagents.clone())
         };
         let mode = if now { "now" } else { "next" };
+        let seed = DraftSeed::new(&text, &attachments, &mentions);
         subagents
-            .deliver(
-                task.sub_agent_id,
-                Some(task_id),
-                message,
-                mode,
-                task.status == "completed",
-            )
+            .deliver_user(task_id, vec![message], &[seed], mode, false)
             .await
     }
 
@@ -2920,6 +2972,10 @@ impl ChatService {
             .read()
             .expect("settings lock")
             .image_read_name();
+        let seeds: Vec<DraftSeed> = items
+            .iter()
+            .map(|item| DraftSeed::new(&item.text, &item.attachments, &item.mentions))
+            .collect();
         let (messages, subagents) = {
             let runtime = self.inner.runtime.read().expect("runtime lock");
             let mut messages = Vec::with_capacity(items.len());
@@ -2937,13 +2993,7 @@ impl ChatService {
         };
         let mode = if now { "now" } else { "next" };
         subagents
-            .deliver_messages(
-                task.sub_agent_id,
-                Some(task_id),
-                messages,
-                mode,
-                task.status == "completed",
-            )
+            .deliver_user(task_id, messages, &seeds, mode, true)
             .await
     }
 
@@ -2959,13 +3009,7 @@ impl ChatService {
         if task.trim().is_empty() {
             return Err("task text must not be empty".into());
         }
-        let class = self
-            .inner
-            .classes
-            .list_classes()?
-            .into_iter()
-            .find(|class| class.name == "worker")
-            .ok_or_else(|| "default worker class is missing".to_string())?;
+        let class = self.default_worker_class()?;
         let sub = self.ensure_direct_worker_instance(class.id)?;
         let subagents = self
             .inner
@@ -2989,6 +3033,38 @@ impl ChatService {
             .await?;
         value["ok"] = json!(true);
         Ok(value)
+    }
+
+    fn default_worker_class(&self) -> Result<ClassRecord, String> {
+        self.inner
+            .classes
+            .list_classes()?
+            .into_iter()
+            .find(|class| class.name == "worker")
+            .ok_or_else(|| "default worker class is missing".to_string())
+    }
+
+    /// Create a blank `draft` task, or return the untouched one that already
+    /// exists. Nothing runs until [`Self::send_task_message`] delivers its
+    /// first message.
+    pub fn create_draft_task(&self, title: Option<&str>) -> Result<Value, String> {
+        let class = self.default_worker_class()?;
+        let (task, reused) = self
+            .inner
+            .classes
+            .ensure_draft_task(class.id, &placeholder_title(title))?;
+        let sub = self.inner.classes.get_sub_agent(task.sub_agent_id)?;
+        let class = if task.class_id == class.id {
+            class
+        } else {
+            self.inner.classes.get_class(task.class_id)?
+        };
+        Ok(json!({
+            "ok": true,
+            "taskId": task.id,
+            "reused": reused,
+            "task": task_list_item(&task, &sub.name, &class.name),
+        }))
     }
 
     fn ensure_direct_worker_instance(&self, class_id: i64) -> Result<SubAgentRecord, String> {
@@ -3091,6 +3167,11 @@ impl ChatService {
     /// Submit a background `/compact` job for one task's child session.
     pub async fn compact_task_now(&self, task_id: i64) -> Result<Value, String> {
         let task = self.inner.classes.get_task(task_id)?;
+        if task.is_draft() {
+            return Err(format!(
+                "task {task_id} has not started; there is nothing to compact"
+            ));
+        }
         let Some(session_id) = task.session_id else {
             return Err(format!("task {task_id} has no child session to compact"));
         };
@@ -3824,6 +3905,7 @@ impl ChatService {
                 // The task popup answers the worker question by its own id.
                 // Resolve the bridge; if the lead is relaying that question,
                 // settle its card too so both surfaces clear together.
+                let request_id = &self.inner.subagent_questions.client_request_id(request_id);
                 let resolved = self.inner.subagent_questions.resolve(
                     request_id,
                     WorkerQuestionOutcome {
@@ -3858,6 +3940,7 @@ impl ChatService {
                 result
             }
             None => {
+                let request_id = &self.inner.subagent_questions.client_request_id(request_id);
                 let resolved = self.inner.subagent_questions.resolve(
                     request_id,
                     WorkerQuestionOutcome {
@@ -6497,6 +6580,9 @@ pub(crate) struct WorkerQuestionAsker {
     pub(crate) sub_agent_id: i64,
     pub(crate) task_id: i64,
     pub(crate) name: String,
+    /// False for a task the user created by hand: the user answers in the
+    /// task chat and the lead stays asleep.
+    pub(crate) notify_lead: bool,
 }
 
 #[async_trait]
@@ -6548,18 +6634,20 @@ impl QuestionAsker for WorkerQuestionAsker {
         };
         // Reminder only, including the original questions. The report body and
         // artifact lists never enter the pool.
-        self.main_pool
-            .lock()
-            .expect("main pool lock")
-            .push(PooledNotice::new(
-                PoolNoticeKind::AskUser,
-                self.sub_agent_id,
-                self.name.clone(),
-                "sleeping",
-                &task,
-                Some(list),
-            ));
-        let _ = self.main_pool_tx.send(());
+        if self.notify_lead {
+            self.main_pool
+                .lock()
+                .expect("main pool lock")
+                .push(PooledNotice::new(
+                    PoolNoticeKind::AskUser,
+                    self.sub_agent_id,
+                    self.name.clone(),
+                    "sleeping",
+                    &task,
+                    Some(list),
+                ));
+            let _ = self.main_pool_tx.send(());
+        }
         let outcome = rx.await.map_err(|_| "question was cancelled".to_string())?;
         let _ = self
             .classes
@@ -13122,7 +13210,12 @@ mod tests {
         assert_eq!(saved["autoAsrSend"], true);
 
         let saved = service
-            .save_voice(None, None, Some("zhima-tts".into()), Some("sensevoice-small".into()))
+            .save_voice(
+                None,
+                None,
+                Some("zhima-tts".into()),
+                Some("sensevoice-small".into()),
+            )
             .unwrap();
         assert_eq!(saved["autoTts"], true);
         assert_eq!(saved["autoTtsModel"], "zhima-tts");
@@ -14171,6 +14264,25 @@ mod tests {
         String,
         SessionStoreConfig,
     ) {
+        test_worker_runtime_with_adapter(
+            service,
+            settings,
+            Arc::new(ParkWorkerAdapter),
+            QuestionBridge::default(),
+        )
+    }
+
+    /// `adapter` must serve the `park-worker` api.
+    fn test_worker_runtime_with_adapter(
+        service: &ChatService,
+        settings: Settings,
+        adapter: Arc<dyn LlmAdapter>,
+        questions: QuestionBridge,
+    ) -> (
+        Arc<crate::subagent_backend::SubAgentRuntime>,
+        String,
+        SessionStoreConfig,
+    ) {
         let (env, route, profile, cwd, sessions) = {
             let runtime = service.inner.runtime.read().unwrap();
             let mut env = pipeline_env(&runtime, &service.inner);
@@ -14185,7 +14297,7 @@ mod tests {
                 ..Default::default()
             };
             let mut llm = xgrass_harness::llm::LlmRuntime::new();
-            llm.register(Arc::new(ParkWorkerAdapter));
+            llm.register(adapter);
             env.llm = Arc::new(llm);
             env.route = route.clone();
             env.profile = profile.clone();
@@ -14207,7 +14319,7 @@ mod tests {
             cwd.clone(),
             sessions.clone(),
             Arc::new(Mutex::new(Vec::new())),
-            QuestionBridge::default(),
+            questions,
         ));
         runtime.attach();
         (runtime, cwd, sessions)
@@ -17165,6 +17277,7 @@ mod tests {
             sub_agent_id: sub.id,
             task_id: task.id,
             name: "agent-1".into(),
+            notify_lead: true,
         };
         let waiting = tokio::spawn(async move {
             ask.ask(json!([{ "id": "q2", "question": "哪个文件？" }]))
@@ -17259,6 +17372,668 @@ mod tests {
             matches!(status.as_deref(), Some("no-history" | "failed" | "applied")),
             "unexpected compact status: {status:?}"
         );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A service whose workers park, plus the id of a fresh draft.
+    async fn draft_service(
+        prefix: &str,
+    ) -> (
+        ChatService,
+        PathBuf,
+        Arc<crate::subagent_backend::SubAgentRuntime>,
+        i64,
+    ) {
+        let (service, root) = test_service(prefix).await;
+        let (runtime, _, _) = test_worker_runtime(&service);
+        service.inner.runtime.write().unwrap().subagents = runtime.clone();
+        let created = service.create_draft_task(Some("新任务")).unwrap();
+        let id = created["taskId"].as_i64().unwrap();
+        (service, root, runtime, id)
+    }
+
+    async fn send_draft_text(service: &ChatService, id: i64, text: &str) -> Result<Value, String> {
+        service
+            .send_task_message(id, text, Vec::new(), Vec::new(), false, false)
+            .await
+    }
+
+    /// Wait until the child log holds `count` human messages and return every
+    /// event of that log.
+    async fn draft_child_events(
+        service: &ChatService,
+        id: i64,
+        count: usize,
+    ) -> Vec<xgrass_harness::session::SessionEvent> {
+        let session_id = service
+            .inner
+            .classes
+            .get_task(id)
+            .unwrap()
+            .session_id
+            .expect("child session");
+        let (cwd, sessions) = {
+            let runtime = service.inner.runtime.read().unwrap();
+            (
+                runtime.config.workdir.to_string_lossy().into_owned(),
+                SessionStoreConfig::new(runtime.config.data_dir.join("sessions")),
+            )
+        };
+        tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                if let Ok((_, events)) = read_session_events(&sessions, Some(&cwd), &session_id) {
+                    if human_messages(&events).len() >= count {
+                        return events;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("user messages were never logged")
+    }
+
+    fn human_messages(events: &[xgrass_harness::session::SessionEvent]) -> Vec<Message> {
+        events
+            .iter()
+            .filter(|event| event.kind == "user/message" && event.data["source"]["kind"] == "user")
+            .map(|event| serde_json::from_value(event.data.clone()).unwrap())
+            .collect()
+    }
+
+    async fn stop_draft_worker(
+        service: &ChatService,
+        runtime: &crate::subagent_backend::SubAgentRuntime,
+        id: i64,
+    ) {
+        let sub = service.inner.classes.get_task(id).unwrap().sub_agent_id;
+        runtime.stop_subagent(sub);
+        wait_for_no_live(runtime, &service.inner.classes, sub, id).await;
+    }
+
+    #[tokio::test]
+    async fn draft_task_is_created_once_and_reused() {
+        let (service, root) = test_service("draft-create").await;
+        let class = service.default_worker_class().unwrap();
+        service
+            .inner
+            .classes
+            .create_sub_agent(class.id, "voice")
+            .unwrap();
+
+        let created = service.create_draft_task(Some("  ")).unwrap();
+        assert_eq!(created["ok"], true);
+        assert_eq!(created["reused"], false);
+        let item = &created["task"];
+        assert_eq!(item["taskId"], created["taskId"]);
+        assert_eq!(item["status"], "draft");
+        assert_eq!(item["task"], "");
+        assert_eq!(item["title"], "新任务");
+        assert_eq!(item["subAgentName"], "task");
+        assert_eq!(item["className"], "worker");
+        assert!(item["sessionId"].is_null());
+        assert_eq!(&service.task_list(None)["tasks"][0], item);
+
+        let again = service.create_draft_task(Some("New task")).unwrap();
+        assert_eq!(again["reused"], true);
+        assert_eq!(again["taskId"], created["taskId"]);
+        assert_eq!(again["task"], created["task"]);
+        assert_eq!(service.task_list(None)["total"], 1);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn concurrent_draft_creation_returns_one_task() {
+        let (service, root) = test_service("draft-concurrent-create").await;
+        let barrier = Arc::new(std::sync::Barrier::new(6));
+        let handles: Vec<_> = (0..6)
+            .map(|_| {
+                let service = service.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    service.create_draft_task(Some("New task")).unwrap()
+                })
+            })
+            .collect();
+        let results: Vec<Value> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert!(results
+            .iter()
+            .all(|value| value["taskId"] == results[0]["taskId"]));
+        assert_eq!(results.iter().filter(|v| v["reused"] == false).count(), 1);
+        assert_eq!(results[0]["task"]["title"], "New task");
+        assert_eq!(service.inner.classes.list_sub_agents().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn draft_task_needs_the_default_worker_class() {
+        let (service, root) = test_service("draft-no-class").await;
+        let class = service.default_worker_class().unwrap();
+        service.inner.classes.delete_class(class.id).unwrap();
+        let error = service.create_draft_task(None).unwrap_err();
+        assert!(error.contains("worker class"), "{error}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn draft_task_preview_is_empty_and_compact_is_refused() {
+        let (service, root, _runtime, id) = draft_service("draft-preview").await;
+        for preview in [
+            service.task_preview(id).unwrap(),
+            service.task_preview_view(id, true).unwrap(),
+            service.task_preview_view(id, false).unwrap(),
+        ] {
+            assert_eq!(preview["task"]["status"], "draft");
+            assert_eq!(preview["task"]["title"], "新任务");
+            assert_eq!(preview["messages"], json!([]));
+            assert!(preview["summary"].is_null());
+        }
+        let turn = service.task_preview_turn(id, 1).unwrap();
+        assert_eq!(turn, json!({ "seq": 1, "thinking": "", "tools": [] }));
+        let error = service.compact_task_now(id).await.unwrap_err();
+        assert!(error.contains("nothing to compact"), "{error}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn first_message_starts_the_draft_on_the_same_id() {
+        let (service, root, runtime, id) = draft_service("draft-start").await;
+        let mut events = service.subscribe();
+        let mode = service.set_task_mode(id, true).unwrap();
+        assert_eq!(mode, json!({ "active": true, "pending": false }));
+        let ChatEvent::Subagent { agent } = events.recv().await.unwrap() else {
+            panic!("expected a mode event");
+        };
+        assert_eq!(agent["status"], "draft");
+
+        let text = "\n整理本周周报\n附上数据";
+        let result = service
+            .send_task_message(
+                id,
+                text,
+                vec![AttachmentInput {
+                    name: "note.txt".into(),
+                    data: "aGVsbG8=".into(),
+                    path: None,
+                }],
+                vec![WorkspaceMention {
+                    path: "src/main.rs".into(),
+                    kind: "file".into(),
+                }],
+                false,
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result["taskId"], id);
+        assert_eq!(result["started"], true);
+        assert_eq!(result["taskCard"]["title"], "整理本周周报");
+
+        let task = service.inner.classes.get_task(id).unwrap();
+        assert_eq!(task.status, "running");
+        assert_eq!(task.task, "整理本周周报\n附上数据");
+        assert_eq!(task.title, "整理本周周报");
+        assert_eq!(service.task_list(None)["total"], 1);
+
+        // The opening message is announced once, before the first turn.
+        let mut kinds = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let ChatEvent::Subagent { agent } = event {
+                if agent["event"].is_null() || agent["event"] == "message" {
+                    assert_eq!(agent["title"], "整理本周周报");
+                    assert_eq!(agent["task"], "整理本周周报\n附上数据");
+                }
+                if agent["event"] == "message" {
+                    assert_eq!(agent["text"], text);
+                    assert_eq!(agent["attachments"][0]["name"], "note.txt");
+                }
+                kinds.push(agent["event"].as_str().unwrap_or("").to_string());
+            }
+        }
+        assert_eq!(kinds[..2], ["".to_string(), "message".to_string()]);
+        assert_eq!(kinds.iter().filter(|kind| *kind == "message").count(), 1);
+
+        let log = draft_child_events(&service, id, 1).await;
+        let messages = human_messages(&log);
+        assert_eq!(messages.len(), 1);
+        let body = messages[0].text("\n");
+        assert!(body.contains("- file src/main.rs"), "{body}");
+        assert!(body.contains("[attachments]"), "{body}");
+        assert_eq!(messages[0].source().extra.get("plan"), Some(&json!(true)));
+        // The mode chosen on the draft applies to the first run.
+        assert!(log.iter().any(|event| event.kind == "system/message"
+            && event.data.to_string().contains("Plan mode is active")));
+
+        let preview = service.task_preview(id).unwrap();
+        let users = preview["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|message| message["role"] == "user")
+            .count();
+        assert_eq!(users, 1);
+
+        // The next draft gets its own instance.
+        let next = service.create_draft_task(None).unwrap();
+        assert_eq!(next["reused"], false);
+        assert_eq!(next["task"]["subAgentName"], "task-2");
+
+        // Stopping a manual task does not wake the lead.
+        stop_draft_worker(&service, &runtime, id).await;
+        assert!(!service
+            .inner
+            .main_pool
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|notice| notice.task_id == id));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn a_batch_starts_the_draft_with_every_message() {
+        let (service, root, runtime, id) = draft_service("draft-batch").await;
+        let item = |text: &str| TaskMessageInput {
+            text: text.into(),
+            attachments: Vec::new(),
+            mentions: Vec::new(),
+            plan: false,
+        };
+        let result = service
+            .send_task_messages(id, vec![item("第一条"), item("第二条")], true)
+            .await
+            .unwrap();
+        assert_eq!(result["taskId"], id);
+        assert_eq!(result["messages"], json!(["第一条", "第二条"]));
+        let task = service.inner.classes.get_task(id).unwrap();
+        assert_eq!(task.title, "第一条");
+        assert_eq!(task.status, "running");
+        let log = draft_child_events(&service, id, 2).await;
+        let texts: Vec<String> = human_messages(&log)
+            .iter()
+            .map(|message| message.text("\n"))
+            .collect();
+        assert_eq!(texts, ["第一条", "第二条"]);
+        stop_draft_worker(&service, &runtime, id).await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn an_attachment_only_first_message_names_the_draft() {
+        let (service, root, runtime, id) = draft_service("draft-attachment").await;
+        service
+            .send_task_message(
+                id,
+                "",
+                vec![AttachmentInput {
+                    name: "report.txt".into(),
+                    data: "aGVsbG8=".into(),
+                    path: None,
+                }],
+                Vec::new(),
+                false,
+                false,
+            )
+            .await
+            .unwrap();
+        let task = service.inner.classes.get_task(id).unwrap();
+        assert_eq!(task.title, "report.txt");
+        assert_eq!(task.task, "report.txt");
+        stop_draft_worker(&service, &runtime, id).await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_first_draft_messages_share_one_worker() {
+        let (service, root, runtime, id) = draft_service("draft-race").await;
+        let handles: Vec<_> = ["甲", "乙"]
+            .into_iter()
+            .map(|text| {
+                let service = service.clone();
+                tokio::spawn(async move { send_draft_text(&service, id, text).await.unwrap() })
+            })
+            .collect();
+        let mut started = 0;
+        let mut sessions = HashSet::new();
+        for handle in handles {
+            let result = handle.await.unwrap();
+            assert_eq!(result["taskId"], id);
+            assert_eq!(result["delivered"], true);
+            if result["started"] == true {
+                started += 1;
+            }
+            sessions.insert(
+                result["taskCard"]["sessionId"]
+                    .as_str()
+                    .unwrap()
+                    .to_string(),
+            );
+        }
+        assert_eq!(started, 1);
+        assert_eq!(sessions.len(), 1);
+        let log = draft_child_events(&service, id, 2).await;
+        assert_eq!(human_messages(&log).len(), 2);
+        assert_eq!(service.task_list(None)["total"], 1);
+        stop_draft_worker(&service, &runtime, id).await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn a_failed_start_leaves_the_draft_retryable() {
+        let (service, root, runtime, id) = draft_service("draft-retry").await;
+        let before = service.inner.classes.get_task(id).unwrap();
+        assert!(send_draft_text(&service, id, "  ").await.is_err());
+
+        // A file where `tasks/` belongs makes the workspace setup fail.
+        let blocker = root.join("work").join("tasks");
+        let _ = std::fs::remove_dir_all(&blocker);
+        std::fs::write(&blocker, "x").unwrap();
+        assert!(send_draft_text(&service, id, "写周报").await.is_err());
+        assert_eq!(service.inner.classes.get_task(id).unwrap(), before);
+
+        std::fs::remove_file(&blocker).unwrap();
+        send_draft_text(&service, id, "写周报").await.unwrap();
+        assert_eq!(
+            service.inner.classes.get_task(id).unwrap().status,
+            "running"
+        );
+        stop_draft_worker(&service, &runtime, id).await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn drafts_survive_recovery_queues_and_lead_tools() {
+        let (service, root, runtime, id) = draft_service("draft-lead").await;
+        let classes = service.inner.classes.clone();
+        let draft = classes.get_task(id).unwrap();
+        runtime.reclaim_orphaned_tasks(true).unwrap();
+        runtime.reclaim_orphaned_tasks(false).unwrap();
+        service
+            .interrupt_subagent(draft.sub_agent_id, true)
+            .await
+            .unwrap();
+
+        // Dispatching elsewhere pumps the queue and leaves the draft alone.
+        let other = classes.create_sub_agent(draft.class_id, "other").unwrap();
+        let card = runtime.dispatch(other.id, "别的工作").await.unwrap();
+        let other_task = card["taskId"].as_i64().unwrap();
+        assert_eq!(classes.get_task(id).unwrap(), draft);
+
+        let orchestrator =
+            crate::subagent_backend::Orchestrator::new(classes.clone(), runtime.clone());
+        let listed = orchestrator.list_agents().await.unwrap();
+        assert_eq!(listed["subAgents"].as_array().unwrap().len(), 1);
+        assert_eq!(listed["subAgents"][0]["id"], other.id);
+        let view = orchestrator.get_agent(draft.sub_agent_id).await.unwrap();
+        assert!(view["latestTask"].is_null());
+        let error = orchestrator
+            .send_subagent(draft.sub_agent_id, Some(id), "hi", "now", false)
+            .await
+            .unwrap_err();
+        assert!(error.contains("draft"), "{error}");
+
+        // Losing the reserved instance does not strand the draft.
+        orchestrator.delete_agent(draft.sub_agent_id).await.unwrap();
+        assert_eq!(classes.get_task(id).unwrap().status, "draft");
+        send_draft_text(&service, id, "写周报").await.unwrap();
+        let task = classes.get_task(id).unwrap();
+        assert_eq!(task.status, "running");
+        assert_ne!(task.sub_agent_id, draft.sub_agent_id);
+
+        stop_draft_worker(&service, &runtime, id).await;
+        stop_draft_worker(&service, &runtime, other_task).await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Replies in plain text unless the newest user message asks for a tool:
+    /// `report` calls `summary`, `ask` calls `ask_user_question`, `fail` errors.
+    #[derive(Clone, Default)]
+    struct ManualWorkerAdapter {
+        seen: Arc<Mutex<Vec<(String, String)>>>,
+    }
+
+    #[async_trait]
+    impl LlmAdapter for ManualWorkerAdapter {
+        fn api(&self) -> &'static str {
+            "park-worker"
+        }
+
+        async fn stream(
+            &self,
+            _route: &ProviderRoute,
+            _profile: &ModelProfile,
+            options: GenerateOptions,
+        ) -> Result<LlmStream, LlmError> {
+            let system = options.system.clone().unwrap_or_default()
+                + &options
+                    .messages
+                    .iter()
+                    .filter(|message| message.role() == "system")
+                    .map(|message| message.text("\n"))
+                    .collect::<String>();
+            let tool = options
+                .tools
+                .iter()
+                .find(|tool| tool.name == "summary")
+                .map(|tool| tool.description.clone())
+                .unwrap_or_default();
+            let call = {
+                let mut seen = self.seen.lock().unwrap();
+                seen.push((system, tool));
+                seen.len()
+            };
+            let last = options.messages.last().expect("messages");
+            let prompt = if last.role() == "user" {
+                last.text("\n")
+            } else {
+                String::new()
+            };
+            if prompt == "fail" {
+                return Err(LlmError::code("INVALID_REQUEST", "boom"));
+            }
+            let finish = Ok(StreamChunk::Finish {
+                reason: FinishReason::Stop,
+                replay_state: None,
+            });
+            let tool_call = match prompt.as_str() {
+                "report" => Some(("summary", json!({ "title": "T", "summary": "reported" }))),
+                "ask" => Some((
+                    "ask_user_question",
+                    json!({ "questions": [{ "id": "q1", "question": "go on?" }] }),
+                )),
+                _ => None,
+            };
+            let chunks = match tool_call {
+                Some((name, args)) => {
+                    let id = format!("call-{call}");
+                    let arguments = args.to_string();
+                    vec![
+                        Ok(StreamChunk::BlockStart {
+                            index: 0,
+                            block_type: "tool-call".into(),
+                        }),
+                        Ok(StreamChunk::ToolCallDelta {
+                            index: 0,
+                            id: id.clone(),
+                            name: Some(name.into()),
+                            arguments_delta: arguments.clone(),
+                        }),
+                        Ok(StreamChunk::BlockEnd {
+                            index: 0,
+                            block: ContentBlock::ToolCall {
+                                id,
+                                name: name.into(),
+                                arguments,
+                            },
+                        }),
+                        finish,
+                    ]
+                }
+                None => {
+                    let text = format!("reply to {prompt}");
+                    vec![
+                        Ok(StreamChunk::BlockStart {
+                            index: 0,
+                            block_type: "text".into(),
+                        }),
+                        Ok(StreamChunk::TextDelta {
+                            index: 0,
+                            text: text.clone(),
+                        }),
+                        Ok(StreamChunk::BlockEnd {
+                            index: 0,
+                            block: ContentBlock::text(text),
+                        }),
+                        finish,
+                    ]
+                }
+            };
+            Ok(Box::pin(futures::stream::iter(chunks)))
+        }
+    }
+
+    async fn manual_service(
+        prefix: &str,
+    ) -> (
+        ChatService,
+        PathBuf,
+        Arc<crate::subagent_backend::SubAgentRuntime>,
+        ManualWorkerAdapter,
+        i64,
+    ) {
+        let (service, root) = test_service(prefix).await;
+        let adapter = ManualWorkerAdapter::default();
+        let (runtime, _, _) = test_worker_runtime_with_adapter(
+            &service,
+            Settings::default(),
+            Arc::new(adapter.clone()),
+            service.inner.subagent_questions.clone(),
+        );
+        service.inner.runtime.write().unwrap().subagents = runtime.clone();
+        let id = service.create_draft_task(None).unwrap()["taskId"]
+            .as_i64()
+            .unwrap();
+        (service, root, runtime, adapter, id)
+    }
+
+    /// Wait for the task to settle; returns its status and the reports sent.
+    async fn settle_manual(
+        service: &ChatService,
+        runtime: &crate::subagent_backend::SubAgentRuntime,
+        events: &mut tokio::sync::broadcast::Receiver<ChatEvent>,
+        id: i64,
+    ) -> (String, Vec<String>) {
+        let classes = &service.inner.classes;
+        let sub = classes.get_task(id).unwrap().sub_agent_id;
+        wait_for_no_live(runtime, classes, sub, id).await;
+        let mut reports = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let ChatEvent::SubagentReport { summary, .. } = event {
+                reports.push(summary);
+            }
+        }
+        (classes.get_task(id).unwrap().status, reports)
+    }
+
+    #[tokio::test]
+    async fn manual_task_completes_without_summary_and_leaves_the_lead_alone() {
+        let (service, root, runtime, adapter, id) = manual_service("manual-plain").await;
+        let mut events = service.subscribe();
+        for text in ["hello", "again"] {
+            send_draft_text(&service, id, text).await.unwrap();
+            let settled = settle_manual(&service, &runtime, &mut events, id).await;
+            assert_eq!(settled, ("completed".to_string(), Vec::new()));
+        }
+        assert!(service.inner.main_pool.lock().unwrap().is_empty());
+        let log = draft_child_events(&service, id, 2).await;
+        assert!(!log
+            .iter()
+            .any(|event| event.data.to_string().contains("subagent-gate")));
+        let preview = service.task_preview_view(id, false).unwrap();
+        assert!(preview["messages"].to_string().contains("reply to again"));
+
+        let seen = adapter.seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2);
+        for (system, tool) in &seen {
+            assert!(system.contains(crate::worker_prompt::MANUAL_TASK_MARKER));
+            assert!(!system.contains("complete as soon as you call `summary`"));
+            assert!(!system.contains("The answer the user sees is the `summary` markdown"));
+            assert!(tool.starts_with("Optional."), "{tool}");
+        }
+
+        // Failures stay in the task chat too.
+        send_draft_text(&service, id, "fail").await.unwrap();
+        let settled = settle_manual(&service, &runtime, &mut events, id).await;
+        assert_eq!(settled, ("failed".to_string(), Vec::new()));
+        assert!(service.inner.main_pool.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn manual_task_reports_only_with_summary_or_when_the_lead_asks() {
+        let (service, root, runtime, _adapter, id) = manual_service("manual-report").await;
+        let mut events = service.subscribe();
+        send_draft_text(&service, id, "report").await.unwrap();
+        let settled = settle_manual(&service, &runtime, &mut events, id).await;
+        assert_eq!(
+            settled,
+            ("completed".to_string(), vec!["reported".to_string()])
+        );
+        assert_eq!(service.inner.main_pool.lock().unwrap().len(), 1);
+
+        // An earlier summary does not make later turns report.
+        send_draft_text(&service, id, "next").await.unwrap();
+        let settled = settle_manual(&service, &runtime, &mut events, id).await;
+        assert_eq!(settled, ("completed".to_string(), Vec::new()));
+
+        let classes = service.inner.classes.clone();
+        let sub = classes.get_task(id).unwrap().sub_agent_id;
+        let orchestrator =
+            crate::subagent_backend::Orchestrator::new(classes.clone(), runtime.clone());
+        orchestrator
+            .send_subagent(sub, Some(id), "from lead", "now", true)
+            .await
+            .unwrap();
+        let settled = settle_manual(&service, &runtime, &mut events, id).await;
+        assert_eq!(
+            settled,
+            (
+                "completed".to_string(),
+                vec!["reply to from lead".to_string()]
+            )
+        );
+
+        // A task the lead dispatches on the same instance keeps the gate.
+        let card = runtime.dispatch(sub, "dispatched").await.unwrap();
+        let other = card["taskId"].as_i64().unwrap();
+        assert!(!classes.is_manual_task(other).unwrap());
+        let (status, reports) = settle_manual(&service, &runtime, &mut events, other).await;
+        assert_eq!(status, "failed");
+        assert_eq!(reports.len(), 1);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn manual_task_questions_are_answered_in_the_task_chat() {
+        let (service, root, runtime, _adapter, id) = manual_service("manual-ask").await;
+        let mut events = service.subscribe();
+        send_draft_text(&service, id, "ask").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let ChatEvent::Subagent { agent } = events.recv().await.unwrap() {
+                    if agent["event"] == "waiting-user" {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("question");
+        assert!(service.inner.main_pool.lock().unwrap().is_empty());
+        service.answer_question("live", Vec::new()).unwrap();
+        let settled = settle_manual(&service, &runtime, &mut events, id).await;
+        assert_eq!(settled, ("completed".to_string(), Vec::new()));
         let _ = std::fs::remove_dir_all(root);
     }
 }

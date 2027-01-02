@@ -9744,6 +9744,7 @@ dependencies = [
  "windows 0.62.2",
  "xcap",
  "xgrass-relay-protocol",
+ "zbus 5.19.0",
 ]
 
 [[package]]

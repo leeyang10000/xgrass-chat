@@ -201,6 +201,7 @@ pub fn api_route_methods(path: &str) -> Option<&'static [ApiMethod]> {
         | "/api/question"
         | "/api/mode"
         | "/api/plan-review"
+        | "/api/tasks/new"
         | "/api/apps/get"
         | "/api/apps/start"
         | "/api/apps/stop"
@@ -743,6 +744,24 @@ mod tests {
             ("PUT", "/api/meta"),
             ("DELETE", "/api/providers"),
             ("GET", "/api/providers/select"),
+        ] {
+            assert!(!is_allowed_api_request(method, path), "{method} {path}");
+        }
+    }
+
+    #[test]
+    fn new_draft_task_route_is_post_only() {
+        assert!(is_allowed_api_request("POST", "/api/tasks/new"));
+        assert!(is_allowed_api_request("OPTIONS", "/api/tasks/new"));
+        for (method, path) in [
+            ("GET", "/api/tasks/new"),
+            ("DELETE", "/api/tasks/new"),
+            ("PUT", "/api/tasks/new"),
+            ("POST", "/api/tasks"),
+            ("POST", "/api/tasks/start"),
+            ("POST", "/api/tasks/new/"),
+            ("POST", "/api/tasks/new/extra"),
+            ("POST", "/api/tasks/new/message"),
         ] {
             assert!(!is_allowed_api_request(method, path), "{method} {path}");
         }

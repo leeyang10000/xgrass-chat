@@ -1,6 +1,11 @@
 package com.xgrass.chat.data
 
 import com.google.gson.JsonObject
+import com.xgrass.chat.domain.TASK_STATUS_DRAFT
+import com.xgrass.chat.domain.isDraftTaskStatus
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 
 internal data class TaskDetailResponse(
     val payload: TaskPreviewPayload,
@@ -38,7 +43,31 @@ data class TaskListPage(
     val total: Int = 0,
 )
 
+/** Result of `POST /api/tasks/new`; [reused] means an untouched draft already existed. */
+data class CreatedTask(
+    val task: TaskCard,
+    val reused: Boolean = false,
+)
+
+/** A message this client delivered to [taskId] on connection [generation]. */
+data class TaskMessageSent(
+    val generation: Long,
+    val taskId: Int,
+    val text: String,
+)
+
+private fun staleConnection() =
+    HarnessError("连接已切换，旧响应已丢弃", code = "stale_connection", stale = true, aborted = true)
+
 class TaskRepository(private val nodeManager: NodeSessionManager) {
+    private val _sentMessages = MutableSharedFlow<TaskMessageSent>(extraBufferCapacity = 16)
+    /** Lets the task list refresh after a send even when the event stream is down. */
+    val sentMessages: SharedFlow<TaskMessageSent> = _sentMessages.asSharedFlow()
+
+    private val draftLock = Any()
+    private var draftGeneration = -1L
+    private val createdDrafts = HashMap<Int, TaskCard>()
+
     suspend fun listTasks(beforeId: Int? = null): TaskListPage {
         val gen = nodeManager.current()?.generation
         val path = if (beforeId != null) "/api/tasks?beforeId=$beforeId" else "/api/tasks"
@@ -68,6 +97,38 @@ class TaskRepository(private val nodeManager: NodeSessionManager) {
         return taskId
     }
 
+    /**
+     * Create (or reuse) a blank draft task. [expectedGeneration] pins the call to
+     * the connection the caller saw, so it never lands on a newly switched node.
+     */
+    suspend fun createBlankTask(title: String, expectedGeneration: Long? = null): CreatedTask {
+        val gen = nodeManager.current()?.generation ?: throw HarnessError("尚未连接节点", code = "not_connected")
+        if (expectedGeneration != null && expectedGeneration != gen) throw staleConnection()
+        val placeholder = title.trim()
+        val body = if (placeholder.isEmpty()) JsonObject() else Json.obj("title" to placeholder)
+        val raw = try {
+            postRaw("/api/tasks/new", body, expectedGeneration = gen)
+        } catch (e: HarnessError) {
+            if (!nodeManager.isCurrent(gen)) throw staleConnection()
+            throw e
+        }
+        if (!nodeManager.isCurrent(gen)) throw staleConnection()
+        val created = parseCreatedTask(raw, placeholder)
+        synchronized(draftLock) {
+            if (draftGeneration != gen) {
+                createdDrafts.clear()
+                draftGeneration = gen
+            }
+            if (isDraftTaskStatus(created.task.status)) createdDrafts[created.task.taskId] = created.task
+        }
+        return created
+    }
+
+    /** Draft created through [createBlankTask] on [generation] and not yet started from here. */
+    fun createdDraft(taskId: Int, generation: Long): TaskCard? = synchronized(draftLock) {
+        if (draftGeneration == generation) createdDrafts[taskId] else null
+    }
+
     suspend fun sendTaskMessage(
         taskId: Int,
         text: String,
@@ -76,12 +137,17 @@ class TaskRepository(private val nodeManager: NodeSessionManager) {
         now: Boolean = false,
     ) {
         if (taskId <= 0) throw HarnessError("任务 ID 无效", code = "invalid_task")
+        val gen = nodeManager.currentGeneration()
         postRaw("/api/tasks/$taskId/message", Json.obj(
             "text" to text,
             "mentions" to mentions.map { Json.obj("path" to it.path, "kind" to it.kind) },
             "plan" to plan,
             "now" to now,
         ))
+        synchronized(draftLock) {
+            if (draftGeneration == gen) createdDrafts.remove(taskId)
+        }
+        _sentMessages.tryEmit(TaskMessageSent(gen, taskId, text))
     }
 
     suspend fun setTaskMode(taskId: Int, active: Boolean): JsonObject {
@@ -102,9 +168,10 @@ class TaskRepository(private val nodeManager: NodeSessionManager) {
         )
     }
 
-    private suspend fun postRaw(path: String, body: JsonObject): JsonObject? {
+    private suspend fun postRaw(path: String, body: JsonObject, expectedGeneration: Long? = null): JsonObject? {
         val session = nodeManager.current() ?: throw HarnessError("尚未连接节点", code = "not_connected")
         val gen = session.generation
+        if (expectedGeneration != null && expectedGeneration != gen) throw staleConnection()
         try {
             val payload = session.api.postJson(path, body)
             if (!nodeManager.isCurrent(gen)) {
@@ -176,6 +243,27 @@ class TaskRepository(private val nodeManager: NodeSessionManager) {
     }
 
     companion object {
+        /** Parse a `POST /api/tasks/new` response; anything but a usable task id is a failure. */
+        fun parseCreatedTask(raw: JsonObject?, placeholder: String = ""): CreatedTask {
+            if (raw == null || !raw.bool("ok", false)) {
+                val message = raw?.str("error").orEmpty().ifBlank { "新建任务失败" }
+                throw HarnessError(message, code = "task_create_failed")
+            }
+            val item = raw.obj("task")
+            val parsed = item?.let { TaskCard.fromJson(it) }
+            val taskId = raw.int("taskId").takeIf { it > 0 } ?: parsed?.taskId ?: 0
+            if (taskId <= 0) throw HarnessError("新建任务失败", code = "task_create_failed")
+            val card = parsed ?: TaskCard(taskId = taskId)
+            return CreatedTask(
+                task = card.copy(
+                    taskId = taskId,
+                    title = card.title.ifBlank { if (card.task.isBlank()) placeholder else "" },
+                    status = item?.str("status").orEmpty().ifBlank { TASK_STATUS_DRAFT },
+                ),
+                reused = raw.bool("reused", false),
+            )
+        }
+
         /** Accept a turn payload, or extract one assistant row if the server ignored `view=turn`. */
         fun normalizePreviewTurn(raw: JsonObject, seq: Int): TaskPreviewTurnPayload {
             val messages = raw.arr("messages")

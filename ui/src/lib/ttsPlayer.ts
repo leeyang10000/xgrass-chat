@@ -1,20 +1,19 @@
-import { HarnessError } from "../harnessClient";
+import { HarnessError } from "../harnessClient.ts";
 import {
   isTauri,
+  onTtsInterrupted,
   ttsEnqueueWav,
   ttsFinish,
+  ttsInterrupts,
   ttsPlayWav,
   ttsStop as desktopTtsStop,
-} from "../desktopBridge";
-import { detectLocale, translate } from "../locale/translate";
-import { transport } from "../transport";
-import { toast } from "./toastStore";
-import { withVoiceEnsure } from "./voiceEnsure";
-import {
-  VOICE_OFF,
-  preferredTtsCatalogId,
-  speakVoiceForCatalog,
-} from "./voiceCatalog";
+} from "../desktopBridge.ts";
+import { detectLocale, translate } from "../locale/translate.ts";
+import { transport } from "../transport.ts";
+import { toast } from "./toastStore.ts";
+import { withVoiceEnsure } from "./voiceEnsure.ts";
+import { speakVoiceForCatalog, ttsStatusForCatalog } from "./voiceCatalog.ts";
+import { loadVoicePrefs } from "./voicePrefs.ts";
 
 type Listener = () => void;
 
@@ -23,6 +22,10 @@ let busy = false;
 let playing = false;
 let generation = 0;
 let endTimer: ReturnType<typeof setTimeout> | null = null;
+/** Interrupt count this playback started under; null until it is known. */
+let interrupts: number | null = null;
+let latestInterrupt = 0;
+let watching: Promise<unknown> | null = null;
 const listeners = new Set<Listener>();
 
 function emit() {
@@ -40,6 +43,7 @@ function stopInternal() {
   busy = false;
   playing = false;
   activeKey = null;
+  interrupts = null;
   clearEndTimer();
   emit();
 }
@@ -51,6 +55,25 @@ function armEndTimer(token: number, durationMs: number) {
     if (token !== generation) return;
     stopInternal();
   }, wait);
+}
+
+function onInterrupt(count: number) {
+  latestInterrupt = Math.max(latestInterrupt, count);
+  if (interrupts !== null && count > interrupts) stopTts();
+}
+
+/** Bind this playback to the current awake session. False when superseded. */
+async function bindSession(token: number): Promise<boolean> {
+  watching ??= onTtsInterrupted(onInterrupt);
+  await watching;
+  const count = await ttsInterrupts();
+  if (token !== generation) return false;
+  if (count !== null && count < latestInterrupt) {
+    stopInternal();
+    return false;
+  }
+  interrupts = count;
+  return true;
 }
 
 function bytesFromBase64(value: string): Uint8Array {
@@ -78,9 +101,13 @@ async function playClipBytes(id: string, token: number, durationMs = 0, wavBase6
   if (!isRiffWav(bytes)) {
     throw new Error(ttsErrorCopy());
   }
-  await ttsPlayWav(bytes);
+  const started = await ttsPlayWav(bytes, interrupts);
   if (token !== generation) {
-    void desktopTtsStop();
+    if (started) void desktopTtsStop();
+    return;
+  }
+  if (!started) {
+    stopTts();
     return;
   }
   busy = false;
@@ -109,7 +136,7 @@ export function ttsBusy(): boolean {
 export function stopTts() {
   stopInternal();
   void desktopTtsStop();
-  void transport.ttsStop();
+  void transport.ttsStop().catch(() => {});
 }
 
 export async function playTtsClip(id: string, key = `clip:${id}`, durationMs = 0) {
@@ -121,9 +148,11 @@ export async function playTtsClip(id: string, key = `clip:${id}`, durationMs = 0
   busy = true;
   playing = false;
   activeKey = key;
+  interrupts = null;
   clearEndTimer();
   emit();
   try {
+    if (!(await bindSession(token))) return;
     await playClipBytes(id, token, durationMs);
   } catch (error) {
     if (token !== generation) return;
@@ -140,18 +169,17 @@ export async function speakText(text: string, key: string) {
     return;
   }
   const token = ++generation;
+  interrupts = null;
   try {
-    const catalogId = preferredTtsCatalogId();
+    if (!(await bindSession(token))) return;
+    const catalogId = loadVoicePrefs().ttsModel;
     const ensured = await withVoiceEnsure(
-      () =>
-        transport.ttsEnsure(
-          catalogId !== VOICE_OFF ? { catalogId } : {},
-        ),
+      () => transport.ttsEnsure({ catalogId }),
       {
         preparing: translate(detectLocale(), "tts.preparing"),
         ready: translate(detectLocale(), "tts.ready"),
       },
-      () => transport.ttsStatus(),
+      async () => ttsStatusForCatalog(await transport.ttsStatus(), catalogId),
     );
     if (token !== generation) return;
     busy = true;
@@ -160,6 +188,7 @@ export async function speakText(text: string, key: string) {
     clearEndTimer();
     emit();
     const status = await transport.ttsStatus();
+    if (token !== generation) return;
     const spoken = await transport.ttsSpeak({
       text: trimmed,
       voice: speakVoiceForCatalog(catalogId, status.voice ?? ensured.voice),

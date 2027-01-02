@@ -137,18 +137,31 @@ enum TtsSpeak {
 }
 
 struct VoicePrefs: Equatable {
-    var autoTtsModel = VoiceCatalog.off
-    var autoAsrModel = VoiceCatalog.off
+    var autoTts = false
+    var ttsModel = VoiceCatalog.ttsIds[0]
+    var autoAsr = false
+    var asrModel = VoiceCatalog.asrIds[0]
     var autoAsrSend = false
 
-    var autoTts: Bool { autoTtsModel != VoiceCatalog.off }
-
+    /// Older builds stored one id per engine, where "off" disabled auto mode.
     static func from(_ value: JSONValue) -> VoicePrefs {
-        VoicePrefs(
-            autoTtsModel: VoiceCatalog.normalizeTts(value.str("autoTtsModel", value.bool("autoTts") ? "mili-tts" : VoiceCatalog.off)),
-            autoAsrModel: VoiceCatalog.normalizeAsr(value.str("autoAsrModel")),
+        let legacyTts = VoiceCatalog.normalizeTts(value.str("autoTtsModel"))
+        let legacyAsr = VoiceCatalog.normalizeAsr(value.str("autoAsrModel"))
+        return VoicePrefs(
+            autoTts: value.bool("autoTts", legacyTts != VoiceCatalog.off),
+            ttsModel: VoiceCatalog.ensureTtsId(value.str("ttsModel", legacyTts)),
+            autoAsr: value.bool("autoAsr", legacyAsr != VoiceCatalog.off),
+            asrModel: VoiceCatalog.ensureAsrId(value.str("asrModel", legacyAsr)),
             autoAsrSend: value.bool("autoAsrSend")
         )
+    }
+
+    /// Engines to start after a settings change: newly enabled, or switched while enabled.
+    func modelsToStart(after previous: VoicePrefs) -> VoicePrefs {
+        var next = self
+        next.autoTts = autoTts && (!previous.autoTts || previous.ttsModel != ttsModel)
+        next.autoAsr = autoAsr && (!previous.autoAsr || previous.asrModel != asrModel)
+        return next
     }
 }
 

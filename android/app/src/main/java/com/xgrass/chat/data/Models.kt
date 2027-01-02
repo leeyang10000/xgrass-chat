@@ -569,6 +569,9 @@ data class TaskPreviewPayload(
     val summaryFiles: List<PresentedFile>,
     val pendingQuestion: QuestionAsk?,
     val summaryCitations: List<Citation> = emptyList(),
+    val title: String = "",
+    /** Plan mode stored on the node; null when the payload carries no `mode`. */
+    val planMode: Boolean? = null,
 ) {
     companion object {
         fun fromJson(o: JsonObject): TaskPreviewPayload {
@@ -607,6 +610,8 @@ data class TaskPreviewPayload(
                     )
                 },
                 summaryCitations = summaryObj?.let { parseCitations(it.arr("citations")) } ?: emptyList(),
+                title = task.str("title"),
+                planMode = o.obj("mode")?.bool("active"),
             )
         }
     }

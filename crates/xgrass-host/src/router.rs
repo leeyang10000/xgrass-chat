@@ -153,6 +153,7 @@ fn relay_api_routes() -> Router<HostState> {
         .route("/api/workspace-entries", get(workspace_entries))
         .route("/api/history", get(history))
         .route("/api/tasks", get(task_list))
+        .route("/api/tasks/new", post(new_task))
         .route("/api/tasks/{id}/preview", get(task_preview))
         .route("/api/tasks/{id}/message", post(task_message))
         .route("/api/tasks/{id}/mode", post(task_mode))
@@ -498,6 +499,7 @@ fn api_routes() -> Router<HostState> {
         .route("/api/workspace-entries", get(workspace_entries))
         .route("/api/history", get(history))
         .route("/api/tasks", get(task_list))
+        .route("/api/tasks/new", post(new_task))
         .route("/api/tasks/start", post(start_task))
         .route("/api/tasks/{id}/preview", get(task_preview))
         .route("/api/tasks/{id}/message", post(task_message))
@@ -1566,6 +1568,36 @@ async fn start_task(
         .service
         .start_direct_worker_task(request.text, request.title)
         .await
+    {
+        Ok(value) => (StatusCode::OK, Json(value)),
+        Err(error) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": error })),
+        ),
+    }
+}
+
+/// Optional placeholder title of `POST /api/tasks/new`. Parsed by hand so a
+/// malformed body gets the same `{ok:false,error}` shape as other failures.
+fn new_task_title(body: &[u8]) -> Result<Option<String>, String> {
+    if body.iter().all(u8::is_ascii_whitespace) {
+        return Ok(None);
+    }
+    let value: Value =
+        serde_json::from_slice(body).map_err(|error| format!("invalid JSON body: {error}"))?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| "body must be a JSON object".to_string())?;
+    match object.get("title") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(title)) => Ok(Some(title.clone())),
+        Some(_) => Err("title must be a string".into()),
+    }
+}
+
+/// Create (or reuse) a blank draft task.
+async fn new_task(State(state): State<HostState>, body: axum::body::Bytes) -> impl IntoResponse {
+    match new_task_title(&body).and_then(|title| state.service.create_draft_task(title.as_deref()))
     {
         Ok(value) => (StatusCode::OK, Json(value)),
         Err(error) => (
@@ -2954,6 +2986,20 @@ fn _keep_meta_type(_: NodeKeyMeta) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_task_body_accepts_an_optional_title() {
+        assert_eq!(new_task_title(b"").unwrap(), None);
+        assert_eq!(new_task_title(b"{}").unwrap(), None);
+        assert_eq!(new_task_title(br#"{"title":null}"#).unwrap(), None);
+        assert_eq!(
+            new_task_title(r#"{"title":"新任务"}"#.as_bytes()).unwrap(),
+            Some("新任务".to_string())
+        );
+        assert!(new_task_title(b"{").is_err());
+        assert!(new_task_title(b"[]").is_err());
+        assert!(new_task_title(br#"{"title":3}"#).is_err());
+    }
 
     #[test]
     fn ranges_support_closed_open_and_suffix_forms() {

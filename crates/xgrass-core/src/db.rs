@@ -132,6 +132,7 @@ impl Db {
         add_column_if_missing(&conn, "tasks", "provider", "TEXT")?;
         add_column_if_missing(&conn, "tasks", "model", "TEXT")?;
         add_column_if_missing(&conn, "tasks", "title", "TEXT NOT NULL DEFAULT ''")?;
+        add_manual_tasks_table(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             path: path.to_path_buf(),
@@ -676,6 +677,34 @@ impl Db {
 /// Add a nullable column when an older database predates it. SQLite has no
 /// `ADD COLUMN IF NOT EXISTS`; a duplicate-column error means it is already
 /// there, which is the normal path for every launch after the upgrade.
+/// Tasks the user created by hand. The marker outlives the `draft` status so
+/// follow-ups and restarts keep treating the task as user-owned.
+fn add_manual_tasks_table(conn: &Connection) -> Result<(), String> {
+    let exists: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'manual_tasks')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| format!("check manual_tasks: {e}"))?;
+    if exists {
+        return Ok(());
+    }
+    // Drafts started before this table existed are recognizable because the
+    // draft and its dedicated `task` / `task-N` instance share one timestamp.
+    conn.execute_batch(
+        "BEGIN IMMEDIATE;
+         CREATE TABLE IF NOT EXISTS manual_tasks (task_id INTEGER PRIMARY KEY);
+         INSERT OR IGNORE INTO manual_tasks (task_id)
+             SELECT t.id FROM tasks t JOIN sub_agents s ON s.id = t.sub_agent_id
+             WHERE t.created_at = s.created_at
+               AND (s.name = 'task' OR s.name GLOB 'task-[0-9]*')
+               AND t.id = (SELECT MIN(f.id) FROM tasks f WHERE f.sub_agent_id = s.id);
+         COMMIT;",
+    )
+    .map_err(|e| format!("create manual_tasks: {e}"))
+}
+
 fn add_column_if_missing(
     conn: &Connection,
     table: &str,

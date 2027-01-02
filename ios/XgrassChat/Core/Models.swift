@@ -557,6 +557,8 @@ struct TaskPreviewPayload: Equatable {
     var summaryFiles: [PresentedFile] = []
     var summaryCitations: [Citation] = []
     var pendingQuestion: QuestionAsk? = nil
+    var title: String = ""
+    var planModeActive: Bool? = nil
 
     static func from(_ o: JSONValue) -> TaskPreviewPayload {
         let task = o.obj("task") ?? .object([:])
@@ -583,7 +585,9 @@ struct TaskPreviewPayload: Equatable {
             summaryCitations: Citation.parse(summary?.arr("citations") ?? []),
             pendingQuestion: pending.map { p in
                 QuestionAsk(requestId: p.str("requestId"), questions: p.objects("questions").map { QuestionSpec.from($0) })
-            })
+            },
+            title: task.str("title"),
+            planModeActive: o.obj("mode").map { $0.bool("active") })
     }
 }
 

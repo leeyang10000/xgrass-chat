@@ -8,7 +8,7 @@ use crate::mix::Mix;
 
 pub const SAMPLE_RATE: u32 = 24_000;
 const HOP: usize = 256;
-const GAP: usize = ((SAMPLE_RATE as f32) * 0.18) as usize;
+const GAP: usize = ((SAMPLE_RATE as f32) * crate::SENTENCE_GAP_SECS) as usize;
 const MAX_TEXT_CHARS: usize = 8_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

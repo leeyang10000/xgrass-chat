@@ -1,5 +1,6 @@
-//! Worker-only tools: `summary` completes a task; `promote` records class
-//! improvements when the worker actually learned something reusable.
+//! Worker-only tools: `summary` completes a task (optional for tasks the user
+//! created by hand); `promote` records class improvements when the worker
+//! actually learned something reusable.
 
 use std::sync::Arc;
 
@@ -18,12 +19,23 @@ pub trait SummaryBackend: Send + Sync {
         summary: &str,
         files: Value,
     ) -> Result<Value, String>;
+
+    /// True when the task completes without `summary`, which then only
+    /// reports the result to the lead.
+    fn optional(&self) -> bool {
+        false
+    }
 }
 
 /// Applies an accepted class improvement (or a declared no-change).
 #[async_trait]
 pub trait PromoteBackend: Send + Sync {
     async fn promote(&self, args: Value) -> Result<Value, String>;
+
+    /// Mirrors [`SummaryBackend::optional`] for the same task.
+    fn summary_optional(&self) -> bool {
+        false
+    }
 }
 
 /// `summary`: the worker's user-visible result. This call completes the task.
@@ -40,7 +52,7 @@ impl SummaryTool {
 #[async_trait]
 impl Tool for SummaryTool {
     fn schema(&self) -> ToolSchema {
-        ToolSchema::new(
+        let mut schema = ToolSchema::new(
             "summary",
             "Publish the self-contained user-facing answer as markdown, matched to the task's requested depth. This call completes the task: call no other tool after it, except `promote` in the same message when the task produced a reusable class improvement. Only claim success when required outcomes are verified, including required job results. If blocked, distinguish failed from unverified items and give the reason and what is needed.",
             json!({
@@ -63,7 +75,11 @@ impl Tool for SummaryTool {
                 },
                 "required": ["title", "summary"]
             }),
-        )
+        );
+        if self.backend.optional() {
+            schema.description = "Optional. Report this turn's result to the lead agent and show it in the main chat. Skip this tool by default and answer in your normal chat reply; the turn completes without it. Call it only when the user asks to report, sync or send the result to the lead agent or the main chat. The call ends the turn and replaces your chat reply, so put the complete self-contained answer in it and call no other tool after it, except `promote` in the same message.".into();
+        }
+        schema
     }
 
     async fn execute(&self, _ctx: &ToolContext, args: Value) -> ToolOutcome {
@@ -121,7 +137,7 @@ impl PromoteTool {
 #[async_trait]
 impl Tool for PromoteTool {
     fn schema(&self) -> ToolSchema {
-        ToolSchema::new(
+        let mut schema = ToolSchema::new(
             "promote",
             "Only call this after summary in the same message for a reusable class improvement. Save a verified shortcut discovered through trial and error as a skill, even for a simple lookup. Skip promote entirely when there is nothing to change instead of calling it with no_change=true. Never promote task-specific answer length or report templates into a shared class. Changes apply to future tasks.",
             json!({
@@ -145,7 +161,11 @@ impl Tool for PromoteTool {
                 },
                 "required": ["no_change", "rationale"]
             }),
-        )
+        );
+        if self.backend.summary_optional() {
+            schema.description = "Only call this before your final reply for a reusable class improvement. Save a verified shortcut discovered through trial and error as a skill, even for a simple lookup. Skip promote entirely when there is nothing to change instead of calling it with no_change=true. Never promote task-specific answer length, report templates or this task's optional-summary rules into a shared class. Changes apply to future tasks.".into();
+        }
+        schema
     }
 
     async fn execute(&self, _ctx: &ToolContext, args: Value) -> ToolOutcome {
@@ -224,6 +244,49 @@ mod tests {
             .as_str()
             .unwrap_or_default();
         assert!(title.contains("not a formal report banner"));
+    }
+
+    struct OptionalTools;
+
+    #[async_trait]
+    impl SummaryBackend for OptionalTools {
+        async fn record_summary(
+            &self,
+            _title: &str,
+            _summary: &str,
+            _files: Value,
+        ) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+
+        fn optional(&self) -> bool {
+            true
+        }
+    }
+
+    #[async_trait]
+    impl PromoteBackend for OptionalTools {
+        async fn promote(&self, _args: Value) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+
+        fn summary_optional(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn optional_summary_keeps_the_tool_and_changes_its_guidance() {
+        let required = SummaryTool::new(Arc::new(StubSummary)).schema();
+        let optional = SummaryTool::new(Arc::new(OptionalTools)).schema();
+        assert_eq!(optional.name, "summary");
+        assert_eq!(optional.parameters, required.parameters);
+        assert!(optional.description.starts_with("Optional."));
+        assert!(!optional
+            .description
+            .contains("This call completes the task"));
+        let promote = PromoteTool::new(Arc::new(OptionalTools)).schema();
+        assert!(!promote.description.contains("after summary"));
     }
 
     #[test]

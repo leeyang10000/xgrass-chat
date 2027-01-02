@@ -422,7 +422,7 @@ function messageBlocks(
   if (changes) workspaceChanges.push(changes);
   let presented: PresentedFile[] = presentedFilesFrom(item.presented);
   if (report) presented = stampPresentedTaskId(presented, report.taskId);
-  let citations: Citation[] = [];
+  let citations: Citation[] = citationsFromDetails({ citations: item.citations });
   const steps: Step[] = [];
   const base = `history-${prefix}${entryIndex}`;
 

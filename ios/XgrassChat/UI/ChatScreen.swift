@@ -751,51 +751,33 @@ struct DrawerView: View {
     @Environment(\.xFontScale) private var scale
     @Environment(\.xLocale) private var locale
     @State private var taskQuery = ""
-    @State private var taskItems: [TaskCard] = []
-    @State private var taskHasMore = false
-    @State private var taskBeforeId: Int? = nil
-    @State private var taskTotal = 0
-    @State private var taskLoading = false
     @State private var taskCache = DrawerTaskDerivationCache()
 
     private var en: Bool { locale == "en" }
+    private var taskList: TaskListState { repository.listState(for: session.generation) }
 
     private var derivedTasks: DrawerTaskDerivation {
-        taskCache.derivation(pageTasks: taskItems, recentTasks: tasks.recentTasks,
-                             pageTotal: taskTotal, query: taskQuery, locale: locale)
+        let list = taskList
+        return taskCache.derivation(pageTasks: list.tasks, recentTasks: tasks.recentTasks,
+                                    pageTotal: list.total, query: taskQuery, locale: locale)
     }
 
-    @MainActor
-    private func loadFirstTasks() async {
-        taskLoading = true
-        if let page = try? await repository.listTasks(beforeId: nil), !Task.isCancelled {
-            taskItems = page.tasks
-            taskHasMore = page.hasMore
-            taskBeforeId = page.beforeId
-            taskTotal = page.total
-            taskLoading = false
-        } else if !Task.isCancelled {
-            taskLoading = false
-        }
-    }
-
-    @MainActor
-    private func loadOlderTasks() async {
-        guard taskHasMore, let before = taskBeforeId, !taskLoading, isPresented else { return }
-        taskLoading = true
-        if let page = try? await repository.listTasks(beforeId: before), !Task.isCancelled {
-            guard isPresented else {
-                taskLoading = false
-                return
+    private func createTask() {
+        let generation = session.generation
+        let locale = locale
+        guard !taskList.creating else { return }
+        Task { @MainActor in
+            switch await repository.createTask(locale: locale, generation: generation) {
+            case .created(let task):
+                guard repository.isCurrent(generation) else { return }
+                taskQuery = ""
+                onOpenTask(task.taskId)
+            case .failed:
+                guard repository.isCurrent(generation) else { return }
+                AppToastCenter.shared.error(TaskDraft.createFailed(locale: locale))
+            case .ignored:
+                break
             }
-            let known = Set(taskItems.map(\.taskId))
-            taskItems += page.tasks.filter { !known.contains($0.taskId) }
-            taskHasMore = page.hasMore
-            taskBeforeId = page.beforeId
-            taskTotal = page.total
-            taskLoading = false
-        } else if !Task.isCancelled {
-            taskLoading = false
         }
     }
 
@@ -869,12 +851,10 @@ struct DrawerView: View {
         .background(c.bg)
         .ignoresSafeArea(.keyboard)
         .task(id: session.generation) {
-            taskItems = []
-            taskHasMore = false
-            taskBeforeId = nil
-            taskTotal = 0
-            taskLoading = false
-            await loadFirstTasks()
+            await repository.loadFirstPage(generation: session.generation)
+        }
+        .onChange(of: isPresented) { _, presented in
+            if presented { repository.refreshIfTrackingDrafts() }
         }
     }
 
@@ -895,6 +875,13 @@ struct DrawerView: View {
         .padding(.horizontal, 22)
         .padding(.top, UiSpace.xxl)
         .padding(.bottom, UiSpace.sm)
+
+        DrawerNewTaskButton(title: TaskDraft.buttonLabel(locale: locale),
+                            busyLabel: en ? "Creating task" : "正在新建任务",
+                            busy: taskList.creating,
+                            action: createTask)
+            .padding(.horizontal, 10)
+            .padding(.bottom, UiSpace.md)
 
         HStack(spacing: 6) {
             Image(systemName: "magnifyingglass").font(.system(size: 13)).foregroundStyle(c.tertiary)
@@ -933,7 +920,13 @@ struct DrawerView: View {
                         .foregroundStyle(c.text)
                         .lineLimit(1)
                     HStack(spacing: UiSpace.sm) {
-                        Circle().fill(statusColor(task.status, c)).frame(width: 6, height: 6)
+                        if TaskDraft.isDraft(task.status) {
+                            Circle().strokeBorder(statusColor(task.status, c), lineWidth: 1.2)
+                                .frame(width: 6, height: 6)
+                                .accessibilityHidden(true)
+                        } else {
+                            Circle().fill(statusColor(task.status, c)).frame(width: 6, height: 6)
+                        }
                         Text(statusLabel(task.status, locale: locale)).fixedSize()
                         Text("#\(task.taskId)").monospacedDigit()
                         if !task.subAgentName.isEmpty { Text("· \(task.subAgentName)") }
@@ -950,17 +943,19 @@ struct DrawerView: View {
             .buttonStyle(.plain)
         }
 
-        if isPresented && taskHasMore && taskBeforeId != nil {
+        let list = taskList
+        if isPresented && list.hasMore && list.beforeId != nil {
             Color.clear
                 .frame(height: 1)
                 .accessibilityHidden(true)
                 .onAppear {
                     guard isPresented else { return }
-                    Task { await loadOlderTasks() }
+                    let generation = session.generation
+                    Task { await repository.loadOlderPage(generation: generation) }
                 }
-                .id(taskBeforeId)
+                .id(list.beforeId)
         }
-        if taskLoading {
+        if list.loading {
             ProgressView()
                 .frame(maxWidth: .infinity, minHeight: UiMetrics.touchTarget)
                 .accessibilityLabel(en ? "Loading more tasks" : "正在加载任务")
@@ -999,6 +994,62 @@ struct DrawerView: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(label)
+    }
+}
+
+private struct DrawerNewTaskButton: View {
+    let title: String
+    let busyLabel: String
+    let busy: Bool
+    let action: () -> Void
+    @Environment(\.xColors) private var c
+    @Environment(\.xFontScale) private var scale
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: UiSpace.md) {
+                ZStack {
+                    if busy {
+                        ProgressView().controlSize(.small).tint(c.secondary)
+                    } else {
+                        Image(systemName: "plus")
+                            .font(.system(size: 15, weight: .medium))
+                    }
+                }
+                .frame(width: 20, height: 20)
+                .accessibilityHidden(true)
+                Text(title)
+                    .font(.system(size: 15 * scale, weight: .medium))
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+            }
+            .foregroundStyle(busy ? c.secondary : c.text)
+            .padding(.horizontal, UiSpace.lg)
+            .padding(.vertical, UiSpace.sm)
+            .frame(maxWidth: .infinity, minHeight: UiMetrics.touchTarget, alignment: .leading)
+            .contentShape(RoundedRectangle(cornerRadius: UiRadius.md, style: .continuous))
+        }
+        .buttonStyle(DrawerNewTaskButtonStyle())
+        .disabled(busy)
+        .accessibilityLabel(title)
+        .accessibilityValue(busy ? busyLabel : "")
+        .accessibilityIdentifier("drawer-new-task")
+    }
+}
+
+private struct DrawerNewTaskButtonStyle: ButtonStyle {
+    @Environment(\.xColors) private var c
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func makeBody(configuration: Configuration) -> some View {
+        let shape = RoundedRectangle(cornerRadius: UiRadius.md, style: .continuous)
+        return configuration.label
+            .background {
+                shape.fill(c.surfaceStrong)
+                    .overlay(shape.fill(c.text.opacity(configuration.isPressed ? 0.08 : 0)))
+            }
+            .overlay(shape.stroke(c.border, lineWidth: 1))
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: configuration.isPressed)
     }
 }
 

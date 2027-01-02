@@ -49,14 +49,29 @@ class HostVoiceTest {
     }
 
     @Test
-    fun voicePrefsMigratesLegacyAutoTtsBool() {
-        val legacy = voicePrefsFrom(null, null, autoAsrSend = false, autoTts = true)
-        assertEquals("mili-tts", legacy.autoTtsModel)
-        assertTrue(legacy.autoTts)
-        val off = voicePrefsFrom("off", null, autoAsrSend = true)
-        assertEquals(VoiceCatalog.OFF, off.autoTtsModel)
-        assertFalse(off.autoTts)
-        assertTrue(off.autoAsrSend)
+    fun voicePrefsMigratesLegacySettings() {
+        assertEquals(VoicePrefs(autoTts = true), voicePrefsFrom(autoTts = true))
+        assertEquals(
+            VoicePrefs(autoTts = true, ttsModel = "zhima-tts", autoAsr = true),
+            voicePrefsFrom(legacyTts = "zhima-tts", legacyAsr = "sensevoice-small"),
+        )
+        assertEquals(VoicePrefs(autoAsrSend = true), voicePrefsFrom(legacyTts = "off", autoAsrSend = true))
+        assertEquals(
+            VoicePrefs(ttsModel = "lvdou-tts"),
+            voicePrefsFrom(autoTts = false, ttsModel = "lvdou-tts", legacyTts = "zhima-tts"),
+        )
+    }
+
+    @Test
+    fun voicePrefsStartsOnlyChangedEngines() {
+        val off = VoicePrefs()
+        val on = VoicePrefs(autoTts = true)
+        assertFalse(off.copy(ttsModel = "zhima-tts").modelsToStart(off).autoTts)
+        assertTrue(on.modelsToStart(off).autoTts)
+        assertTrue(on.copy(ttsModel = "zhima-tts").modelsToStart(on).autoTts)
+        val both = on.copy(autoAsr = true).modelsToStart(on)
+        assertFalse(both.autoTts)
+        assertTrue(both.autoAsr)
     }
 
     @Test

@@ -26,8 +26,15 @@ enum TaskPreview {
             subAgentId: card?.subAgentId ?? 0,
             subAgentName: card?.subAgentName ?? report?.subAgentName ?? "",
             classId: card?.classId ?? 0,
-            className: card?.className ?? ""
+            className: card?.className ?? "",
+            title: card?.title ?? ""
         )
+    }
+
+    static func hintToPayload(_ card: TaskCard) -> TaskPreviewPayload {
+        TaskPreviewPayload(taskId: card.taskId, taskText: card.task, status: card.status,
+                           subAgentId: card.subAgentId, subAgentName: card.subAgentName,
+                           classId: card.classId, className: card.className, title: card.title)
     }
 
     /// A late metadata response must not replace a complete transcript payload.

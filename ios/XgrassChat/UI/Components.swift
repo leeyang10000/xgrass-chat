@@ -306,6 +306,7 @@ struct XScreenHeader: View {
     var onBack: (() -> Void)? = nil
     var trailing: AnyView? = nil
     var fillBackground: Bool = true
+    var titleLineLimit: Int? = nil
     @Environment(\.xColors) private var c
     @Environment(\.xFontScale) private var scale
     var body: some View {
@@ -315,6 +316,7 @@ struct XScreenHeader: View {
             }
             VStack(alignment: .leading, spacing: 1) {
                 Text(title).font(.system(size: 17 * scale, weight: .semibold)).foregroundStyle(c.text)
+                    .lineLimit(titleLineLimit)
                 if let subtitle, !subtitle.isEmpty {
                     Text(subtitle).font(.system(size: 11 * scale)).foregroundStyle(c.tertiary).lineLimit(1)
                 }
@@ -337,7 +339,7 @@ struct XToggleRow: View {
     @Environment(\.xFontScale) private var scale
     var body: some View {
         XSettingRow(title: title, subtitle: subtitle) {
-            Toggle("", isOn: isOn)
+            Toggle(title, isOn: isOn)
                 .labelsHidden()
                 .tint(c.primary)
                 .disabled(!enabled)

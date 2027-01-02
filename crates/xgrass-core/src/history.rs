@@ -632,6 +632,95 @@ pub fn build_task_preview_full(events: &[xgrass_harness::session::SessionEvent])
     (messages, preview_summary(events))
 }
 
+/// Adapt a task preview for a task the user created by hand, where the plain
+/// reply is the answer. Each round carries its own sources and changed files,
+/// and a `summary` older than the page is dropped so clients do not append it
+/// after newer replies.
+pub(crate) fn adapt_manual_preview(
+    events: &[xgrass_harness::session::SessionEvent],
+    messages: &mut Value,
+    summary: &mut Value,
+) {
+    let Some(items) = messages.as_array_mut() else {
+        return;
+    };
+    let has_summary = |item: &Value| item.get("workerSummary").is_some_and(|v| !v.is_null());
+    if !items.iter().any(has_summary) {
+        *summary = Value::Null;
+    }
+    let rows: HashMap<u64, usize> = items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| item["role"] == "assistant")
+        .filter_map(|(index, item)| Some((item.get("seq")?.as_u64()?, index)))
+        .collect();
+    let mut start = 0;
+    while start < events.len() {
+        let end = events[start + 1..]
+            .iter()
+            .position(is_human_user)
+            .map_or(events.len(), |offset| start + 1 + offset);
+        let round = &events[start..end];
+        start = end;
+        let mut last_row = None;
+        let mut by_turn: HashMap<u64, usize> = HashMap::new();
+        for (offset, event) in round.iter().enumerate() {
+            if let Some(&row) = rows.get(&event.seq) {
+                last_row = Some(row);
+                if let Some(turn) = event.data.get("turn").and_then(Value::as_u64) {
+                    by_turn.insert(turn, row);
+                }
+            }
+            let Some(row) = last_row else {
+                continue;
+            };
+            if event.kind == "subagent/summary" && has_summary(&items[row]) {
+                let recorded = event
+                    .data
+                    .get("citations")
+                    .and_then(Value::as_array)
+                    .is_some_and(|citations| !citations.is_empty());
+                if !recorded {
+                    // The generic backfill reaches into earlier plain rounds.
+                    let own = json!(harvest_citations_span(&round[..offset]));
+                    if let Some(view) = items[row]["workerSummary"].as_object_mut() {
+                        if own.as_array().is_some_and(|list| list.is_empty()) {
+                            view.remove("citations");
+                        } else {
+                            view.insert("citations".into(), own.clone());
+                        }
+                    }
+                    let newest = events
+                        .iter()
+                        .rfind(|e| e.kind == "subagent/summary")
+                        .is_some_and(|e| e.seq == event.seq);
+                    if newest {
+                        if let Some(view) = summary.as_object_mut() {
+                            view.insert("citations".into(), own);
+                        }
+                    }
+                }
+            }
+        }
+        let Some(last_row) = last_row else {
+            continue;
+        };
+        let citations = harvest_citations_span(round);
+        if !citations.is_empty() {
+            items[last_row]["citations"] = json!(citations);
+        }
+        for event in round.iter().filter(|e| e.kind == "workspace/changes") {
+            let row = event
+                .data
+                .get("turn")
+                .and_then(Value::as_u64)
+                .and_then(|turn| by_turn.get(&turn).copied())
+                .unwrap_or(last_row);
+            items[row]["workspaceChanges"] = event.data.clone();
+        }
+    }
+}
+
 /// One expanded process row: thinking plus tool calls/results for `seq`.
 pub fn build_task_preview_turn(
     events: &[xgrass_harness::session::SessionEvent],
@@ -2757,6 +2846,61 @@ mod tests {
             built["messages"][1]["workspaceChanges"]["files"][0]["added"],
             503
         );
+    }
+
+    #[test]
+    fn manual_preview_keeps_each_rounds_sources_and_changes() {
+        let user = |seq| {
+            event(
+                seq,
+                "user/message",
+                serde_json::to_value(Message::user("q")).unwrap(),
+            )
+        };
+        let reply = |seq, turn: u64| {
+            event(
+                seq,
+                "assistant/message",
+                json!({
+                    "turn": turn,
+                    "message": Message::assistant(vec![ContentBlock::text("a [1]")], "p", "m"),
+                }),
+            )
+        };
+        let mut events = vec![
+            user(0),
+            event(
+                1,
+                "tool/result",
+                json!({ "meta": { "citations": [{ "index": 1, "kind": "web", "url": "https://a.test" }] } }),
+            ),
+            reply(2, 1),
+            event(3, "workspace/changes", json!({ "turn": 1, "files": [] })),
+            user(4),
+            reply(5, 2),
+            event(
+                6,
+                "subagent/summary",
+                json!({ "title": "T", "summary": "S", "files": [] }),
+            ),
+        ];
+        let (mut messages, mut summary) = build_task_preview(&events);
+        adapt_manual_preview(&events, &mut messages, &mut summary);
+        assert_eq!(messages[1]["citations"][0]["url"], "https://a.test");
+        assert_eq!(messages[1]["workspaceChanges"]["turn"], 1);
+        assert!(messages[3].get("citations").is_none());
+        assert!(messages[3]["workerSummary"].get("citations").is_none());
+        assert_eq!(summary["summary"], "S");
+
+        for turn in 0..=HISTORY_PAGE as u64 {
+            let seq = events.len() as u64;
+            events.push(user(seq));
+            events.push(reply(seq + 1, turn + 3));
+        }
+        let (mut messages, mut summary) = build_task_preview(&events);
+        assert!(!summary.is_null());
+        adapt_manual_preview(&events, &mut messages, &mut summary);
+        assert!(summary.is_null());
     }
 
     #[test]

@@ -46,16 +46,17 @@ struct TaskDetailScreen: View {
 
     @ViewBuilder
     private var screenHeader: some View {
-        XScreenHeader(title: "任务 #\(taskId)", subtitle: statusLabel(state.status, locale: locale),
+        XScreenHeader(title: state.headerTitle(locale: locale), subtitle: state.headerSubtitle(locale: locale),
                       onBack: onBack,
-                      trailing: (payload?.subAgentId ?? 0) > 0
+                      trailing: state.canInterrupt
                       ? AnyView(XIconButton(
                           systemName: "stop.circle",
                           label: en ? "Interrupt sub-agent" : "中断子代理",
                           tint: c.red,
                           action: { controller.interruptSubAgent() }))
                       : nil,
-                      fillBackground: false)
+                      fillBackground: false,
+                      titleLineLimit: 1)
     }
 
     var body: some View {
@@ -111,6 +112,7 @@ struct TaskDetailScreen: View {
                     topReserve: headerOverlayHeight,
                     bottomReserve: composerOverlayHeight,
                     jumpEpoch: jumpEpoch,
+                    emptyHint: state.showsDraftHint ? TaskDraft.emptyHint(locale: locale) : nil,
                     showBackToBottom: $showBackToBottom
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -149,7 +151,7 @@ struct TaskDetailScreen: View {
                                         skills: payload?.skills ?? [],
                                         hostedState: chatUi,
                                         onHostedDraft: { controller.updateDraft($0) },
-                                        onHostedSend: { controller.sendDraft(); return true },
+                                        onHostedSend: { controller.sendDraft() },
                                         onHostedCompact: { controller.compactTask() },
                                         onHostedSetMode: { active in
                                             if active != state.planModeActive { controller.togglePlanMode() }

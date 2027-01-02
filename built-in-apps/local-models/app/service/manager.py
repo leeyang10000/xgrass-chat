@@ -62,6 +62,7 @@ ACTION_NAMES = (
     "download_cancel",
     "engine_start",
     "engine_stop",
+    "engine_restart",
     "tts_status",
     "tts_set_voice",
 )
@@ -73,6 +74,7 @@ WRITE_ACTIONS = {
     "download_cancel",
     "engine_start",
     "engine_stop",
+    "engine_restart",
 }
 # App UI POST /v1/actions/{name} is an explicit operator click; MCP tools still
 # go through approval.request.
@@ -98,6 +100,17 @@ def _check_fields(obj: dict, required: set[str], optional: set[str], label: str 
     missing = sorted(required - set(obj))
     if missing:
         raise StoreError("INVALID_ARGUMENTS", f"missing field {missing[0]!r}")
+
+
+def _validate_voice(voice) -> str | None:
+    if voice is None:
+        return None
+    if not isinstance(voice, str):
+        raise StoreError("INVALID_ARGUMENTS", "voice must be a string")
+    voice = voice.strip()
+    if not voice or len(voice) > 32:
+        raise StoreError("INVALID_ARGUMENTS", "voice is invalid")
+    return voice
 
 
 def _validate_request_id(value, *, optional=True) -> str | None:
@@ -167,6 +180,7 @@ class Manager:
         self._operations: "OrderedDict[str, dict]" = OrderedDict()
         self._idempotency: "OrderedDict[str, dict]" = OrderedDict()
         self._executor = ThreadPoolExecutor(max_workers=6, thread_name_prefix="local-models-op")
+        self._restarting: set[str] = set()
         self._closed = False
 
     # Identity / revision --------------------------------------------------------
@@ -1457,13 +1471,7 @@ class Manager:
         runtime_id = args.get("runtime_id")
         model_ids = args.get("model_ids")
         port = args.get("port")
-        voice = args.get("voice")
-        if voice is not None:
-            if not isinstance(voice, str):
-                raise StoreError("INVALID_ARGUMENTS", "voice must be a string")
-            voice = voice.strip()
-            if not voice or len(voice) > 32:
-                raise StoreError("INVALID_ARGUMENTS", "voice is invalid")
+        voice = _validate_voice(args.get("voice"))
         generation = self.ensure_generation()
         runtime_manifest, names = self._validate_engine_start(runtime_id, model_ids, port, preflight=True)
         backend = runtime_manifest.get("backend")
@@ -1539,6 +1547,66 @@ class Manager:
             details=details,
             resource_ids={"instance_id": instance_id},
             digest_payload={"instance_id": instance_id, "action": "stop"},
+            execute=execute,
+            skip_approval=skip_approval,
+        )
+
+    def engine_restart(self, args: dict, *, skip_approval: bool = False) -> dict:
+        """Stop one running instance and start it again with the same runtime and models."""
+        _check_fields(args, {"instance_id"}, {"request_id", "voice"}, "engine_restart")
+        instance_id = args.get("instance_id")
+        if not isinstance(instance_id, str) or not instance_id:
+            raise StoreError("INVALID_ARGUMENTS", "instance_id must be a non-empty string")
+        voice = _validate_voice(args.get("voice"))
+        generation = self.ensure_generation()
+        snapshot = self.supervisor.snapshot(instance_id)
+        runtime_id = snapshot["runtime_id"]
+        model_ids = list(snapshot.get("model_ids") or [])
+        # Validate before stopping so a broken model never takes a live instance down.
+        runtime_manifest, names = self._validate_engine_start(runtime_id, model_ids, None, preflight=True)
+        engine = runtime_manifest.get("engine")
+        previous_port = snapshot.get("port") or 0
+        keeps_port = engine not in ("onnxruntime",) + HOST_TTS_ENGINES and 1024 <= previous_port <= 65535
+
+        def execute():
+            with self._lock:
+                if instance_id in self._restarting:
+                    raise StoreError("RESOURCE_BUSY", "engine instance is already restarting")
+                self._validate_engine_start(runtime_id, model_ids, None, preflight=False)
+                if self.supervisor.snapshot(instance_id)["status"] != "ready":
+                    raise StoreError("RESOURCE_BUSY", "engine instance is not running")
+                self._restarting.add(instance_id)
+            try:
+                self.supervisor.stop_instance(instance_id)
+                self._apply_tts_voice_for_start(runtime_manifest, model_ids, voice)
+                port = previous_port if keeps_port and check_port_available(previous_port) else None
+                started = self.supervisor.start_instance(runtime_id, model_ids, port)
+            finally:
+                with self._lock:
+                    self._restarting.discard(instance_id)
+            return {
+                "instance_id": started["id"],
+                "previous_instance_id": instance_id,
+                "port": started["port"],
+                "status": started["status"],
+            }
+
+        # Reported as engine_start so cards show the usual starting state throughout.
+        return self._create_operation(
+            "engine_start",
+            args,
+            generation=generation,
+            summary=f"Restart engine: {engine} with {', '.join(str(n) for n in names)}",
+            details=self._details_from_lines(
+                [
+                    f"Instance: {instance_id}",
+                    f"Runtime: {runtime_id} ({runtime_manifest.get('backend')})",
+                    f"Models: {', '.join(str(mid) for mid in model_ids)}",
+                    "Action: stop this instance and start it again.",
+                ]
+            ),
+            resource_ids={"runtime_id": runtime_id, "model_ids": model_ids, "instance_id": instance_id},
+            digest_payload={"instance_id": instance_id, "action": "restart"},
             execute=execute,
             skip_approval=skip_approval,
         )

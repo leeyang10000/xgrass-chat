@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use chrono::Utc;
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -82,6 +82,29 @@ pub struct TaskRecord {
     pub model: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+}
+
+impl TaskRecord {
+    /// A blank task the user created and has not sent a first message to.
+    pub fn is_draft(&self) -> bool {
+        self.status == TASK_STATUS_DRAFT
+    }
+}
+
+/// Status of a blank, user-created task. No worker, queue or crash recovery
+/// touches a row in this state; only the user's first message starts it.
+pub const TASK_STATUS_DRAFT: &str = "draft";
+
+/// Base name of the dedicated instance each draft gets.
+const DRAFT_AGENT_BASE: &str = "task";
+
+/// Fields written when the first user message claims a draft.
+pub struct DraftClaim<'a> {
+    pub sub_agent_id: i64,
+    pub task: &'a str,
+    pub title: &'a str,
+    pub session_id: &'a str,
+    pub model: Option<(&'a str, &'a str)>,
 }
 
 /// Fields a class update may change. `None` keeps the current value.
@@ -687,6 +710,208 @@ impl ClassStore {
         .map_err(|e| format!("set task {id} session: {e}"))?;
         Ok(())
     }
+
+    // ----------------------------------------------------------------- drafts
+
+    /// Return the untouched draft, or create one on its own idle instance.
+    /// The lookup and both inserts share one write transaction, so concurrent
+    /// callers end up with the same draft. The flag is `true` when reused.
+    pub fn ensure_draft_task(
+        &self,
+        class_id: i64,
+        title: &str,
+    ) -> Result<(TaskRecord, bool), String> {
+        let now = now();
+        let mut conn = self.db.connection();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| format!("begin draft transaction: {e}"))?;
+        let existing = tx
+            .query_row(
+                &format!("{TASK_SELECT} WHERE status = ?1 ORDER BY id DESC LIMIT 1"),
+                params![TASK_STATUS_DRAFT],
+                task_from_row,
+            )
+            .optional()
+            .map_err(|e| format!("read draft task: {e}"))?;
+        let (id, reused) = match existing {
+            Some(draft) => {
+                // The lead may have deleted or occupied the reserved instance.
+                if !draft_instance_is_free(&tx, &draft)? {
+                    tx.execute(
+                        "UPDATE tasks SET class_id = ?1, sub_agent_id = ?2, updated_at = ?3 WHERE id = ?4",
+                        params![class_id, insert_draft_instance(&tx, class_id, &now)?, now, draft.id],
+                    )
+                    .map_err(|e| format!("move draft task {}: {e}", draft.id))?;
+                }
+                (draft.id, true)
+            }
+            None => {
+                let sub_agent_id = insert_draft_instance(&tx, class_id, &now)?;
+                tx.execute(
+                    "INSERT INTO tasks (class_id, sub_agent_id, task, title, status, session_id, provider, model, created_at, updated_at)
+                     VALUES (?1, ?2, '', ?3, ?4, NULL, NULL, NULL, ?5, ?6)",
+                    params![class_id, sub_agent_id, title.trim(), TASK_STATUS_DRAFT, now, now],
+                )
+                .map_err(|e| format!("create draft task: {e}"))?;
+                (tx.last_insert_rowid(), false)
+            }
+        };
+        let task = tx
+            .query_row(
+                &format!("{TASK_SELECT} WHERE id = ?1"),
+                params![id],
+                task_from_row,
+            )
+            .map_err(|e| format!("read draft task {id}: {e}"))?;
+        tx.commit()
+            .map_err(|e| format!("commit draft transaction: {e}"))?;
+        Ok((task, reused))
+    }
+
+    /// The instance a draft starts on. A deleted or occupied instance is
+    /// replaced by a fresh one so the draft never waits behind other work.
+    pub fn draft_instance(&self, task: &TaskRecord, force_new: bool) -> Result<i64, String> {
+        let mut conn = self.db.connection();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| format!("begin draft transaction: {e}"))?;
+        if !force_new && draft_instance_is_free(&tx, task)? {
+            return Ok(task.sub_agent_id);
+        }
+        let now = now();
+        let id = insert_draft_instance(&tx, task.class_id, &now)?;
+        tx.execute(
+            "UPDATE tasks SET sub_agent_id = ?1, updated_at = ?2 WHERE id = ?3 AND status = ?4",
+            params![id, now, task.id, TASK_STATUS_DRAFT],
+        )
+        .map_err(|e| format!("move draft task {}: {e}", task.id))?;
+        tx.commit()
+            .map_err(|e| format!("commit draft transaction: {e}"))?;
+        Ok(id)
+    }
+
+    /// Whether the user created this task by hand (it began as a draft).
+    pub fn is_manual_task(&self, id: i64) -> Result<bool, String> {
+        self.db
+            .connection()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM manual_tasks WHERE task_id = ?1)",
+                params![id],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("read task {id} origin: {e}"))
+    }
+
+    /// Whether any task of this instance was created by hand.
+    pub fn has_manual_task(&self, sub_agent_id: i64) -> Result<bool, String> {
+        self.db
+            .connection()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM manual_tasks m JOIN tasks t ON t.id = m.task_id
+                 WHERE t.sub_agent_id = ?1)",
+                params![sub_agent_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("read sub-agent {sub_agent_id} task origins: {e}"))
+    }
+
+    /// Atomically turn a draft into a running task and remember that the user
+    /// created it. The row skips `pending`, so the dispatch queue never starts
+    /// it with plain text. Returns `false` when another caller already claimed
+    /// it.
+    pub fn claim_draft_task(&self, id: i64, claim: &DraftClaim<'_>) -> Result<bool, String> {
+        let task = claim.task.trim();
+        if task.is_empty() {
+            return Err("task text must not be empty".into());
+        }
+        let (provider, model) = match claim.model {
+            Some((provider, model)) => (Some(provider.trim()), Some(model.trim())),
+            None => (None, None),
+        };
+        let mut conn = self.db.connection();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| format!("begin draft transaction: {e}"))?;
+        let changed = tx
+            .execute(
+                "UPDATE tasks SET sub_agent_id = ?1, task = ?2, title = ?3, status = 'running', session_id = ?4, provider = ?5, model = ?6, updated_at = ?7
+                 WHERE id = ?8 AND status = ?9",
+                params![
+                    claim.sub_agent_id,
+                    task,
+                    claim.title.trim(),
+                    claim.session_id,
+                    provider,
+                    model,
+                    now(),
+                    id,
+                    TASK_STATUS_DRAFT
+                ],
+            )
+            .map_err(|e| format!("claim draft task {id}: {e}"))?;
+        if changed == 1 {
+            tx.execute(
+                "INSERT OR IGNORE INTO manual_tasks (task_id) VALUES (?1)",
+                params![id],
+            )
+            .map_err(|e| format!("mark task {id} manual: {e}"))?;
+        }
+        tx.commit()
+            .map_err(|e| format!("commit draft transaction: {e}"))?;
+        Ok(changed == 1)
+    }
+
+    /// Undo [`Self::claim_draft_task`] after the worker failed to start.
+    pub fn restore_draft_task(
+        &self,
+        draft: &TaskRecord,
+        claimed_session: &str,
+    ) -> Result<(), String> {
+        let conn = self.db.connection();
+        conn.execute(
+            "UPDATE tasks SET task = '', title = ?1, status = ?2, session_id = NULL, provider = NULL, model = NULL, updated_at = ?3
+             WHERE id = ?4 AND session_id = ?5",
+            params![draft.title, TASK_STATUS_DRAFT, now(), draft.id, claimed_session],
+        )
+        .map_err(|e| format!("restore draft task {}: {e}", draft.id))?;
+        Ok(())
+    }
+}
+
+/// Insert an idle instance named `task`, `task-2`, `task-3`, ...
+fn insert_draft_instance(conn: &Connection, class_id: i64, now: &str) -> Result<i64, String> {
+    let mut suffix = 1u64;
+    loop {
+        let name = if suffix == 1 {
+            DRAFT_AGENT_BASE.to_string()
+        } else {
+            format!("{DRAFT_AGENT_BASE}-{suffix}")
+        };
+        let inserted = conn
+            .execute(
+                "INSERT OR IGNORE INTO sub_agents (class_id, name, status, created_at, updated_at) VALUES (?1, ?2, 'sleeping', ?3, ?4)",
+                params![class_id, name, now, now],
+            )
+            .map_err(|e| format!("create sub-agent {name:?}: {e}"))?;
+        if inserted == 1 {
+            return Ok(conn.last_insert_rowid());
+        }
+        suffix += 1;
+    }
+}
+
+/// Whether a draft's reserved instance still exists and holds no other work.
+fn draft_instance_is_free(conn: &Connection, draft: &TaskRecord) -> Result<bool, String> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sub_agents WHERE id = ?1 AND class_id = ?2 AND status != 'working')
+            AND EXISTS(SELECT 1 FROM classes WHERE id = ?2)
+            AND NOT EXISTS(SELECT 1 FROM tasks WHERE sub_agent_id = ?1 AND id != ?3
+                AND status IN ('pending', 'running', 'waiting_user'))",
+        params![draft.sub_agent_id, draft.class_id, draft.id],
+        |row| row.get(0),
+    )
+    .map_err(|e| format!("check draft task {} instance: {e}", draft.id))
 }
 
 fn class_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ClassRecord> {
@@ -892,6 +1117,62 @@ mod tests {
             .unwrap();
         assert_eq!(titled.title, "修改贪吃蛇");
         assert_eq!(store.get_task(titled.id).unwrap().title, "修改贪吃蛇");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_draft_is_claimed_once_and_can_be_restored() {
+        let (store, dir) = store();
+        let class = store
+            .create_class("worker", "", "", Vec::new(), Vec::new(), Vec::new())
+            .unwrap();
+        let (draft, reused) = store.ensure_draft_task(class.id, "新任务").unwrap();
+        assert!(!reused && draft.is_draft());
+        assert!(!store.update_pending_task(draft.id, "x").unwrap());
+        let claim = DraftClaim {
+            sub_agent_id: draft.sub_agent_id,
+            task: "write",
+            title: "Write",
+            session_id: "s1",
+            model: Some(("p", "m")),
+        };
+        assert!(store.claim_draft_task(draft.id, &claim).unwrap());
+        assert!(!store.claim_draft_task(draft.id, &claim).unwrap());
+        let claimed = store.get_task(draft.id).unwrap();
+        assert_eq!(claimed.status, "running");
+        assert_eq!(claimed.model.as_deref(), Some("m"));
+        assert!(store.is_manual_task(draft.id).unwrap());
+        assert!(store.has_manual_task(draft.sub_agent_id).unwrap());
+
+        store.restore_draft_task(&draft, "s1").unwrap();
+        let restored = store.get_task(draft.id).unwrap();
+        assert!(restored.is_draft());
+        assert_eq!(restored.title, "新任务");
+        assert_eq!(restored.task, "");
+        assert!(restored.session_id.is_none() && restored.model.is_none());
+
+        // An occupied instance is replaced when the draft is reused.
+        let other = store
+            .create_task(class.id, draft.sub_agent_id, "other", None)
+            .unwrap();
+        assert!(!store.is_manual_task(other.id).unwrap());
+
+        // Databases from before the marker recover it once.
+        store
+            .db
+            .connection()
+            .execute_batch("DROP TABLE manual_tasks")
+            .unwrap();
+        let reopened = ClassStore::new(Db::open(&dir.join("xgrass.db")).unwrap());
+        assert!(reopened.is_manual_task(draft.id).unwrap());
+        assert!(!reopened.is_manual_task(other.id).unwrap());
+        let (moved, reused) = store.ensure_draft_task(class.id, "x").unwrap();
+        assert!(reused);
+        assert_eq!(moved.id, draft.id);
+        assert_eq!(
+            store.get_sub_agent(moved.sub_agent_id).unwrap().name,
+            "task-2"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

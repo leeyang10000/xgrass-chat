@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  draftStatusAfterEvent,
+  isDraftTaskStatus,
   isLiveTaskStatus,
   isRunningTaskStatus,
   isTerminalTaskStatus,
@@ -49,4 +51,30 @@ test("task cards map every settled status to its own label", () => {
   assert.equal(taskStatusKey("failed"), "task.status.failed");
   assert.equal(taskStatusKey("interrupted"), "task.status.interrupted");
   assert.equal(taskStatusKey("waiting_user"), "task.status.waitingUser");
+});
+
+test("a draft is idle: not running, not live, not terminal", () => {
+  assert.equal(isDraftTaskStatus("draft"), true);
+  assert.equal(isDraftTaskStatus("pending"), false);
+  assert.equal(isDraftTaskStatus(undefined), false);
+  assert.equal(taskStatusKey("draft"), "task.status.draft");
+  assert.equal(isRunningTaskStatus("draft"), false);
+  assert.equal(isLiveTaskStatus("draft"), false);
+  assert.equal(isTerminalTaskStatus("draft"), false);
+  assert.equal(taskListMarkStatus("draft"), "pending");
+});
+
+test("live worker events start a draft; mode switches do not", () => {
+  assert.equal(draftStatusAfterEvent("", "working"), "working");
+  assert.equal(draftStatusAfterEvent("turn-start", "working"), "working");
+  assert.equal(draftStatusAfterEvent("message"), "working");
+  assert.equal(draftStatusAfterEvent("message", "sleeping"), "working");
+  assert.equal(draftStatusAfterEvent("waiting-user", "sleeping"), "waiting_user");
+  assert.equal(draftStatusAfterEvent("retry", "retrying"), "retrying");
+  assert.equal(draftStatusAfterEvent("interrupted", "interrupted"), "interrupted");
+  assert.equal(draftStatusAfterEvent("mode", "working"), undefined);
+  assert.equal(draftStatusAfterEvent("mode", "sleeping"), undefined);
+  assert.equal(draftStatusAfterEvent("context", "working"), undefined);
+  assert.equal(draftStatusAfterEvent("", "sleeping"), undefined);
+  assert.equal(draftStatusAfterEvent("unknown", "draft"), undefined);
 });

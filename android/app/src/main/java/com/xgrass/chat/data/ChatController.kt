@@ -582,7 +582,7 @@ class ChatController(
             TtsPlayer.stop()
             return
         }
-        TtsPlayer.speak(session.api, trimmed, session.scope, voicePrefs().autoTtsModel, speakKey)
+        TtsPlayer.speak(session.api, trimmed, session.scope, voicePrefs().ttsModel, speakKey)
     }
 
     private fun maybeAutoSpeak(session: NodeSession) {
@@ -596,7 +596,7 @@ class ChatController(
         val first = synchronized(lock) { autoSpokenIds.add(assistant.id) }
         if (!first) return
         if (TtsPlayer.playback.value.activeKey == assistant.id) return
-        TtsPlayer.speak(session.api, text, session.scope, prefs.autoTtsModel, assistant.id)
+        TtsPlayer.speak(session.api, text, session.scope, prefs.ttsModel, assistant.id, auto = true)
     }
 
     fun compact() = launchSession { session ->

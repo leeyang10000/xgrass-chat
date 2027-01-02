@@ -1291,3 +1291,34 @@ test("SSE reconnect wait is bounded and aborts a late history refresh callback",
   assert.equal((events[1] as { type?: string }).type, "live-snapshot");
   unsubscribe();
 });
+
+test("createTask posts a JSON object and rejects host failures", async () => {
+  const task = {
+    taskId: 17, sessionId: null, subAgentId: 3, subAgentName: "task",
+    classId: 1, className: "worker", task: "", title: "新任务", status: "draft",
+    createdAt: "2027-01-03T00:00:00Z",
+  };
+  const replies: Response[] = [
+    jsonResponse({ ok: true, taskId: 17, reused: false, task }),
+    jsonResponse({ ok: true, taskId: 17, reused: true, task }),
+    jsonResponse({ ok: false, error: "no class" }, 400),
+    new Response("", { status: 404 }),
+    jsonResponse({ code: "forbidden", message: "no" }, 403),
+    new Response("", { status: 405 }),
+    new Response("", { status: 200 }),
+  ];
+  const calls = installFetch(() => replies.shift()!);
+  const created = await transport.createTask("新任务");
+  assert.equal(created.taskId, 17);
+  assert.equal(created.task.status, "draft");
+  assert.equal(created.task.sessionId, null);
+  assert.ok(calls[0].url.endsWith("/api/tasks/new"));
+  assert.equal(calls[0].method, "POST");
+  assert.deepEqual(calls[0].body, { title: "新任务" });
+  assert.equal((await transport.createTask()).reused, true);
+  assert.deepEqual(calls[1].body, {});
+  await assert.rejects(() => transport.createTask("x"), /no class/);
+  for (let i = 0; i < 4; i += 1) {
+    await assert.rejects(() => transport.createTask("x"));
+  }
+});

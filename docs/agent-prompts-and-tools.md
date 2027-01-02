@@ -433,6 +433,7 @@ list_mcp_resources, list_mcp_resource_templates, read_mcp_resource, app
 - **`summary`**
   - 作用：发布用户可见的自包含 Markdown 答案。成功后 `conclude_turn = true`，同批可选 `promote` 仍会执行，无需再请求模型确认；参数或记录失败时可更正重试。**报告提交成功不等于验收通过**，只有必要结果都经验证才可宣称成功，阻塞时需明确未通过和未验证项。
   - 参数：`title`（短主题标签，非正式报告标题）、`summary`（完整 Markdown 结果，绝不指向工作区文件，深度按任务要求缩放）、`files`（可选，仅用户需要单独打开的交付物，如 Office 文档/表格/幻灯片/图片，`[{ path, description? }]`）。
+  - 手动创建的任务（`POST /api/tasks/new`）：`summary` 仍然提供，但为可选。worker 直接在任务对话里回复，本轮正常结束即标记完成，不催促调用 `summary`，也不通知 lead；只有用户要求同步给主 agent / 主对话时才调用 `summary` 并回报 lead。lead 主动通过 `send_subagent` 介入的那一轮，即使没有 `summary` 也会把最终回复回报给 lead。`ask_user_question` 在任务对话内直接回答，不唤醒 lead；`promote` 在最终回复前调用。
 - **`promote`**
   - 作用：在 `summary` 之后，把本次任务学到的可复用 class 改进写回蓝图；无改进时应完全跳过，而不是传 `no_change=true`。
   - 参数：`no_change`、`rationale`（必填），以及可选 `system_prompt`、`mcp`、`tools`、`skill: { name, description?, content? }`。

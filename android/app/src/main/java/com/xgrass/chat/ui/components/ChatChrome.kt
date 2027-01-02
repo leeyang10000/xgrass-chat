@@ -39,6 +39,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Apps
 import androidx.compose.material.icons.outlined.ArrowDownward
 import androidx.compose.material.icons.outlined.BarChart
@@ -82,7 +83,9 @@ import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.graphics.vector.ImageVector
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import androidx.compose.ui.platform.LocalDensity
@@ -96,12 +99,14 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.xgrass.chat.AppContainer
 import com.xgrass.chat.data.SessionInfo
 import com.xgrass.chat.data.TaskCard
+import com.xgrass.chat.data.TaskListPage
 import com.xgrass.chat.domain.ChatState
 import com.xgrass.chat.ui.BrandMark
 import com.xgrass.chat.ui.LocalAppLocale
@@ -347,9 +352,121 @@ fun ChatDrawer(
     var taskTotal by remember(session?.generation) { mutableStateOf(0) }
     var taskLoading by remember(session?.generation) { mutableStateOf(session != null) }
     val paginationJob = remember(session?.generation) { mutableStateOf<Job?>(null) }
+    var creatingTask by remember(session?.generation) { mutableStateOf(false) }
+    val draftSync = remember(session?.generation) { DrawerDraftSync(initialLoading = session != null) }
+    val latestOpenTask by rememberUpdatedState(onOpenTask)
     val taskListState = rememberLazyListState()
     DisposableEffect(session?.generation) {
-        onDispose { paginationJob.value?.cancel() }
+        onDispose {
+            paginationJob.value?.cancel()
+            draftSync.cancel()
+        }
+    }
+    fun refreshTasks() {
+        val gen = session?.generation ?: return
+        if (draftSync.initialLoading || draftSync.refreshJob?.isActive == true) {
+            draftSync.refreshAgain = true
+            return
+        }
+        draftSync.refreshJob = taskScope.launch {
+            var attempt = 0
+            do {
+                draftSync.refreshAgain = false
+                val fresh = try {
+                    container.taskRepository.listTasks(null)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    null
+                }
+                if (!container.nodeManager.isCurrent(gen)) return@launch
+                if (fresh == null) continue
+                val current = TaskListPage(taskItems, taskHasMore, taskBeforeId, taskTotal)
+                val merged = mergeRefreshedDrawerPage(current, fresh)
+                var rows = merged.tasks
+                for (id in draftSync.watch.uncovered(rows, fresh).take(3)) {
+                    val detail = try {
+                        container.taskRepository.loadDetail(id, "meta")
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        continue
+                    }
+                    if (!container.nodeManager.isCurrent(gen)) return@launch
+                    rows = rows.map { if (it.taskId == id) mergeDrawerTaskMeta(it, detail.payload, detail.subAgentId) else it }
+                }
+                // Rows created or paged in while metadata loaded must survive.
+                val known = rows.map { it.taskId }.toSet()
+                val paged = taskItems.filter { row -> row.taskId !in known && current.tasks.none { it.taskId == row.taskId } }
+                for (row in paged) rows = mergeDrawerTask(rows, row)
+                val cursorMoved = taskBeforeId != current.beforeId
+                val (reconciled, unconfirmed) = draftSync.watch.reconcile(rows, giveUp = attempt >= 2)
+                taskItems = reconciled
+                if (!cursorMoved) {
+                    taskHasMore = merged.hasMore
+                    taskBeforeId = merged.beforeId
+                }
+                taskTotal = merged.total
+                if (unconfirmed) {
+                    attempt++
+                    draftSync.refreshAgain = true
+                    delay(800L * attempt)
+                }
+            } while (draftSync.refreshAgain && container.nodeManager.isCurrent(gen))
+        }
+    }
+    fun applyDraftUpdate(update: DrawerDraftUpdate?) {
+        if (update == null) return
+        if (update.tasks !== taskItems) taskItems = update.tasks
+        if (update.refresh) refreshTasks()
+    }
+    fun createTask() {
+        if (creatingTask) return
+        val gen = session?.generation
+        if (gen == null) {
+            AppToast.error(newTaskFailedLabel(en))
+            return
+        }
+        creatingTask = true
+        draftSync.createJob = taskScope.launch {
+            try {
+                createDrawerTask(
+                    create = { container.taskRepository.createBlankTask(newTaskPlaceholder(en), expectedGeneration = gen) },
+                    isCurrent = { container.nodeManager.isCurrent(gen) },
+                    onCreated = { created ->
+                        taskQuery = ""
+                        taskTotal = drawerTotalAfterCreate(taskItems, taskTotal, created)
+                        taskItems = mergeDrawerTask(taskItems, created.task)
+                        draftSync.watch.observe(taskItems)
+                        taskListState.requestScrollToItem(0)
+                        refreshTasks()
+                        latestOpenTask(created.task.taskId)
+                    },
+                    onFailed = { AppToast.error(newTaskFailedLabel(en)) },
+                )
+            } finally {
+                creatingTask = false
+            }
+        }
+    }
+    LaunchedEffect(session?.generation) {
+        val gen = session?.generation ?: return@LaunchedEffect
+        launch {
+            container.taskRepository.sentMessages.collect { sent ->
+                if (sent.generation == gen && container.nodeManager.isCurrent(gen)) {
+                    applyDraftUpdate(draftSync.watch.onSent(taskItems, sent.taskId, sent.text))
+                }
+            }
+        }
+        container.chatController.events.collect { (eventGen, event) ->
+            if (eventGen == gen && container.nodeManager.isCurrent(gen)) {
+                applyDraftUpdate(draftSync.watch.onEvent(taskItems, event))
+            }
+        }
+    }
+    LaunchedEffect(open, session?.generation) {
+        // Catch up on draft changes whose events were missed.
+        if (open && !draftSync.watch.isEmpty) refreshTasks()
     }
     fun loadOlderTasks() {
         val before = taskBeforeId
@@ -362,6 +479,7 @@ fun ChatDrawer(
                 if (page != null && container.nodeManager.current()?.generation == gen) {
                     val known = taskItems.map { it.taskId }.toSet()
                     taskItems = taskItems + page.tasks.filter { it.taskId !in known }
+                    draftSync.watch.observe(page.tasks)
                     taskHasMore = page.hasMore
                     taskBeforeId = page.beforeId
                     taskTotal = page.total
@@ -385,17 +503,25 @@ fun ChatDrawer(
             return@LaunchedEffect
         }
         taskLoading = true
+        draftSync.initialLoading = true
         try {
             val page = runCatching { container.taskRepository.listTasks(null) }.getOrNull()
             if (page != null && container.nodeManager.current()?.generation == gen) {
-                taskItems = page.tasks
+                var rows = page.tasks
+                for (row in taskItems) {
+                    if (rows.none { it.taskId == row.taskId }) rows = mergeDrawerTask(rows, row)
+                }
+                taskItems = rows
+                draftSync.watch.observe(rows)
                 taskHasMore = page.hasMore
                 taskBeforeId = page.beforeId
                 taskTotal = page.total
             }
         } finally {
+            draftSync.initialLoading = false
             if (container.nodeManager.current()?.generation == gen) taskLoading = false
         }
+        if (draftSync.refreshAgain && container.nodeManager.isCurrent(gen)) refreshTasks()
     }
     val density = LocalDensity.current
     val imeVisible = WindowInsets.ime.getBottom(density) > 0
@@ -502,6 +628,9 @@ fun ChatDrawer(
                         modifier = Modifier.semantics { heading() })
                     Spacer(Modifier.weight(1f))
                     Text(countLabel, color = c.tertiary, style = XType.caption(scale))
+                }
+                Box(Modifier.padding(horizontal = 10.dp, vertical = 4.dp)) {
+                    DrawerNewTaskButton(en = en, creating = creatingTask, onClick = { createTask() })
                 }
                 Box(Modifier.padding(horizontal = 10.dp, vertical = 4.dp)) {
                     DrawerTaskSearch(taskQuery, en) { taskQuery = it }
@@ -697,6 +826,50 @@ internal fun DrawerTaskListBody(
     }
 }
 
+/** Per-connection bookkeeping for creating drafts and following them once started. */
+private class DrawerDraftSync(var initialLoading: Boolean) {
+    val watch = DrawerDraftWatch()
+    var refreshAgain = false
+    var createJob: Job? = null
+    var refreshJob: Job? = null
+
+    fun cancel() {
+        createJob?.cancel()
+        refreshJob?.cancel()
+    }
+}
+
+@Composable
+internal fun DrawerNewTaskButton(en: Boolean, creating: Boolean, onClick: () -> Unit) {
+    val c = LocalXColors.current
+    val scale = LocalXFontScale.current
+    val shape = RoundedCornerShape(UiRadius.md)
+    val content = if (creating) c.secondary else c.text
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 48.dp)
+            .clip(shape)
+            .background(c.surfaceStrong, shape)
+            .border(1.dp, c.borderStrong, shape)
+            .clickable(enabled = !creating, role = Role.Button, onClick = onClick)
+            .semantics {
+                if (creating) stateDescription = if (en) "Creating task" else "正在新建任务"
+            }
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+    ) {
+        Box(Modifier.size(20.dp), contentAlignment = Alignment.Center) {
+            if (creating) {
+                CircularProgressIndicator(Modifier.size(16.dp), color = c.secondary, strokeWidth = 2.dp)
+            } else {
+                Icon(Icons.Outlined.Add, contentDescription = null, tint = content, modifier = Modifier.size(20.dp))
+            }
+        }
+        Text(newTaskLabel(en), color = content, style = XType.base(15 * scale, 1.3f, FontWeight.Medium),
+            maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+}
+
 @Composable
 private fun DrawerTaskSearch(query: String, en: Boolean, onChange: (String) -> Unit) {
     val c = LocalXColors.current
@@ -759,20 +932,11 @@ private fun DrawerTask(task: TaskCard, onClick: () -> Unit) {
     val c = LocalXColors.current
     val en = LocalAppLocale.current == "en"
     val scale = LocalXFontScale.current
-    val tone = when (task.status) {
-        "completed" -> StatusTone.Ok
-        "failed" -> StatusTone.Danger
-        "pending", "running" -> StatusTone.Progress
-        "waiting_user" -> StatusTone.Warn
-        else -> StatusTone.Idle
-    }
-    val status = if (!en) taskStatusLabel(task.status) else when (task.status) {
-        "waiting_user" -> "Waiting"
-        else -> task.status.replaceFirstChar { it.uppercase() }
-    }
+    val tone = drawerTaskTone(task.status)
+    val status = drawerTaskStatus(task.status, en)
     Column(Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(role = Role.Button, onClick = onClick)
         .padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Text(task.task.ifEmpty { if (en) "Task #${task.taskId}" else "任务 #${task.taskId}" },
+        Text(drawerTaskTitle(task, en),
             color = c.text, style = XType.base(15 * scale, 1.3f), maxLines = 1, overflow = TextOverflow.Ellipsis)
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
             StatusDot(tone)

@@ -76,31 +76,42 @@ object VoiceEnsure {
 
     suspend fun autoStart(api: HarnessApi, prefs: VoicePrefs, en: Boolean) {
         if (prefs.autoTts) {
-            runCatching { run(api, Kind.Tts, prefs.autoTtsModel, en, immediate = true) }
+            runCatching { run(api, Kind.Tts, prefs.ttsModel, en, immediate = true) }
         }
-        if (prefs.autoAsrModel != VoiceCatalog.OFF) {
-            runCatching { run(api, Kind.Asr, prefs.autoAsrModel, en, immediate = true) }
+        if (prefs.autoAsr) {
+            runCatching { run(api, Kind.Asr, prefs.asrModel, en, immediate = true) }
         }
     }
 }
 
 object VoicePrefsStore {
-    const val TTS = "voice_auto_tts_model"
-    const val ASR = "voice_auto_asr_model"
+    const val LEGACY_TTS = "voice_auto_tts_model"
+    const val LEGACY_ASR = "voice_auto_asr_model"
+    const val AUTO_TTS = "voice_auto_tts"
+    const val TTS_MODEL = "voice_tts_model"
+    const val AUTO_ASR = "voice_auto_asr"
+    const val ASR_MODEL = "voice_asr_model"
     const val SEND = "voice_auto_asr_send"
 
     fun load(store: SecureStore?): VoicePrefs {
         if (store == null) return VoicePrefs()
+        fun read(key: String): String? = store.getPref(key, "").ifEmpty { null }
         return voicePrefsFrom(
-            store.getPref(TTS, VoiceCatalog.OFF),
-            store.getPref(ASR, VoiceCatalog.OFF),
-            store.getPref(SEND, "false") == "true",
+            autoTts = read(AUTO_TTS)?.let { it == "true" },
+            ttsModel = read(TTS_MODEL),
+            autoAsr = read(AUTO_ASR)?.let { it == "true" },
+            asrModel = read(ASR_MODEL),
+            autoAsrSend = read(SEND) == "true",
+            legacyTts = read(LEGACY_TTS),
+            legacyAsr = read(LEGACY_ASR),
         )
     }
 
     fun save(store: SecureStore?, prefs: VoicePrefs) {
-        store?.setPref(TTS, prefs.autoTtsModel)
-        store?.setPref(ASR, prefs.autoAsrModel)
+        store?.setPref(AUTO_TTS, prefs.autoTts.toString())
+        store?.setPref(TTS_MODEL, prefs.ttsModel)
+        store?.setPref(AUTO_ASR, prefs.autoAsr.toString())
+        store?.setPref(ASR_MODEL, prefs.asrModel)
         store?.setPref(SEND, if (prefs.autoAsrSend) "true" else "false")
     }
 }

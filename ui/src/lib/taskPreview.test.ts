@@ -4,7 +4,12 @@ import { readFileSync } from "node:fs";
 import {
   applyPreviewResponse,
   createPreviewLoader,
+  draftPaneStatusAfterEvent,
+  draftPaneTitle,
   hintToPayload,
+  mergeStartedDraftPreview,
+  normalizeTaskPreview,
+  taskCardHint,
   shouldDropWorkerLiveEvent,
 } from "./taskPreview.ts";
 import type { TaskPreviewPayload as Payload } from "../types";
@@ -130,4 +135,66 @@ test("a user stop drops leftover live overlay events but keeps settle events", (
   );
   assert.match(previewSrc, /interruptSubagent\([^,]+,\s*\{\s*mode:\s*"stop"/);
   assert.match(previewSrc, /shouldDropWorkerLiveEvent/);
+});
+
+test("draft previews tolerate missing worker, class and transcript", () => {
+  const whole = payload(5, "go");
+  assert.equal(normalizeTaskPreview(whole), whole);
+  const sparse = normalizeTaskPreview({
+    task: { id: 6, classId: null, subAgentId: null, task: null, status: "draft", sessionId: null },
+    subAgent: null,
+    class: null,
+    messages: null,
+  } as unknown as Payload);
+  assert.equal(sparse.task.task, "");
+  assert.equal(sparse.subAgent.name, "");
+  assert.deepEqual(sparse.class.skills, []);
+  assert.deepEqual(sparse.messages, []);
+  const hint = taskCardHint({
+    taskId: 6, sessionId: null, subAgentId: 2, subAgentName: "task",
+    classId: 1, className: "worker", task: "", title: "新任务", status: "draft",
+  });
+  assert.equal(hintToPayload(6, hint)?.task.status, "draft");
+  assert.equal(hint.title, "新任务");
+});
+
+test("a draft pane starts on live events and adopts refreshed metadata", () => {
+  assert.equal(draftPaneStatusAfterEvent("", "working"), "running");
+  assert.equal(draftPaneStatusAfterEvent("turn-start"), "running");
+  assert.equal(draftPaneStatusAfterEvent("mode", "working"), undefined);
+  const base = payload(7, "");
+  const draft = { ...base, task: { ...base.task, status: "draft", sessionId: null } };
+  const fresh = {
+    ...base,
+    task: { ...base.task, task: "go", title: "Go", status: "running", sessionId: "s9", subAgentId: 8 },
+    subAgent: { ...base.subAgent, id: 8 },
+  };
+  assert.equal(mergeStartedDraftPreview(draft, draft), draft);
+  const merged = mergeStartedDraftPreview(draft, fresh);
+  assert.equal(merged.task.status, "running");
+  assert.equal(merged.task.sessionId, "s9");
+  assert.equal(merged.subAgent.id, 8);
+  const stopped = { ...draft, task: { ...draft.task, status: "interrupted" } };
+  assert.equal(mergeStartedDraftPreview(stopped, fresh).task.status, "interrupted");
+});
+
+test("the draft header swaps the placeholder for the derived title", () => {
+  const hint = { task: "", title: "新任务", status: "draft" };
+  assert.deepEqual(draftPaneTitle("draft", { hint }), { task: "", title: "新任务" });
+  assert.deepEqual(
+    draftPaneTitle("draft", { task: { task: "", title: "New task", status: "draft" } }),
+    { task: "", title: "New task" },
+  );
+  const optimistic = { task: "", status: "running" };
+  assert.deepEqual(
+    draftPaneTitle("running", { hint, card: hint, task: optimistic, sent: "写周报" }),
+    { task: "写周报" },
+  );
+  const card = { task: "写周报\n附数据", title: "周报", status: "working" };
+  assert.deepEqual(
+    draftPaneTitle("running", { hint, card, task: optimistic, sent: "写周报" }),
+    { task: "写周报\n附数据", title: "周报" },
+  );
+  assert.equal(draftPaneTitle("running", { hint, card: hint, task: card }).title, "周报");
+  assert.deepEqual(draftPaneTitle("running", { hint }), { task: "", title: "新任务" });
 });

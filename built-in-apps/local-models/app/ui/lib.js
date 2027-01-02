@@ -424,6 +424,16 @@
     return { key: "details", kind: "details", disabled: false };
   }
 
+  // The manage dialog only starts or restarts; stopping stays on the card.
+  function manageAction(model, ctx) {
+    var action = primaryAction(model, ctx);
+    if (action.kind === "start") return { key: "start", disabled: false };
+    if (action.key === "stop") return { key: "restart", instanceId: action.instanceId, disabled: false };
+    if (action.key === "starting" || action.key === "cancel_start") return { key: "starting", disabled: true };
+    if (action.key === "stopping") return { key: "stopping", disabled: true };
+    return null;
+  }
+
   function statusCounts(models, instances, downloads) {
     var seen = {};
     var counts = { all: 0, installed: 0, running: 0, downloading: 0 };
@@ -810,6 +820,7 @@
     preferredStartRuntimeId: preferredStartRuntimeId,
     supportedRuntimes: supportedRuntimes,
     primaryAction: primaryAction,
+    manageAction: manageAction,
     statusCounts: statusCounts,
     applyStatusFilter: applyStatusFilter,
     sortModels: sortModels,

@@ -257,10 +257,40 @@ export async function dictationCancel(): Promise<void> {
   }
 }
 
-/** Play a mili-tts WAV clip through the OS output device in the GUI process. */
-export async function ttsPlayWav(bytes: Uint8Array): Promise<void> {
+/**
+ * Play a mili-tts WAV clip through the OS output device in the GUI process.
+ * Resolves to false when the system slept or locked since `interrupts` was read.
+ */
+export async function ttsPlayWav(bytes: Uint8Array, interrupts?: number | null): Promise<boolean> {
   requireTauri();
-  await invoke("tts_play", { data: u8ToBase64(bytes) });
+  const started = await invoke<boolean | null>("tts_play", {
+    data: u8ToBase64(bytes),
+    interrupts: interrupts ?? null,
+  });
+  return started !== false;
+}
+
+/** Count of system sleep, wake and screen-lock interruptions so far. */
+export async function ttsInterrupts(): Promise<number | null> {
+  if (!isTauri) return null;
+  try {
+    const count = await invoke<number>("tts_interrupts");
+    return typeof count === "number" ? count : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function onTtsInterrupted(listener: (count: number) => void): Promise<() => void> {
+  if (!isTauri) return () => {};
+  try {
+    const { listen } = await import("@tauri-apps/api/event");
+    return await listen<number>("tts-interrupted", (event) => {
+      if (typeof event.payload === "number") listener(event.payload);
+    });
+  } catch {
+    return () => {};
+  }
 }
 
 /** Append a later sentence onto the clip already playing. */

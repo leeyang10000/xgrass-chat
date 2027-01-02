@@ -381,6 +381,189 @@ pub(crate) fn worker_answer_shape_reminder() -> &'static str {
      items that use them."
 }
 
+/// Heading of the rules for a task the user created by hand. Also the
+/// migration marker that replaces an older logged head once.
+pub(crate) const MANUAL_TASK_MARKER: &str = "## Direct conversation with the user";
+
+const FINISHING_HEADING: &str = "## Finishing a task";
+
+/// Bullets of the stored class template (current and legacy) that make
+/// `summary` mandatory or route questions through the lead.
+const MANDATORY_SUMMARY_BULLETS: &[&str] = &[
+    "- The answer the user reads is the markdown you pass to `summary`",
+    "- Your task is complete as soon as you call `summary`",
+    "- `summary` is the reply the user reads",
+    "- `promote` records reusable class improvements.",
+    "- `ask_user_question` blocks this task and wakes the lead",
+    "- You are a worker. Never delegate to another sub-agent",
+];
+
+const CLASS_REWRITES: &[(&str, &str)] = &[
+    (
+        "Use `present` and `summary.files` only",
+        "Use `present` only",
+    ),
+    ("stays in the summary text", "stays in your reply"),
+    (
+        "the lead can continue this same task once on the next turn.",
+        "tell the user to send another message here to continue.",
+    ),
+];
+
+const MANUAL_TASK_RULES: &str = "## Direct conversation with the user\n\
+- The user created this task by hand and talks to you directly in this chat. Answer in your \
+normal chat reply. The turn is complete as soon as you finish that reply; no tool call is \
+needed. The user may keep sending follow-ups here.\n\
+- `summary` is optional. It reports this turn's result to the lead agent and shows it in the \
+main chat. Skip it by default. Call it only when the user asks you to report, sync or send the \
+result to the lead agent (main agent) or the main chat. It ends the turn and replaces your \
+chat reply, so put the complete answer in it. This overrides any class or skill instruction \
+that says `summary` is required.\n\
+- `promote` records reusable class improvements. Call it before your final reply, and only \
+when you actually learned something worth carrying to the next task; otherwise skip it \
+entirely instead of passing `no_change=true`. Never bake a single task's output length, report \
+format or these direct-conversation rules into a general class. Changes apply to the next task.\n\
+- `ask_user_question` asks the user directly in this chat and waits for the answer. If the \
+result says unanswered, continue without the answer and never ask the same question again.\n\
+- Never delegate to another sub-agent and never manage classes or other instances.\n";
+
+/// Rewrites that turn the shared delivery rules into direct-reply rules.
+const DELIVERY_REWRITES: &[(&str, &str)] = &[
+    (
+        "The answer the user sees is the `summary` markdown.",
+        "The answer the user sees is your final chat reply.",
+    ),
+    (
+        "Write `summary`, questions to the user and any other reply",
+        "Write replies, questions to the user and any `summary` report",
+    ),
+    (
+        "Default to writing `summary` as",
+        "Default to writing your reply as",
+    ),
+    (
+        "The lead chat shows your `summary` and presented files directly.",
+        "This chat shows your reply and presented files directly.",
+    ),
+    (
+        "When the work is done, call `summary`.",
+        "When the work is done, write your final reply.",
+    ),
+    ("Before `summary`,", "Before your final reply,"),
+    (
+        "call `promote` immediately after `summary` in the same message with",
+        "call `promote` before your final reply with",
+    ),
+    (
+        "Call `summary` as soon as",
+        "Write your final reply as soon as",
+    ),
+    (
+        "In `summary` for a code change",
+        "In your reply for a code change",
+    ),
+    ("Complete the full `summary` in", "Write the full reply in"),
+    (
+        "the lead may continue this same task once with the remaining operation.",
+        "tell the user to send another message here to continue with the remaining operation.",
+    ),
+];
+
+fn rewrite(text: &str, pairs: &[(&str, &str)]) -> String {
+    pairs
+        .iter()
+        .fold(text.to_string(), |text, (from, to)| text.replace(from, to))
+}
+
+fn is_mandatory_summary_bullet(line: &str) -> bool {
+    MANDATORY_SUMMARY_BULLETS
+        .iter()
+        .any(|prefix| line.starts_with(prefix))
+}
+
+/// The stored class prompt adapted for a task the user created by hand.
+pub(crate) fn manual_class_prompt(class_prompt: &str) -> String {
+    let mut lines: Vec<&str> = Vec::new();
+    let mut placed = false;
+    let mut skipping_heading: Option<usize> = None;
+    for line in class_prompt.lines() {
+        if is_mandatory_summary_bullet(line) {
+            continue;
+        }
+        if line.trim() == FINISHING_HEADING && !placed {
+            lines.push(MANUAL_TASK_RULES);
+            skipping_heading = Some(lines.len());
+            lines.push(line);
+            placed = true;
+            continue;
+        }
+        // Drop the old heading when none of its bullets survived.
+        if let Some(index) = skipping_heading {
+            if line.trim().is_empty() {
+                lines.remove(index);
+                skipping_heading = None;
+                continue;
+            }
+            skipping_heading = None;
+        }
+        lines.push(line);
+    }
+    if let Some(index) = skipping_heading {
+        lines.remove(index);
+    }
+    if !placed {
+        lines.push("");
+        lines.push(MANUAL_TASK_RULES);
+    }
+    rewrite(lines.join("\n").trim_end(), CLASS_REWRITES) + "\n"
+}
+
+/// Undo [`manual_class_prompt`] when a promoted prompt copied its wording, so
+/// tasks the lead dispatches keep their mandatory-summary rules.
+pub(crate) fn restore_class_prompt(promoted: &str, stored: &str) -> String {
+    if !promoted.contains(MANUAL_TASK_MARKER) {
+        return promoted.to_string();
+    }
+    let kept: Vec<&str> = stored
+        .lines()
+        .filter(|line| is_mandatory_summary_bullet(line))
+        .collect();
+    let original = if kept.is_empty() {
+        String::new()
+    } else {
+        format!("{FINISHING_HEADING}\n{}\n", kept.join("\n"))
+    };
+    let mut restored = String::new();
+    let mut inside = false;
+    for line in promoted.lines() {
+        if line.trim() == MANUAL_TASK_MARKER {
+            inside = true;
+            restored.push_str(&original);
+            continue;
+        }
+        if inside && line.starts_with("- ") {
+            continue;
+        }
+        inside = false;
+        restored.push_str(line);
+        restored.push('\n');
+    }
+    CLASS_REWRITES
+        .iter()
+        .filter(|(from, _)| stored.contains(from))
+        .fold(restored, |text, (from, to)| text.replace(to, from))
+}
+
+/// [`worker_delivery_rules`] for a task the user created by hand.
+pub(crate) fn manual_delivery_rules(tools: &[String]) -> String {
+    rewrite(&worker_delivery_rules(tools), DELIVERY_REWRITES)
+}
+
+/// [`worker_answer_shape_reminder`] for a task the user created by hand.
+pub(crate) fn manual_answer_shape_reminder() -> String {
+    worker_answer_shape_reminder().replace("Write `summary` as", "Write your reply as")
+}
+
 /// Skills listing for the system prompt. Empty when `skill` is not retained
 /// or nothing is model-invocable.
 pub fn skills_prompt_for_tools(tools: &[String], catalog: &SkillCatalog) -> String {
@@ -760,6 +943,53 @@ mod tests {
         assert!(rules.contains("`- **Battery life**: 8 hours measured. [1,3]`"));
         assert!(!rules.contains("each paragraph"));
         assert!(rules.contains("Learning and reusing skills:"));
+    }
+
+    #[test]
+    fn manual_rules_replace_every_mandatory_summary_instruction() {
+        let base = ["edit", "bash", "todo_write", "web_search", "skill", "app"];
+        let with_jobs: Vec<String> = base
+            .iter()
+            .chain(&["job_output"])
+            .map(|name| name.to_string())
+            .collect();
+        let without_jobs: Vec<String> = base.iter().map(|name| name.to_string()).collect();
+        let shared = worker_delivery_rules(&with_jobs) + &worker_delivery_rules(&without_jobs);
+        for (from, _) in DELIVERY_REWRITES {
+            assert!(shared.contains(from), "stale rewrite: {from}");
+        }
+        for tools in [&with_jobs, &without_jobs] {
+            let rules = manual_delivery_rules(tools);
+            assert_eq!(rules.matches("`summary`").count(), 1, "{rules}");
+            assert!(rules.contains("any `summary` report"));
+            assert!(!rules.contains("the lead may continue"));
+        }
+        assert!(!manual_answer_shape_reminder().contains("`summary`"));
+    }
+
+    #[test]
+    fn manual_class_prompt_swaps_the_finishing_rules() {
+        let stored = "Intro\n- The answer the user reads is the markdown you pass to `summary`, not your chat turn.\n\
+- Use `present` and `summary.files` only for deliverables; an ordinary query result stays in the summary text.\n\n\
+## Finishing a task\n- Your task is complete as soon as you call `summary`; done.\n\
+- `ask_user_question` blocks this task and wakes the lead, who relays it.\n\ntool:jobs\nTrack jobs.";
+        let manual = manual_class_prompt(stored);
+        assert!(manual.contains(MANUAL_TASK_MARKER));
+        assert!(!manual.contains(FINISHING_HEADING));
+        assert!(!manual.contains("complete as soon as you call `summary`"));
+        assert!(!manual.contains("wakes the lead"));
+        assert!(manual.contains("Use `present` only"));
+        assert!(manual.contains("tool:jobs\nTrack jobs."));
+
+        let restored = restore_class_prompt(&manual, stored);
+        assert!(!restored.contains(MANUAL_TASK_MARKER));
+        assert!(restored.contains("## Finishing a task\n- The answer the user reads"));
+        assert!(restored.contains("Use `present` and `summary.files` only"));
+        assert_eq!(restore_class_prompt("custom", stored), "custom");
+
+        let custom = manual_class_prompt("## Finishing a task\n- Mention the build id.");
+        assert!(custom.contains("## Finishing a task\n- Mention the build id."));
+        assert!(manual_class_prompt("plain").contains(MANUAL_TASK_MARKER));
     }
 
     #[test]

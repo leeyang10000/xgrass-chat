@@ -107,11 +107,16 @@ import { detectLocale } from "./locale/translate";
 import { useLocale } from "./lib/locale";
 import { TranscriptSkeleton } from "./lib/skeleton";
 import {
+  applyTaskListEvent,
   detectTaskSidebarOpen,
   mergeTaskCards,
   patchTaskCard,
+  refreshStartedTaskCard,
   saveTaskSidebarOpen,
 } from "./lib/taskList";
+import { createDraftTaskTracker } from "./lib/draftTasks";
+import { sidebarOverlayActive } from "./lib/taskSidebarMotion";
+import { toast } from "./lib/toast";
 import {
   appendUniqueAttachment,
   ingestTaskAttachment,
@@ -148,7 +153,7 @@ import { DesktopSessionController } from "./desktopSession";
 import { TaskPreview } from "./components/TaskPreview";
 import type { ApprovalPending } from "./components/ApprovalCard";
 import { chatComposerDraftKey } from "./lib/composerDraft";
-import type { TaskPreviewHint } from "./lib/taskPreview";
+import { taskCardHint, type TaskPreviewHint } from "./lib/taskPreview";
 import { TaskViewProvider, type TaskViewOpen } from "./lib/taskView";
 import { taskRowTitle } from "./lib/taskTitle";
 import {
@@ -470,6 +475,14 @@ export default function App() {
   const [sidebarLoading, setSidebarLoading] = useState(false);
   const [sidebarLoadingOlder, setSidebarLoadingOlder] = useState(false);
   const [taskSidebarOpen, setTaskSidebarOpen] = useState(detectTaskSidebarOpen);
+  const [draftTasks] = useState(() =>
+    createDraftTaskTracker({
+      fetchPage: (beforeId, signal) => transport.taskList(beforeId, { signal }),
+      onRefreshed: (card) =>
+        setSidebarTasks((previous) => refreshStartedTaskCard(previous, card)),
+    }),
+  );
+  const [taskFocusRequest, setTaskFocusRequest] = useState(0);
   const [running, setRunning] = useState(false);
   const [historyState, setHistoryState] = useState<PageResourceState>(
     EMPTY_RESOURCE_LOAD_STATE,
@@ -1911,7 +1924,11 @@ export default function App() {
             setEntries((previous) =>
               updateTaskCardEntry(previous, taskId, patch),
             );
-            setSidebarTasks((previous) => patchTaskCard(previous, taskId, patch));
+            const kind = typeof agent.event === "string" ? agent.event : "";
+            setSidebarTasks((previous) =>
+              applyTaskListEvent(previous, taskId, kind, patch),
+            );
+            draftTasks.event(taskId, kind, status);
           }
           setEntries((previous) =>
             updateSubagentEntry(previous, agent, applySubagent),
@@ -1939,6 +1956,7 @@ export default function App() {
             setSidebarTasks((previous) =>
               patchTaskCard(previous, taskId, { status }),
             );
+            draftTasks.refresh(taskId);
           }
           setEntries((previous) =>
             updateSubagentEntry(previous, agent, settleSubagent),
@@ -1958,6 +1976,7 @@ export default function App() {
             setSidebarTasks((previous) =>
               patchTaskCard(previous, taskId, { status: "completed" }),
             );
+            draftTasks.refresh(taskId);
           }
           break;
         }
@@ -1985,6 +2004,7 @@ export default function App() {
           setSidebarTasks((previous) =>
             patchTaskCard(previous, event.task_id, { status }),
           );
+          draftTasks.refresh(event.task_id);
           break;
         }
 
@@ -2346,6 +2366,7 @@ export default function App() {
     },
     [
       controller,
+      draftTasks,
       flushDeltas,
       scheduleFlush,
       launch,
@@ -2423,6 +2444,7 @@ export default function App() {
     sidebarHasMoreRef.current = false;
     sidebarBeforeIdRef.current = null;
     sidebarOlderLoadingRef.current = false;
+    draftTasks.reset();
     setSidebarTasks([]);
     setSidebarTotal(0);
     setSidebarHasMore(false);
@@ -2437,8 +2459,9 @@ export default function App() {
       sidebarAbortRef.current = null;
       sidebarOlderAbortRef.current?.abort();
       sidebarOlderAbortRef.current = null;
+      draftTasks.reset();
     };
-  }, [commitLiveStream, commitQueue, generation, pinFollow]);
+  }, [commitLiveStream, commitQueue, draftTasks, generation, pinFollow]);
 
   useEffect(() => {
     const current = transport.getConnection();
@@ -2473,6 +2496,7 @@ export default function App() {
       .taskList(null, { signal: requestController.signal })
       .then((page) => {
         if (!alive()) return;
+        draftTasks.track(page.tasks);
         setSidebarTasks((previous) => mergeTaskCards(page.tasks, previous));
         setSidebarTotal(page.total);
         sidebarHasMoreRef.current = page.hasMore;
@@ -2492,7 +2516,7 @@ export default function App() {
         sidebarAbortRef.current = null;
       }
     };
-  }, [connectionReady, generation]);
+  }, [connectionReady, draftTasks, generation]);
 
   useEffect(() => {
     if (!running) return;
@@ -2995,6 +3019,7 @@ export default function App() {
         signal: requestController.signal,
       });
       if (!alive()) return;
+      draftTasks.track(page.tasks);
       setSidebarTasks((previous) => mergeTaskCards(page.tasks, previous));
       setSidebarTotal(page.total);
       sidebarHasMoreRef.current = page.hasMore;
@@ -3009,7 +3034,32 @@ export default function App() {
         setSidebarLoadingOlder(false);
       }
     }
-  }, []);
+  }, [draftTasks]);
+
+  const createTask = async (): Promise<number | null> => {
+    const currentGeneration = transport.getConnectionGeneration();
+    try {
+      const created = await transport.createTask(t("tasklist.newTitle"));
+      if (transport.getConnectionGeneration() !== currentGeneration) return null;
+      draftTasks.track([created.task]);
+      const known = sidebarTasks.some((item) => item.taskId === created.taskId);
+      setSidebarTasks((previous) => mergeTaskCards(previous, [created.task]));
+      if (!known && !created.reused) setSidebarTotal((total) => total + 1);
+      openTask(created.taskId, taskCardHint(created.task));
+      // The overlay drawer would cover the composer it just focused.
+      if (sidebarOverlayActive()) {
+        saveTaskSidebarOpen(false);
+        setTaskSidebarOpen(false);
+      }
+      setTaskFocusRequest((value) => value + 1);
+      return created.taskId;
+    } catch {
+      if (transport.getConnectionGeneration() === currentGeneration) {
+        toast.error(t("tasklist.newFailed"));
+      }
+      return null;
+    }
+  };
 
   useLayoutEffect(() => {
     const node = transcriptRef.current;
@@ -3149,6 +3199,12 @@ export default function App() {
   const previewTabsOpen =
     transport.isTauri && previewMode === "tab" && previewPane.tabs.length > 0;
   const hasPaneTabs = appPlatform.open.length > 0 || previewTabsOpen;
+  const appsAvailable = Boolean(capabilities.apps) && capabilities.remoteApps !== false;
+  const openLaunchpad = () => {
+    setAppsActionError(null);
+    setLaunchpadOpen(true);
+    void reloadApps();
+  };
   const chromeActions = (
     <>
       <button
@@ -3172,7 +3228,8 @@ export default function App() {
           <span className="connection-trigger-label">{triggerIdentity.primary}</span>
         </span>
       </button>
-      {capabilities.apps && capabilities.remoteApps !== false ? (
+      {/* The open rail carries its own entry; keep one reachable while it is collapsed. */}
+      {appsAvailable && !taskSidebarOpen ? (
         <button
           type="button"
           className="settings-trigger"
@@ -3180,11 +3237,7 @@ export default function App() {
           title={t("apps.launchpad")}
           aria-haspopup="dialog"
           aria-expanded={launchpadOpen}
-          onClick={() => {
-            setAppsActionError(null);
-            setLaunchpadOpen(true);
-            void reloadApps();
-          }}
+          onClick={openLaunchpad}
         >
           <LayoutGrid size={15} strokeWidth={1.5} aria-hidden="true" />
         </button>
@@ -3277,23 +3330,12 @@ export default function App() {
             selectedId={taskView?.taskId ?? null}
             onOpen={(taskId) => {
               const row = sidebarTasks.find((item) => item.taskId === taskId);
-              openTask(
-                taskId,
-                row
-                  ? {
-                      task: row.task,
-                      title: row.title,
-                      status: row.status,
-                      subAgentId: row.subAgentId,
-                      subAgentName: row.subAgentName,
-                      classId: row.classId,
-                      className: row.className,
-                      sessionId: row.sessionId,
-                    }
-                  : undefined,
-              );
+              openTask(taskId, row ? taskCardHint(row) : undefined);
             }}
             onOpenMain={closeTask}
+            onOpenApps={appsAvailable ? openLaunchpad : undefined}
+            appsOpen={launchpadOpen}
+            onCreate={createTask}
             chrome={taskSidebarOpen ? chromeActions : undefined}
             hasMore={sidebarHasMore}
             loading={sidebarLoading}
@@ -3422,6 +3464,9 @@ export default function App() {
           key={taskView.taskId}
           taskId={taskView.taskId}
           hint={taskView.hint}
+          card={sidebarTasks.find((item) => item.taskId === taskView.taskId)}
+          focusRequest={taskFocusRequest}
+          onDraftStarted={draftTasks.started}
           layout="pane"
           approval={surfaceApproval}
           pendingApproval={approvalPending}

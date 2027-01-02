@@ -566,7 +566,7 @@ final class ChatController: ObservableObject {
             TtsPlayer.shared.stop()
             return
         }
-        TtsPlayer.shared.speak(text: trimmed, api: api, catalogId: voicePrefs().autoTtsModel, key: speakKey)
+        TtsPlayer.shared.speak(text: trimmed, api: api, catalogId: voicePrefs().ttsModel, key: speakKey)
     }
 
     private func maybeAutoSpeak(_ session: NodeSession) {
@@ -577,7 +577,7 @@ final class ChatController: ObservableObject {
         guard !text.isEmpty, assistant.error == nil, assistant.stopReason != "aborted" else { return }
         guard autoSpokenIds.insert(assistant.id).inserted else { return }
         guard TtsPlayer.shared.activeKey != assistant.id else { return }
-        TtsPlayer.shared.speak(text: text, api: session.api, catalogId: prefs.autoTtsModel, key: assistant.id)
+        TtsPlayer.shared.speak(text: text, api: session.api, catalogId: prefs.ttsModel, key: assistant.id)
     }
 
     func fetchAttachmentBytes(path: String) async -> Data? {

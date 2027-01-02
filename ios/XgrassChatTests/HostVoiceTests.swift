@@ -39,12 +39,23 @@ final class HostVoiceTests: XCTestCase {
 
     func testVoicePrefsMigratesLegacyAutoTtsBool() {
         let legacy = VoicePrefs.from(.object(["autoTts": .bool(true)]))
-        XCTAssertEqual(legacy.autoTtsModel, "mili-tts")
+        XCTAssertEqual(legacy.ttsModel, "mili-tts")
         XCTAssertTrue(legacy.autoTts)
         let off = VoicePrefs.from(.object(["autoTtsModel": .string("off"), "autoAsrSend": .bool(true)]))
-        XCTAssertEqual(off.autoTtsModel, VoiceCatalog.off)
+        XCTAssertEqual(off.ttsModel, "mili-tts")
         XCTAssertFalse(off.autoTts)
         XCTAssertTrue(off.autoAsrSend)
+    }
+
+    func testVoicePrefsStartsOnlyChangedEngines() {
+        let off = VoicePrefs()
+        let on = VoicePrefs(autoTts: true)
+        XCTAssertFalse(VoicePrefs(ttsModel: "zhima-tts").modelsToStart(after: off).autoTts)
+        XCTAssertTrue(on.modelsToStart(after: off).autoTts)
+        XCTAssertTrue(VoicePrefs(autoTts: true, ttsModel: "zhima-tts").modelsToStart(after: on).autoTts)
+        let both = VoicePrefs(autoTts: true, autoAsr: true).modelsToStart(after: on)
+        XCTAssertFalse(both.autoTts)
+        XCTAssertTrue(both.autoAsr)
     }
 
     func testDictationPartialOverlayIsReplacedThenCommitted() {
@@ -73,9 +84,23 @@ final class HostVoiceTests: XCTestCase {
 
     func testVoicePrefsStoreDefaultsWithoutStore() {
         let prefs = VoicePrefsStore.load(nil)
-        XCTAssertEqual(prefs.autoTtsModel, VoiceCatalog.off)
-        XCTAssertEqual(prefs.autoAsrModel, VoiceCatalog.off)
+        XCTAssertFalse(prefs.autoTts)
+        XCTAssertFalse(prefs.autoAsr)
+        XCTAssertEqual(prefs.ttsModel, "mili-tts")
+        XCTAssertEqual(prefs.asrModel, "sensevoice-small")
         XCTAssertFalse(prefs.autoAsrSend)
+    }
+
+    func testVoicePrefsStoreMigratesLegacyAndKeepsModelWhenOff() {
+        let store = MemorySecureStore()
+        store.setPref(VoicePrefsStore.legacyTtsKey, "zhima-tts")
+        store.setPref(VoicePrefsStore.legacyAsrKey, "sensevoice-small")
+        var prefs = VoicePrefsStore.load(store)
+        XCTAssertEqual(prefs, VoicePrefs(autoTts: true, ttsModel: "zhima-tts", autoAsr: true))
+        prefs.autoTts = false
+        prefs.autoAsr = false
+        VoicePrefsStore.save(store, prefs)
+        XCTAssertEqual(VoicePrefsStore.load(store), prefs)
     }
 
     func testEnsureAsrIdStartsSenseVoiceWhenAutoOff() {

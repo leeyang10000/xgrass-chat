@@ -3897,7 +3897,8 @@ button.action-time:hover {
   background: color-mix(in srgb, var(--green) 10%, transparent);
 }
 
-.task-card[data-status="interrupted"] .plan-file-icon {
+.task-card[data-status="interrupted"] .plan-file-icon,
+.task-card[data-status="draft"] .plan-file-icon {
   color: var(--tertiary);
   background: color-mix(in srgb, var(--tertiary) 12%, transparent);
 }
@@ -4136,6 +4137,26 @@ button.action-time:hover {
   width: 100%;
   max-width: var(--chat-column-max);
   margin: 0 auto;
+}
+
+.task-preview-draft {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  min-height: clamp(120px, calc(100vh - 340px), 560px);
+  padding: 16px 8px;
+  color: var(--tertiary);
+  text-align: center;
+}
+
+.task-preview-draft p {
+  margin: 0;
+  color: var(--secondary);
+  font-family: var(--chat-sans);
+  font-size: 13px;
+  line-height: 1.5;
 }
 
 /* The overlay transcript is one compact flow: the flex gap, not the
@@ -12224,6 +12245,70 @@ html.tauri .attachment-preview-card[data-kind="video"] {
   white-space: nowrap;
 }
 
+/* Peer entries (app center, new task) share one row style. */
+.task-sidebar-nav {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: var(--agent-card-gap) 10px 0;
+}
+
+.task-sidebar-nav-item {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 32px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+}
+
+.task-sidebar-nav-item svg {
+  flex: none;
+}
+
+.task-sidebar-nav-item span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (hover: hover) {
+  .task-sidebar-nav-item:hover:not(:disabled) {
+    background: var(--hover);
+  }
+}
+
+.task-sidebar-nav-item:active:not(:disabled),
+.task-sidebar-nav-item[aria-expanded="true"] {
+  background: color-mix(in srgb, var(--text) 10%, transparent);
+}
+
+.task-sidebar-nav-item:disabled {
+  color: var(--tertiary);
+  cursor: progress;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .task-sidebar-nav-item {
+    transition: background-color 150ms ease, color 150ms ease;
+  }
+
+  .task-sidebar-nav-spinner {
+    animation: spin 0.8s linear infinite;
+  }
+}
+
 .task-sidebar-search {
   flex: none;
   display: flex;
@@ -12257,6 +12342,7 @@ html.tauri .attachment-preview-card[data-kind="video"] {
 }
 
 @media (pointer: coarse) {
+  .task-sidebar-nav-item,
   .task-sidebar-search {
     height: 44px;
   }
@@ -12310,6 +12396,7 @@ html.tauri .attachment-preview-card[data-kind="video"] {
 }
 
 .main-agent-card:focus-visible,
+.task-sidebar-nav-item:focus-visible,
 .task-sidebar-item:focus-visible {
   outline: 1px solid var(--blue-strong);
   box-shadow: var(--focus-ring);

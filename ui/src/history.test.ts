@@ -229,6 +229,24 @@ test("outline presented files paint without loading tool bodies", () => {
   ]);
 });
 
+test("outline citations reach the reply without loading tool bodies", () => {
+  const { entries } = historyToEntries(
+    payload([
+      assistant({ seq: 2, text: "", process: { tools: 1, pending: true } }),
+      assistant({
+        seq: 4,
+        text: "- Sunny. [1]",
+        citations: [{ index: 1, kind: "web", title: "A", url: "https://a.test/" }],
+      }),
+    ]),
+  );
+  const entry = entries[0];
+  assert.equal(entry.kind, "assistant");
+  if (entry.kind !== "assistant") return;
+  assert.equal(entry.citations.length, 1);
+  assert.equal(entry.citations[0].index, 1);
+});
+
 test("a failed attempt outline row loads its thinking by attempt seq", () => {
   const { entries } = historyToEntries(
     payload([

@@ -21,11 +21,15 @@ use symphonia::core::formats::FormatOptions;
 use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
-use tauri::State;
+use tauri::{Emitter, Manager, State};
+
+/// Carries the new interrupt count after system sleep, wake or screen lock.
+const INTERRUPTED_EVENT: &str = "tts-interrupted";
 
 pub struct TtsOut {
     tx: Mutex<Option<Sender<Cmd>>>,
     epoch: Arc<AtomicU64>,
+    interrupts: AtomicU64,
 }
 
 enum Cmd {
@@ -89,8 +93,44 @@ impl TtsOut {
         Self {
             tx: Mutex::new(if spawned { Some(tx) } else { None }),
             epoch,
+            interrupts: AtomicU64::new(0),
         }
     }
+
+    fn stop(&self) {
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+        let _ = send_cmd(self, Cmd::Stop);
+    }
+
+    /// End playback for good; clips requested before this are refused.
+    fn interrupt(&self) -> u64 {
+        let count = self.interrupts.fetch_add(1, Ordering::SeqCst) + 1;
+        self.stop();
+        count
+    }
+
+    /// Claim a new epoch unless the system interrupted since `seen`.
+    fn begin(&self, seen: Option<u64>) -> Option<u64> {
+        let stale = || seen.is_some_and(|seen| seen != self.interrupts.load(Ordering::SeqCst));
+        if stale() {
+            return None;
+        }
+        // Bump before the second check: `interrupt` bumps in the opposite
+        // order, so a racing interrupt either shows here or voids this epoch.
+        let epoch = self.epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        (!stale()).then_some(epoch)
+    }
+}
+
+/// Stop playback when the machine sleeps or locks, and tell the webview.
+pub fn watch_system(app: &tauri::AppHandle) {
+    let handle = app.clone();
+    crate::system_suspend::watch(app, move || {
+        if let Some(state) = handle.try_state::<TtsOut>() {
+            let count = state.interrupt();
+            let _ = handle.emit(INTERRUPTED_EVENT, count);
+        }
+    });
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -100,13 +140,25 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 #[tauri::command]
-pub async fn tts_play(state: State<'_, TtsOut>, data: String) -> Result<(), String> {
+pub fn tts_interrupts(state: State<'_, TtsOut>) -> u64 {
+    state.interrupts.load(Ordering::SeqCst)
+}
+
+/// Resolves to `false` when the system interrupted since `interrupts` was read.
+#[tauri::command]
+pub async fn tts_play(
+    state: State<'_, TtsOut>,
+    data: String,
+    interrupts: Option<u64>,
+) -> Result<bool, String> {
     let wav = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, data.trim())
         .map_err(|error| format!("tts clip is not valid base64: {error}"))?;
     if wav.len() < 16 {
         return Err("tts clip is empty".into());
     }
-    let epoch = state.epoch.fetch_add(1, Ordering::SeqCst) + 1;
+    let Some(epoch) = state.begin(interrupts) else {
+        return Ok(false);
+    };
     let (ack_tx, ack_rx) = mpsc::sync_channel(1);
     send_cmd(
         &state,
@@ -116,7 +168,8 @@ pub async fn tts_play(state: State<'_, TtsOut>, data: String) -> Result<(), Stri
             ack: ack_tx,
         },
     )?;
-    wait_ack(ack_rx).await
+    wait_ack(ack_rx).await?;
+    Ok(true)
 }
 
 #[tauri::command]
@@ -128,7 +181,7 @@ pub async fn tts_enqueue(state: State<'_, TtsOut>, data: String) -> Result<(), S
     }
     let epoch = state.epoch.load(Ordering::SeqCst);
     if epoch == 0 {
-        return tts_play(state, data).await;
+        return tts_play(state, data, None).await.map(|_| ());
     }
     let (ack_tx, ack_rx) = mpsc::sync_channel(1);
     send_cmd(
@@ -161,8 +214,7 @@ pub async fn tts_finish(state: State<'_, TtsOut>) -> Result<(), String> {
 
 #[tauri::command]
 pub async fn tts_stop(state: State<'_, TtsOut>) -> Result<(), String> {
-    state.epoch.fetch_add(1, Ordering::SeqCst);
-    let _ = send_cmd(&state, Cmd::Stop);
+    state.stop();
     Ok(())
 }
 
@@ -601,7 +653,7 @@ fn resample_linear(samples: &[f32], from_rate: u32, to_rate: u32) -> Vec<f32> {
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_pcm, write_from_ring};
+    use super::{decode_pcm, write_from_ring, TtsOut};
     use rtrb::RingBuffer;
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -631,6 +683,16 @@ mod tests {
         out.extend_from_slice(&data_len.to_le_bytes());
         out.extend_from_slice(&pcm);
         out
+    }
+
+    #[test]
+    fn interrupt_voids_playback_requested_before_it() {
+        let out = TtsOut::new();
+        let epoch = out.begin(Some(0)).expect("fresh request plays");
+        assert_eq!(out.interrupt(), 1);
+        assert_ne!(out.epoch.load(Ordering::SeqCst), epoch);
+        assert_eq!(out.begin(Some(0)), None);
+        assert!(out.begin(Some(1)).is_some());
     }
 
     #[test]

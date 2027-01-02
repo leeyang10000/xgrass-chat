@@ -71,18 +71,28 @@ export function speakVoiceForCatalog(
   return defaultVoiceForTtsCatalog(catalog);
 }
 
-let preferredTts = VOICE_OFF;
-let preferredAsr = VOICE_OFF;
+export const DEFAULT_TTS_CATALOG_ID: TtsCatalogId = TTS_CATALOG_IDS[0];
+export const DEFAULT_ASR_CATALOG_ID: AsrCatalogId = ASR_CATALOG_IDS[0];
 
-export function setVoiceCatalogPrefs(prefs: { tts?: string | null; asr?: string | null }) {
-  if (prefs.tts !== undefined) preferredTts = normalizeTtsCatalogId(prefs.tts);
-  if (prefs.asr !== undefined) preferredAsr = normalizeAsrCatalogId(prefs.asr);
+/** Selected TTS model; unknown or legacy "off" values fall back to the default. */
+export function resolveTtsCatalogId(value: unknown): string {
+  const id = normalizeTtsCatalogId(typeof value === "string" ? value : undefined);
+  return id === VOICE_OFF ? DEFAULT_TTS_CATALOG_ID : id;
 }
 
-export function preferredTtsCatalogId(): string {
-  return preferredTts;
+export function resolveAsrCatalogId(value: unknown): string {
+  const id = normalizeAsrCatalogId(typeof value === "string" ? value : undefined);
+  return id === VOICE_OFF ? DEFAULT_ASR_CATALOG_ID : id;
 }
 
-export function preferredAsrCatalogId(): string {
-  return preferredAsr;
+type TtsEngineStatus = { engine?: string; loaded?: boolean; ready?: boolean };
+type TtsHostStatus = TtsEngineStatus & { engines?: TtsEngineStatus[] };
+
+/** Narrow host TTS status to one engine, so another loaded engine does not count. */
+export function ttsStatusForCatalog<T extends TtsHostStatus>(status: T, catalogId: string): T {
+  const usable = (item: TtsEngineStatus) =>
+    item.engine === catalogId && (item.loaded === true || item.ready === true);
+  const engines = Array.isArray(status.engines) ? status.engines : [];
+  const ready = engines.length > 0 ? engines.some(usable) : usable(status);
+  return { ...status, loaded: ready, ready };
 }

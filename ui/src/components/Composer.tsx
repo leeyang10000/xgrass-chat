@@ -74,7 +74,7 @@ import {
 } from "../lib/asr";
 import { transport } from "../transport";
 import { stopTts } from "../lib/ttsPlayer";
-import { VOICE_OFF, preferredAsrCatalogId } from "../lib/voiceCatalog";
+import { loadVoicePrefs } from "../lib/voicePrefs";
 import { withVoiceEnsure } from "../lib/voiceEnsure";
 import type { Translator } from "../locale/translate";
 
@@ -696,8 +696,8 @@ export function Composer({
     dictationTail.current = "";
     armedAt.current = Date.now();
     try {
-      const catalogId = preferredAsrCatalogId();
-      if (catalogId === VOICE_OFF) {
+      const { autoAsr, asrModel: catalogId } = loadVoicePrefs();
+      if (!autoAsr) {
         const status = await transport.asrStatus();
         if (gen !== captureGen.current) {
           void transport.dictationCancel();

@@ -8,7 +8,7 @@ import {
   type PointerEvent,
   type ReactNode,
 } from "react";
-import { Activity, ListChecks, Search } from "lucide-react";
+import { Activity, LayoutGrid, ListChecks, Loader2, Plus, Search } from "lucide-react";
 import type { TaskCard } from "../types";
 import { BrandMark } from "../brand/BrandMark";
 import { formatDateTime, formatExactDateTime } from "../format";
@@ -33,8 +33,8 @@ import { TaskListSkeleton } from "../lib/skeleton";
 const CHAT_PANE_MIN = 280;
 
 /**
- * Main-agent left rail: a brand card for the lead conversation, then every
- * dispatched sub-agent task. Clicking a row swaps the chat pane to that
+ * Main-agent left rail: a brand card for the lead conversation, an app center
+ * entry, then every dispatched sub-agent task. Clicking a row swaps the chat pane to that
  * worker; the brand card returns to the main agent. Rows page on this list's
  * own scroll, not chat history.
  */
@@ -44,6 +44,9 @@ export function TaskSidebar({
   selectedId,
   onOpen,
   onOpenMain,
+  onOpenApps,
+  appsOpen = false,
+  onCreate,
   chrome,
   hasMore = false,
   loading = false,
@@ -55,6 +58,11 @@ export function TaskSidebar({
   selectedId?: number | null;
   onOpen: (taskId: number) => void;
   onOpenMain?: () => void;
+  /** Opens the app center; the entry is hidden when omitted. */
+  onOpenApps?: () => void;
+  appsOpen?: boolean;
+  /** Creates and opens a blank task; resolves its id, or null on failure. */
+  onCreate?: () => Promise<number | null>;
   chrome?: ReactNode;
   hasMore?: boolean;
   loading?: boolean;
@@ -63,6 +71,10 @@ export function TaskSidebar({
 }) {
   const { t, locale } = useLocale();
   const [query, setQuery] = useState("");
+  const [creating, setCreating] = useState(false);
+  const [revealId, setRevealId] = useState<number | null>(null);
+  const creatingRef = useRef(false);
+  const createRef = useRef<HTMLButtonElement>(null);
   const [width, setWidth] = useState(detectTaskSidebarWidth);
   const [dragging, setDragging] = useState(false);
   const sidebarRef = useRef<HTMLElement>(null);
@@ -84,6 +96,37 @@ export function TaskSidebar({
   const busy = loading || loadingOlder;
   const loadingOlderRef = useRef(loadingOlder);
   loadingOlderRef.current = loadingOlder;
+
+  const create = async () => {
+    if (!onCreate || creatingRef.current) return;
+    const hadFocus = document.activeElement === createRef.current;
+    creatingRef.current = true;
+    setCreating(true);
+    let created: number | null = null;
+    try {
+      created = await onCreate();
+    } finally {
+      creatingRef.current = false;
+      setCreating(false);
+    }
+    if (created != null) {
+      setQuery("");
+      setRevealId(created);
+    } else if (hadFocus) {
+      // Disabling the button drops keyboard focus; give it back for a retry.
+      window.requestAnimationFrame(() => {
+        if (document.activeElement === document.body) createRef.current?.focus();
+      });
+    }
+  };
+
+  useLayoutEffect(() => {
+    if (revealId == null) return;
+    const row = listRef.current?.querySelector(`[data-task-id="${revealId}"]`);
+    if (!row) return;
+    row.scrollIntoView({ block: "nearest" });
+    setRevealId(null);
+  }, [revealId, visible]);
 
   const requestOlder = () => {
     if (!hasMore || loadingOlderRef.current || !onLoadOlder) return;
@@ -206,6 +249,44 @@ export function TaskSidebar({
           </span>
         ) : null}
       </button>
+      {onOpenApps || onCreate ? (
+        <div className="task-sidebar-nav">
+          {onOpenApps ? (
+            <button
+              type="button"
+              className="task-sidebar-nav-item"
+              aria-haspopup="dialog"
+              aria-expanded={appsOpen}
+              onClick={onOpenApps}
+            >
+              <LayoutGrid size={16} strokeWidth={1.8} aria-hidden="true" />
+              <span>{t("apps.title")}</span>
+            </button>
+          ) : null}
+          {onCreate ? (
+            <button
+              ref={createRef}
+              type="button"
+              className="task-sidebar-nav-item"
+              disabled={creating}
+              aria-busy={creating || undefined}
+              onClick={() => void create()}
+            >
+              {creating ? (
+                <Loader2
+                  className="task-sidebar-nav-spinner"
+                  size={16}
+                  strokeWidth={1.8}
+                  aria-hidden="true"
+                />
+              ) : (
+                <Plus size={16} strokeWidth={1.8} aria-hidden="true" />
+              )}
+              <span>{t("tasklist.new")}</span>
+            </button>
+          ) : null}
+        </div>
+      ) : null}
       {count > 0 || searching ? (
         <label className="task-sidebar-search">
           <Search size={14} strokeWidth={1.8} aria-hidden="true" />
@@ -260,7 +341,8 @@ export function TaskSidebar({
                   className="task-list-item task-list-item-button task-sidebar-item"
                   data-selected={selected || undefined}
                   data-status={task.status}
-                  title={task.task}
+                  data-task-id={task.taskId}
+                  title={task.task || undefined}
                   aria-current={selected ? "true" : undefined}
                   onClick={() => onOpen(task.taskId)}
                 >
@@ -275,8 +357,12 @@ export function TaskSidebar({
                           : undefined
                       }
                     >
-                      {task.subAgentName}
-                      <span aria-hidden="true"> · </span>
+                      {task.subAgentName ? (
+                        <>
+                          {task.subAgentName}
+                          <span aria-hidden="true"> · </span>
+                        </>
+                      ) : null}
                       {t(taskStatusKey(task.status))}
                       {stamp ? (
                         <>

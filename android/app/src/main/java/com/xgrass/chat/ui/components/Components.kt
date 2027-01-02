@@ -476,6 +476,7 @@ fun toolSubtitle(tool: ToolUi): String {
 }
 
 fun taskStatusLabel(status: String): String = when (status) {
+    "draft" -> "未开始"
     "pending" -> "等待中"
     "running", "working" -> "运行中"
     "waiting_user" -> "等待用户"
@@ -492,6 +493,7 @@ fun taskStatusLabel(status: String): String = when (status) {
 internal fun localizedTaskStatus(status: String): String {
     if (LocalAppLocale.current != "en") return taskStatusLabel(status)
     return when (status) {
+        "draft" -> "Not started"
         "pending" -> "Pending"
         "running", "working" -> "Running"
         "waiting_user" -> "Waiting"
@@ -774,11 +776,13 @@ fun TaskCardView(card: TaskCard, onClick: (Int) -> Unit) {
     val tint = when (status) {
         "failed", "interrupted" -> c.red
         "completed" -> c.green
+        "draft" -> c.secondary
         else -> c.blue
     }
     val bg = when (status) {
         "failed", "interrupted" -> c.red.copy(alpha = if (c.dark) 0.16f else 0.10f)
         "completed" -> c.green.copy(alpha = if (c.dark) 0.16f else 0.10f)
+        "draft" -> c.bubble
         else -> c.blueSoft
     }
     val label = card.title.ifBlank { card.task }
@@ -850,7 +854,11 @@ fun TaskListPanelView(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         StatusDot(
-                            if (task.status == "waiting_user") StatusTone.Warn else StatusTone.Progress,
+                            when (task.status) {
+                                "waiting_user" -> StatusTone.Warn
+                                "draft" -> StatusTone.Idle
+                                else -> StatusTone.Progress
+                            },
                             size = 7,
                         )
                         Spacer(Modifier.width(10.dp))
@@ -905,11 +913,13 @@ fun TaskReportCardView(report: TaskReportCard, onClick: (Int) -> Unit) {
     val tint = when (status) {
         "failed", "interrupted" -> c.red
         "completed" -> c.green
+        "draft" -> c.secondary
         else -> c.blue
     }
     val bg = when (status) {
         "failed", "interrupted" -> c.red.copy(alpha = if (c.dark) 0.16f else 0.10f)
         "completed" -> c.green.copy(alpha = if (c.dark) 0.16f else 0.10f)
+        "draft" -> c.bubble
         else -> c.blueSoft
     }
     val label = report.shortTitle?.trim().orEmpty().ifBlank { report.task }

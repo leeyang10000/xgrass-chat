@@ -1,5 +1,6 @@
 import { taskCardFromRecord } from "../history.ts";
-import type { Entry, TaskCard, TaskListPayload } from "../types.ts";
+import type { Entry, NewTaskPayload, TaskCard, TaskListPayload } from "../types.ts";
+import { draftStatusAfterEvent, isDraftTaskStatus } from "./taskStatus.ts";
 
 const TASK_SIDEBAR_KEY = "xgrass.taskSidebar";
 const TASK_SIDEBAR_WIDTH_KEY = "xgrass.taskSidebarWidth";
@@ -35,6 +36,10 @@ export function mergeTaskCards(
   for (const card of base) byId.set(card.taskId, card);
   for (const card of overlay) {
     const previous = byId.get(card.taskId);
+    // A task never returns to draft, so a draft overlay is the stale copy.
+    if (previous && isDraftTaskStatus(card.status) && !isDraftTaskStatus(previous.status)) {
+      continue;
+    }
     byId.set(
       card.taskId,
       previous
@@ -64,6 +69,93 @@ export function patchTaskCard(
   return changed ? next : tasks;
 }
 
+/** Sidebar rows need only an id; a draft may arrive before it has a worker. */
+function taskListCardFromRecord(raw: unknown): TaskCard | undefined {
+  const card = taskCardFromRecord(raw);
+  if (card || !raw || typeof raw !== "object") return card;
+  const record = raw as Record<string, unknown>;
+  if (typeof record.taskId !== "number" || !Number.isFinite(record.taskId)) {
+    return undefined;
+  }
+  return taskCardFromRecord({
+    ...record,
+    subAgentId: typeof record.subAgentId === "number" ? record.subAgentId : 0,
+    subAgentName: typeof record.subAgentName === "string" ? record.subAgentName : "",
+  });
+}
+
+/** Parse `POST /api/tasks/new`; throws when the host did not create a task. */
+export function parseNewTaskPayload(raw: unknown, fallbackTitle = ""): NewTaskPayload {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error("Invalid new task response");
+  }
+  const record = raw as Record<string, unknown>;
+  if (record.ok === false) {
+    throw new Error(
+      typeof record.error === "string" && record.error ? record.error : "New task failed",
+    );
+  }
+  const item =
+    record.task && typeof record.task === "object" && !Array.isArray(record.task)
+      ? (record.task as Record<string, unknown>)
+      : null;
+  const id = typeof record.taskId === "number" ? record.taskId : item?.taskId;
+  if (
+    typeof id !== "number" ||
+    !Number.isInteger(id) ||
+    id <= 0 ||
+    (!item && record.ok !== true)
+  ) {
+    throw new Error("Invalid new task response");
+  }
+  const task = taskListCardFromRecord({
+    ...item,
+    taskId: id,
+    status: typeof item?.status === "string" && item.status ? item.status : "draft",
+  })!;
+  if (isDraftTaskStatus(task.status) && !task.title?.trim() && fallbackTitle) {
+    task.title = fallbackTitle;
+  }
+  return { taskId: id, reused: record.reused === true, task };
+}
+
+/** Apply one live `subagent` event to a loaded row. */
+export function applyTaskListEvent(
+  tasks: TaskCard[],
+  taskId: number,
+  kind: string,
+  patch: Partial<TaskCard>,
+): TaskCard[] {
+  const current = tasks.find((task) => task.taskId === taskId);
+  if (!current || !isDraftTaskStatus(current.status)) {
+    if (isDraftTaskStatus(patch.status)) {
+      const { status: _stale, ...rest } = patch;
+      return patchTaskCard(tasks, taskId, rest);
+    }
+    return patchTaskCard(tasks, taskId, patch);
+  }
+  const status = draftStatusAfterEvent(kind, patch.status);
+  return status ? patchTaskCard(tasks, taskId, { ...patch, status }) : tasks;
+}
+
+/**
+ * Adopt the server's title, text and worker for a started draft. Live events
+ * stay authoritative for status unless the row still reads as a draft.
+ */
+export function refreshStartedTaskCard(tasks: TaskCard[], fresh: TaskCard): TaskCard[] {
+  if (isDraftTaskStatus(fresh.status)) return tasks;
+  const current = tasks.find((task) => task.taskId === fresh.taskId);
+  if (!current) return mergeTaskCards(tasks, [fresh]);
+  const { status, ...fields } = fresh;
+  return patchTaskCard(tasks, fresh.taskId, {
+    ...fields,
+    title: fresh.title ?? "",
+    sessionId: fresh.sessionId ?? current.sessionId ?? null,
+    createdAt: fresh.createdAt ?? current.createdAt,
+    status: isDraftTaskStatus(current.status) ? status : current.status,
+  });
+}
+
 export function parseTaskListPayload(raw: unknown): TaskListPayload {
   if (!raw || typeof raw !== "object") {
     return { tasks: [], hasMore: false, beforeId: null, total: 0 };
@@ -71,7 +163,7 @@ export function parseTaskListPayload(raw: unknown): TaskListPayload {
   const record = raw as Record<string, unknown>;
   const tasks = Array.isArray(record.tasks)
     ? record.tasks
-        .map(taskCardFromRecord)
+        .map(taskListCardFromRecord)
         .filter((card): card is TaskCard => Boolean(card))
     : [];
   const beforeId =

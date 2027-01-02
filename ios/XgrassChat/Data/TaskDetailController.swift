@@ -28,6 +28,25 @@ final class TaskDetailController: ObservableObject {
         var draft: String = ""
         var planModeActive = false
         var localSendTick: UInt64 = 0
+        var title = ""
+        /// First message of a draft is being delivered.
+        var starting = false
+
+        var isDraft: Bool { TaskDraft.isDraft(status) }
+        var showsDraftHint: Bool { isDraft && entries.isEmpty }
+        var canInterrupt: Bool { !isDraft && (payload?.subAgentId ?? 0) > 0 }
+
+        func headerTitle(locale: String) -> String {
+            let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
+            return locale == "en" ? "Task #\(taskId)" : "任务 #\(taskId)"
+        }
+
+        func headerSubtitle(locale: String) -> String {
+            let label = statusLabel(status, locale: locale)
+            guard !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return label }
+            return [label, "#\(taskId)"].filter { !$0.isEmpty }.joined(separator: " · ")
+        }
 
         var latestTodos: [TodoItem] {
             entries.compactMap(\.assistant).flatMap(\.tools)
@@ -45,13 +64,16 @@ final class TaskDetailController: ObservableObject {
 
         func asChatState() -> ChatState {
             let transcript = entries
-            let loadingTranscript = (loading && payload == nil) || (!full && error == nil && transcript.isEmpty)
+            // A draft has no transcript, so its composer opens before outline lands.
+            let loadingTranscript = !isDraft &&
+                ((loading && payload == nil) || (!full && error == nil && transcript.isEmpty))
             var chat = ChatState()
             chat.entries = transcript
-            chat.busy = live || status == "running" || status == "retrying"
+            chat.busy = !isDraft && (live || status == "running" || status == "retrying")
+            chat.submitting = starting
             chat.streamStatus = chat.busy ? "open" : "idle"
             chat.streamGeneration = generation
-            if let pendingQuestion { chat.questions = [pendingQuestion] }
+            if let pendingQuestion, !isDraft { chat.questions = [pendingQuestion] }
             chat.todos = latestTodos
             chat.planModeActive = planModeActive
             chat.draft = draft
@@ -80,6 +102,18 @@ final class TaskDetailController: ObservableObject {
     private var turnTasks: [Int: Task<Void, Never>] = [:]
     private var loadTask: Task<Void, Never>?
     private var metaTask: Task<Void, Never>?
+    /// This screen has shown the task as a draft.
+    private var wasDraft = false
+    /// The draft was started but no snapshot has confirmed it yet.
+    private var awaitingStart = false
+    private var liveConfirmedStart = false
+    private var startEcho: UserEntry?
+    private var startRefresh: Task<Void, Never>?
+    private var modeTouched = false
+    /// First message already loaded from the host before its live echo arrived.
+    private var expectedEcho: String?
+    private var sawStartMessage = false
+    private static let echoId = "task-draft-echo"
 
     init(taskId: Int, chat: ChatController, repository: TaskRepository,
          nodeManager: NodeSessionManager, store: SecureStore) {
@@ -108,9 +142,19 @@ final class TaskDetailController: ObservableObject {
         store.setPref(draftKey, ComposerCommands.encodeDraft(ComposerDraftSnapshot(text: text)))
     }
 
-    func sendDraft() {
+    private var boundGeneration: Int64 {
+        state.generation != 0 ? state.generation : nodeManager.currentGeneration()
+    }
+
+    private var connectionChanged: Bool {
+        state.generation != 0 && !nodeManager.isCurrent(state.generation)
+    }
+
+    @discardableResult
+    func sendDraft() -> Bool {
         let text = state.draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
+        guard !text.isEmpty else { return false }
+        if state.isDraft { return startDraft(text) }
         let plan = state.planModeActive
         updateDraft("")
         state.localSendTick &+= 1
@@ -123,10 +167,126 @@ final class TaskDetailController: ObservableObject {
                 if self.state.draft.isEmpty { self.updateDraft(text) }
             }
         }
+        return true
+    }
+
+    private func startDraft(_ raw: String) -> Bool {
+        guard !state.starting else { return false }
+        guard !connectionChanged else {
+            state.error = "连接已切换，任务详情已失效"
+            return false
+        }
+        var text = raw
+        var plan = state.planModeActive
+        var switchMode = false
+        if ComposerCommands.parseCompactCommand(raw) != nil {
+            updateDraft("")
+            compactTask()
+            return true
+        }
+        if let command = ComposerCommands.parseModeCommand(raw) {
+            if command.text.isEmpty {
+                updateDraft("")
+                if command.active != state.planModeActive { togglePlanMode() }
+                return true
+            }
+            text = command.text
+            plan = command.active
+            switchMode = command.active != state.planModeActive
+        }
+        let gen = boundGeneration
+        updateDraft("")
+        state.error = nil
+        state.starting = true
+        state.localSendTick &+= 1
+        let echo = UserEntry(id: Self.echoId, text: text,
+                             timestamp: Int64(Date().timeIntervalSince1970 * 1000), plan: plan)
+        startEcho = echo
+        awaitingStart = true
+        liveConfirmedStart = false
+        state.entries.append(.user(echo))
+        let repository = self.repository
+        let taskId = self.taskId
+        Task { [weak self] in
+            do {
+                guard repository.isCurrent(gen) else {
+                    throw XgrassError(message: "连接已切换，旧响应已丢弃", code: "stale_connection", aborted: true, stale: true)
+                }
+                if switchMode {
+                    let mode = try await repository.setTaskMode(taskId, active: plan)
+                    self?.modeTouched = true
+                    self?.state.planModeActive = mode.bool("active", plan)
+                    guard repository.isCurrent(gen) else {
+                        throw XgrassError(message: "连接已切换，旧响应已丢弃", code: "stale_connection", aborted: true, stale: true)
+                    }
+                }
+                try await repository.sendTaskMessage(taskId, text: text, plan: plan)
+                // The list refreshes even if this screen was closed meanwhile.
+                repository.noteDraftStarted(taskId, generation: gen, text: text)
+                guard let self, repository.isCurrent(gen) else { return }
+                self.state.starting = false
+                if self.state.isDraft {
+                    self.markStarted(status: "running", text: text, title: "")
+                }
+                self.scheduleStartRefresh()
+            } catch {
+                guard let self else { return }
+                self.state.starting = false
+                guard repository.isCurrent(gen) else { return }
+                if !self.liveConfirmedStart && self.state.isDraft {
+                    self.awaitingStart = false
+                    self.startEcho = nil
+                    self.state.entries.removeAll { $0.id == Self.echoId }
+                }
+                self.state.error = Self.friendly(error)
+                if self.state.draft.isEmpty { self.updateDraft(text) }
+            }
+        }
+        return true
+    }
+
+    private func markStarted(status: String, text: String, title: String) {
+        state.status = status
+        state.live = ["running", "waiting_user", "retrying"].contains(status)
+        let body = text.isEmpty ? (startEcho?.text ?? "") : text
+        if state.payload?.taskText.isEmpty == true { state.payload?.taskText = body }
+        if !title.isEmpty {
+            state.title = title
+        } else {
+            let provisional = TaskDraft.provisionalTitle(body)
+            if !provisional.isEmpty { state.title = provisional }
+        }
+    }
+
+    /// Refetch title, status and transcript after a draft starts.
+    private func scheduleStartRefresh() {
+        guard started, startRefresh == nil else { return }
+        let gen = state.generation
+        startRefresh = Task { [weak self] in
+            guard let self else { return }
+            defer { if !Task.isCancelled { self.startRefresh = nil } }
+            let delays = [0] + self.repository.draftRefreshDelays
+            for delay in delays {
+                if delay > 0 { try? await Task.sleep(nanoseconds: delay * 1_000_000) }
+                guard !Task.isCancelled, self.started, self.nodeManager.isCurrent(gen) else { return }
+                await self.load(silent: true, allowRefetch: false, keepOnError: true)
+                guard !Task.isCancelled, self.nodeManager.isCurrent(gen) else { return }
+                if !self.awaitingStart { break }
+            }
+            if self.awaitingStart {
+                // Out of patience: a live-confirmed start stays, otherwise trust the host.
+                self.awaitingStart = false
+                if !self.liveConfirmedStart {
+                    self.startEcho = nil
+                    await self.load(silent: true, allowRefetch: false, keepOnError: true)
+                }
+            }
+        }
     }
 
     func togglePlanMode() {
         let next = !state.planModeActive
+        modeTouched = true
         Task { [weak self] in
             guard let self else { return }
             do {
@@ -148,7 +308,7 @@ final class TaskDetailController: ObservableObject {
 
     func interruptSubAgent() {
         let id = state.payload?.subAgentId ?? 0
-        guard id > 0 else { return }
+        guard id > 0, state.canInterrupt else { return }
         Task { [weak self] in
             guard let self else { return }
             do { try await self.repository.interruptSubAgent(id) }
@@ -160,25 +320,33 @@ final class TaskDetailController: ObservableObject {
         guard !started else { return }
         started = true
         let gen = nodeManager.currentGeneration()
-        let hint = TaskPreview.hintToPayload(taskId: taskId, chat: chat.state)
+        let known = repository.knownTask(taskId)
+        let hint = known.flatMap { TaskDraft.isDraft($0.status) ? TaskPreview.hintToPayload($0) : nil }
+            ?? TaskPreview.hintToPayload(taskId: taskId, chat: chat.state)
         state.generation = gen
         state.payload = hint
         state.status = hint?.status ?? state.status
+        state.title = (hint?.title.isEmpty == false ? hint?.title : known?.title) ?? state.title
+        if state.isDraft { wasDraft = true }
         state.full = false
         state.loading = hint == nil
         if state.draft.isEmpty {
             state.draft = Self.restoreDraft(store: store, nodeId: nodeManager.current?.harnessId, taskId: taskId)
         }
         listenerId = chat.addEventListener { [weak self] eventGen, event in
-            guard let self, eventGen == self.nodeManager.currentGeneration() else { return }
-            guard self.matches(event) else { return }
-            if self.loadingInitial {
-                self.buffered.append(event)
-            } else {
-                self.applyLive(event)
-            }
+            self?.receive(generation: eventGen, event)
         }
         loadTask = Task { await load(silent: false, allowRefetch: true) }
+    }
+
+    func receive(generation: Int64, _ event: ChatEvent) {
+        guard generation == nodeManager.currentGeneration(), matches(event) else { return }
+        if wasDraft && generation != state.generation { return }
+        if loadingInitial {
+            buffered.append(event)
+        } else {
+            applyLive(event)
+        }
     }
 
     func calibrate() {
@@ -206,6 +374,8 @@ final class TaskDetailController: ObservableObject {
         listenerId = nil
         loadTask?.cancel()
         metaTask?.cancel()
+        startRefresh?.cancel()
+        startRefresh = nil
         turnTasks.values.forEach { $0.cancel() }
         turnTasks.removeAll()
         turnCache.removeAll()
@@ -287,7 +457,7 @@ final class TaskDetailController: ObservableObject {
         return next
     }
 
-    private func load(silent: Bool, allowRefetch: Bool) async {
+    private func load(silent: Bool, allowRefetch: Bool, keepOnError: Bool = false) async {
         let gen = nodeManager.currentGeneration()
         loadingInitial = true
         if !silent {
@@ -315,18 +485,41 @@ final class TaskDetailController: ObservableObject {
                     self.state.full = next.full
                     self.state.generation = gen
                     if let status = next.payload?.status, !status.isEmpty { self.state.status = status }
+                    if let accepted = next.payload { self.adoptMetadata(accepted) }
                 } catch { }
             }
         }
         do {
             // Layer 3: outline transcript (no tool bodies).
-            let payload = try await repository.loadOutline(taskId: taskId)
+            var payload = try await repository.loadOutline(taskId: taskId)
             metaTask?.cancel()
             guard gen == nodeManager.currentGeneration() else { return }
+            if wasDraft && payload.title.isEmpty && !TaskDraft.isDraft(payload.status) {
+                let page = try? await repository.listTasks(beforeId: nil)
+                guard gen == nodeManager.currentGeneration() else { return }
+                if let card = page?.tasks.first(where: { $0.taskId == taskId }), !TaskDraft.isDraft(card.status) {
+                    payload.title = card.title
+                }
+                if payload.title.isEmpty { payload.title = TaskDraft.provisionalTitle(payload.taskText) }
+            }
+            if awaitingStart && TaskDraft.isDraft(payload.status) {
+                // Snapshot predates the first message; keep what is on screen.
+                if state.payload == nil || !state.full {
+                    state.payload = payload
+                    adoptMetadata(payload)
+                }
+                state.full = true
+                state.loading = false
+                loadingInitial = false
+                let pending = buffered
+                buffered.removeAll()
+                for event in pending { applyLive(event) }
+                return
+            }
             let accepted = TaskPreview.applyPreviewResponse(
                 PreviewLoadState(payload: state.payload, full: state.full),
                 incoming: payload, incomingFull: true)
-            let entries = TaskPreview.attachTrailingSummary(
+            var entries = TaskPreview.attachTrailingSummary(
                 applyCachedTurns(Self.resumeIfRunning(
                     ChatReducer.fromHistory(
                         HistoryPayload(messages: payload.messages, schedules: [], hasMore: false, beforeSeq: nil, raw: .object([:])),
@@ -336,6 +529,15 @@ final class TaskDetailController: ObservableObject {
                 ), gen: gen),
                 payload: payload
             )
+            if wasDraft && !TaskDraft.isDraft(payload.status) {
+                if awaitingStart, !sawStartMessage, let first = entries.first(where: \.isUser)?.user {
+                    expectedEcho = first.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+                awaitingStart = false
+                entries = reconcileStartEcho(entries, status: payload.status)
+                repository.syncStartedDraft(payload, generation: gen)
+            }
+            adoptMetadata(payload)
             state.generation = gen
             state.payload = accepted.payload
             state.full = accepted.full
@@ -369,6 +571,12 @@ final class TaskDetailController: ObservableObject {
             metaTask?.cancel()
             guard gen == nodeManager.currentGeneration() else { return }
             loadingInitial = false
+            if keepOnError {
+                let pending = buffered
+                buffered.removeAll()
+                for event in pending { applyLive(event) }
+                return
+            }
             buffered.removeAll()
             let mapped = error as? XgrassError
             state.loading = false
@@ -377,6 +585,31 @@ final class TaskDetailController: ObservableObject {
             state.forbidden = mapped?.status == 403
             state.error = Self.friendly(error)
         }
+    }
+
+    private func adoptMetadata(_ payload: TaskPreviewPayload) {
+        if !payload.title.isEmpty { state.title = payload.title }
+        if TaskDraft.isDraft(payload.status) {
+            wasDraft = true
+            if !modeTouched, let active = payload.planModeActive { state.planModeActive = active }
+        }
+    }
+
+    /// Keep the locally echoed first message until the host transcript has one.
+    private func reconcileStartEcho(_ entries: [ChatEntry], status: String) -> [ChatEntry] {
+        let active = ["pending", "running", "waiting_user", "retrying"].contains(status)
+        var next = entries
+        if active, !next.contains(where: { $0.assistant != nil }),
+           let live = state.entries.last, live.assistant?.live == true {
+            next.append(live)
+        }
+        guard let echo = startEcho else { return next }
+        if next.contains(where: \.isUser) {
+            startEcho = nil
+            return next
+        }
+        if !active { startEcho = nil }
+        return [.user(echo)] + next
     }
 
     private func matches(_ event: ChatEvent) -> Bool {
@@ -393,6 +626,45 @@ final class TaskDetailController: ObservableObject {
     }
 
     private func applyLive(_ event: ChatEvent) {
+        if state.isDraft, event.type == "subagent", let agent = event.agent {
+            if agent.str("event") == "mode" {
+                modeTouched = true
+                state.planModeActive = agent.bool("active", state.planModeActive)
+                return
+            }
+            guard let next = TaskDraft.startedStatus(agent) else {
+                // Unrecognized change: ask the host what the task is now.
+                if !TaskDraft.isDraft(agent.str("status")), !state.starting {
+                    scheduleStartRefresh()
+                }
+                return
+            }
+            awaitingStart = true
+            liveConfirmedStart = true
+            let text = TaskDraft.eventTask(agent)
+            let title = TaskDraft.eventTitle(agent)
+            markStarted(status: next, text: text, title: title)
+            let subAgentId = agent.int("subAgentId")
+            if subAgentId > 0 { state.payload?.subAgentId = subAgentId }
+            repository.noteDraftStarted(taskId, generation: state.generation, status: next,
+                                        text: text.isEmpty ? (startEcho?.text ?? "") : text, title: title)
+            applyAgent(event)
+            scheduleStartRefresh()
+            return
+        }
+        if awaitingStart, event.agent?.str("event") != "mode" {
+            liveConfirmedStart = true
+            if event.type == "subagent", let agent = event.agent {
+                let title = TaskDraft.eventTitle(agent)
+                if !title.isEmpty { state.title = title }
+                if state.payload?.taskText.isEmpty == true {
+                    let text = TaskDraft.eventTask(agent)
+                    state.payload?.taskText = text
+                    let shown = TaskDraft.provisionalTitle(text)
+                    if title.isEmpty && !shown.isEmpty { state.title = shown }
+                }
+            }
+        }
         switch event.type {
         case "subagent-summary":
             guard let agent = event.agent, let text = agent.strOrNull("summary"), !text.isEmpty else { return }
@@ -472,6 +744,13 @@ final class TaskDetailController: ObservableObject {
         case "message":
             let text = agent.str("text")
             guard !text.isEmpty else { return }
+            if wasDraft {
+                sawStartMessage = true
+                if let expected = expectedEcho {
+                    expectedEcho = nil
+                    if expected == text.trimmingCharacters(in: .whitespacesAndNewlines) { return }
+                }
+            }
             state.entries = state.entries.map { entry in
                 guard var assistant = entry.assistant, assistant.live else { return entry }
                 assistant.live = false
@@ -480,7 +759,15 @@ final class TaskDetailController: ObservableObject {
                 return .assistant(assistant)
             }
             counter += 1
-            state.entries.append(.user(UserEntry(id: "task-user-\(counter)", text: text, timestamp: Int64(Date().timeIntervalSince1970 * 1000))))
+            var entry = UserEntry(id: "task-user-\(counter)", text: text, timestamp: Int64(Date().timeIntervalSince1970 * 1000))
+            if let echo = startEcho, let index = state.entries.firstIndex(where: { $0.id == Self.echoId }) {
+                entry.plan = echo.plan
+                state.entries[index] = .user(entry)
+                startEcho?.text = text
+            } else {
+                if wasDraft, startEcho == nil, !state.entries.contains(where: \.isUser) { startEcho = entry }
+                state.entries.append(.user(entry))
+            }
             state.status = "running"
             state.live = true
         case "turn-start":
@@ -602,7 +889,7 @@ final class TaskDetailController: ObservableObject {
                 return next
             }
             state.status = "waiting_user"
-            state.pendingQuestion = QuestionAsk(requestId: "live", questions: questions)
+            state.pendingQuestion = QuestionAsk(requestId: agent.strOrNull("requestId").flatMap { $0.isEmpty ? nil : $0 } ?? "live", questions: questions)
             state.live = true
         case "question-answered", "question-unanswered":
             state.status = "running"

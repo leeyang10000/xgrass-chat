@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { VOICE_OFF } from "./voiceCatalog.ts";
 import {
   DEFAULT_VOICE_PREFS,
   loadVoicePrefs,
@@ -8,6 +7,7 @@ import {
   resetVoicePrefsCache,
   saveVoicePrefs,
   VOICE_PREFS_KEY,
+  voiceModelsToStart,
 } from "./voicePrefs.ts";
 
 function withLocalStorage(run: () => void) {
@@ -40,27 +40,44 @@ function withLocalStorage(run: () => void) {
   }
 }
 
-test("normalizeVoicePrefs stays local, off by default, and migrates legacy autoTts", () => {
+test("normalizeVoicePrefs defaults to off with the default models", () => {
   assert.deepEqual(normalizeVoicePrefs(null), DEFAULT_VOICE_PREFS);
-  assert.equal(normalizeVoicePrefs({ autoTts: true }).autoTtsModel, "mili-tts");
-  assert.equal(normalizeVoicePrefs({ autoTtsModel: "zhima-tts" }).autoTtsModel, "zhima-tts");
-  assert.equal(normalizeVoicePrefs({ autoAsrModel: "sensevoice-small" }).autoAsrModel, "sensevoice-small");
-  assert.equal(normalizeVoicePrefs({ autoAsrSend: true }).autoAsrSend, true);
-  assert.equal(normalizeVoicePrefs({ autoTtsModel: "nope" }).autoTtsModel, VOICE_OFF);
+  assert.equal(DEFAULT_VOICE_PREFS.autoTts, false);
+  assert.equal(DEFAULT_VOICE_PREFS.ttsModel, "mili-tts");
+  assert.equal(DEFAULT_VOICE_PREFS.autoAsr, false);
+  assert.equal(DEFAULT_VOICE_PREFS.asrModel, "sensevoice-small");
+  assert.equal(normalizeVoicePrefs({ ttsModel: "nope" }).ttsModel, "mili-tts");
 });
 
-test("saveVoicePrefs round-trips through localStorage and does not touch host settings", () => {
+test("normalizeVoicePrefs migrates legacy combined settings", () => {
+  assert.deepEqual(normalizeVoicePrefs({ autoTts: true }), { ...DEFAULT_VOICE_PREFS, autoTts: true });
+  assert.deepEqual(
+    normalizeVoicePrefs({ autoTtsModel: "zhima-tts", autoAsrModel: "sensevoice-small", autoAsrSend: true }),
+    { autoTts: true, ttsModel: "zhima-tts", autoAsr: true, asrModel: "sensevoice-small", autoAsrSend: true },
+  );
+  assert.deepEqual(normalizeVoicePrefs({ autoTtsModel: "off", autoAsrModel: "nope" }), DEFAULT_VOICE_PREFS);
+});
+
+test("saveVoicePrefs keeps the chosen model while auto mode is off", () => {
   withLocalStorage(() => {
     resetVoicePrefsCache();
-    const saved = saveVoicePrefs({
-      autoTtsModel: "lvdou-tts",
-      autoAsrModel: "sensevoice-small",
-      autoAsrSend: true,
-    });
-    assert.equal(saved.autoTtsModel, "lvdou-tts");
-    assert.equal(loadVoicePrefs().autoAsrSend, true);
+    const prefs = { ...DEFAULT_VOICE_PREFS, ttsModel: "lvdou-tts", autoAsr: true, autoAsrSend: true };
+    assert.deepEqual(saveVoicePrefs(prefs), prefs);
     const raw = localStorage.getItem(VOICE_PREFS_KEY);
     assert.ok(raw);
-    assert.equal(JSON.parse(raw).autoTtsModel, "lvdou-tts");
+    assert.equal(JSON.parse(raw).ttsModel, "lvdou-tts");
+    resetVoicePrefsCache();
+    assert.deepEqual(loadVoicePrefs(), prefs);
   });
+});
+
+test("voiceModelsToStart only starts newly enabled or switched engines", () => {
+  const off = DEFAULT_VOICE_PREFS;
+  const on = { ...off, autoTts: true };
+  assert.deepEqual(voiceModelsToStart(off, { ...off, ttsModel: "zhima-tts" }), { tts: false, asr: false });
+  assert.deepEqual(voiceModelsToStart(off, on), { tts: true, asr: false });
+  assert.deepEqual(voiceModelsToStart(on, { ...on, ttsModel: "zhima-tts" }), { tts: true, asr: false });
+  assert.deepEqual(voiceModelsToStart(on, { ...on, autoAsrSend: true }), { tts: false, asr: false });
+  assert.deepEqual(voiceModelsToStart(on, { ...on, autoAsr: true }), { tts: false, asr: true });
+  assert.deepEqual(voiceModelsToStart(on, off), { tts: false, asr: false });
 });

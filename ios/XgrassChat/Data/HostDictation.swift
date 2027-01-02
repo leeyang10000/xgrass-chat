@@ -110,7 +110,7 @@ final class HostDictation: ObservableObject {
             _ = try await VoiceEnsure.run(
                 api: api,
                 kind: .asr,
-                catalogId: VoiceCatalog.ensureAsrId(prefs.autoAsrModel),
+                catalogId: VoiceCatalog.ensureAsrId(prefs.asrModel),
                 locale: locale,
                 immediate: false
             )

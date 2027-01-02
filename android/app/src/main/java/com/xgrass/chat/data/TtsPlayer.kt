@@ -29,6 +29,7 @@ object TtsPlayer {
     private var playDone: CompletableDeferred<Unit>? = null
     private var hostApi: HarnessApi? = null
     private var hostScope: CoroutineScope? = null
+    @Volatile private var screenLocked: () -> Boolean = { false }
     private val _playback = MutableStateFlow(TtsPlayback())
     val playback: StateFlow<TtsPlayback> = _playback
 
@@ -46,7 +47,7 @@ object TtsPlayer {
         synchronized(lock) {
             generation += 1
             job?.cancel()
-            job = nil
+            job = null
             old = player
             player = null
             old?.setOnCompletionListener(null)
@@ -56,8 +57,8 @@ object TtsPlayer {
             playDone = null
             api = hostApi
             scope = hostScope
+            _playback.value = TtsPlayback()
         }
-        _playback.value = TtsPlayback()
         android.os.Handler(android.os.Looper.getMainLooper()).post {
             runCatching { old?.stop() }
             old?.release()
@@ -70,17 +71,29 @@ object TtsPlayer {
         }
     }
 
-    fun speak(api: HarnessApi, text: String, scope: CoroutineScope, catalogId: String = VoiceCatalog.OFF, key: String? = null) {
+    /** Live check for a screen that is off or locked; automatic playback is skipped then. */
+    fun watchScreenLock(isLocked: () -> Boolean) {
+        screenLocked = isLocked
+    }
+
+    /** The screen turned off: drop playback so unlocking finds the control idle. */
+    fun interrupt() {
+        if (_playback.value.activeKey == null) return
+        stop()
+    }
+
+    fun speak(api: HarnessApi, text: String, scope: CoroutineScope, catalogId: String = VoiceCatalog.OFF, key: String? = null, auto: Boolean = false) {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return
+        if (auto && screenLocked()) return
         val token = synchronized(lock) {
             job?.cancel()
             generation += 1
             hostApi = api
             hostScope = scope
+            _playback.value = TtsPlayback(activeKey = TtsSpeak.key(key, trimmed), busy = true)
             generation
         }
-        _playback.value = TtsPlayback(activeKey = TtsSpeak.key(key, trimmed), busy = true)
         job = scope.launch(Dispatchers.IO) {
             try {
                 val catalog = VoiceCatalog.ensureTtsId(catalogId)
@@ -145,15 +158,15 @@ object TtsPlayer {
     fun playClip(api: HarnessApi, id: String, scope: CoroutineScope) {
         val trimmed = id.trim()
         if (trimmed.isEmpty()) return
-        if (ownsSpeakPlayback) return
+        if (ownsSpeakPlayback || screenLocked()) return
         val token = synchronized(lock) {
             job?.cancel()
             generation += 1
             hostApi = api
             hostScope = scope
+            _playback.value = TtsPlayback(activeKey = "clip:$trimmed", busy = true)
             generation
         }
-        _playback.value = TtsPlayback(activeKey = "clip:$trimmed", busy = true)
         job = scope.launch {
             try {
                 playClip(api, trimmed, token)

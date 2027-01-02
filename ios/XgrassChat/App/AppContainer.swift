@@ -84,6 +84,7 @@ final class AppContainer: ObservableObject {
         }
         chat.onEvent = { [weak self] generation, event in
             self?.appsController.onChatEvent(generation: generation, event: event)
+            self?.taskRepository.handleEvent(generation: generation, event)
         }
         connection.onLogout = { [weak self] in
             await self?.pushManager.unbindOnLogout()

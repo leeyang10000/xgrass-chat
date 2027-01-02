@@ -237,12 +237,22 @@ impl TasksHost {
     }
 
     pub(crate) fn task_exists(&self, task_id: i64) -> Result<bool, AppError> {
-        self.classes.task_exists(task_id).map_err(|error| {
-            AppError::new(
-                codes::SERVICE_FAILED,
-                format!("read task {task_id}: {error}"),
-            )
-        })
+        // Drafts are not on the board, so they cannot be focused there.
+        self.classes
+            .task_exists(task_id)
+            .and_then(|exists| {
+                if exists {
+                    Ok(!self.classes.get_task(task_id)?.is_draft())
+                } else {
+                    Ok(false)
+                }
+            })
+            .map_err(|error| {
+                AppError::new(
+                    codes::SERVICE_FAILED,
+                    format!("read task {task_id}: {error}"),
+                )
+            })
     }
 
     pub(crate) async fn board_snapshot(&self) -> Result<Value, AppError> {
@@ -328,9 +338,11 @@ fn build_board(
     parse_count: &Arc<AtomicUsize>,
     artifacts: Option<&crate::artifacts::ArtifactStore>,
 ) -> Result<Value, AppError> {
-    let tasks = classes
+    let mut tasks = classes
         .list_tasks(TaskFilter::default())
         .map_err(|error| AppError::new(codes::SERVICE_FAILED, format!("read tasks: {error}")))?;
+    // A blank draft has no work to show; it joins the board once started.
+    tasks.retain(|task| !task.is_draft());
     let all_classes = classes
         .list_classes()
         .map_err(|error| AppError::new(codes::SERVICE_FAILED, format!("read classes: {error}")))?;
@@ -985,6 +997,38 @@ mod tests {
         assert_eq!(board["subAgents"], json!([]));
         assert_eq!(board["tasks"], json!([]));
         assert!(board.get("data").is_none());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn drafts_join_the_board_only_after_they_start() {
+        let root = temp_root("draft");
+        let (host, classes) = make_manager(&root);
+        let class = classes
+            .create_class("worker", "", "", Vec::new(), Vec::new(), Vec::new())
+            .unwrap();
+        let (draft, _) = classes.ensure_draft_task(class.id, "新任务").unwrap();
+        let board = host.0.board_snapshot().await.unwrap();
+        assert_eq!(board["tasks"], json!([]));
+        assert_eq!(board["subAgents"], json!([]));
+        assert!(!host.0.task_exists(draft.id).unwrap());
+
+        classes
+            .claim_draft_task(
+                draft.id,
+                &crate::agent_class::DraftClaim {
+                    sub_agent_id: draft.sub_agent_id,
+                    task: "写周报",
+                    title: "写周报",
+                    session_id: "draft-session",
+                    model: None,
+                },
+            )
+            .unwrap();
+        let board = host.0.board_snapshot().await.unwrap();
+        assert_eq!(board["tasks"][0]["id"], draft.id);
+        assert_eq!(board["tasks"][0]["title"], "写周报");
+        assert!(host.0.task_exists(draft.id).unwrap());
         let _ = std::fs::remove_dir_all(root);
     }
 

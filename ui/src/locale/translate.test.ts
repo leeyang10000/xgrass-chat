@@ -15,12 +15,12 @@ test("new interface keys reach both dictionaries", () => {
   assert.equal(translate("en", "settings.nav.voice"), "Voice");
   assert.equal(translate("zh", "settings.voice.localHint"), "语音助手只保存在这台设备上，不会同步到其他客户端。");
   assert.equal(translate("zh", "settings.voice.autoTts.title"), "自动朗读回复");
-  assert.equal(translate("zh", "settings.voice.off"), "关闭");
+  assert.equal(translate("zh", "settings.voice.ttsModel.title"), "使用 TTS 模型");
   assert.equal(translate("zh", "settings.voice.autoAsr.title"), "自动语音识别");
   assert.equal(translate("zh", "settings.voice.model.zhima-tts"), "芝麻 TTS");
   assert.equal(translate("zh", "settings.voice.autoAsrSend.title"), "停止识别后自动发送");
   assert.equal(translate("en", "settings.voice.autoAsrSend.title"), "Send after dictation");
-  assert.equal(translate("en", "settings.voice.off"), "Off");
+  assert.equal(translate("en", "settings.voice.asrModel.title"), "ASR model");
   assert.equal(translate("en", "settings.voice.autoAsr.title"), "Auto speech input");
   assert.equal(translate("zh", "tts.preparing"), "正在下载并启动朗读模型，请稍候");
   assert.equal(translate("zh", "tts.ready"), "朗读模型已就绪");

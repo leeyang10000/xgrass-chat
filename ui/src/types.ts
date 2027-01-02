@@ -674,6 +674,8 @@ export type HistoryItem =
       process?: ProcessCountBuckets & { pending?: boolean };
       /** Outline `present` cards; tool bodies stay empty until the process row expands. */
       presented?: PresentedFile[];
+      /** Sources of a round in a manually created task. */
+      citations?: Citation[];
       stopReason: string;
       error?: string | null;
       usage?: HistoryUsage | null;
@@ -1129,7 +1131,7 @@ export interface TaskCard {
   task: string;
   /** Short card label from `dispatch_task.title`; omitted on older transcripts. */
   title?: string;
-  /** `pending` | `running` | `waiting_user` | `interrupted` | `completed` | `failed`. */
+  /** `draft` | `pending` | `running` | `waiting_user` | `interrupted` | `completed` | `failed`. */
   status: string;
   /** The worker is using a capability right now (`cua` or `browser`). */
   capability?: "cua" | "browser" | null;
@@ -1147,6 +1149,13 @@ export interface TaskListPayload {
   hasMore: boolean;
   beforeId: number | null;
   total: number;
+}
+
+/** Result of `POST /api/tasks/new`; `reused` marks an existing untouched draft. */
+export interface NewTaskPayload {
+  taskId: number;
+  reused: boolean;
+  task: TaskCard;
 }
 
 /**
@@ -1188,6 +1197,7 @@ export interface TaskPreviewPayload {
     classId: number;
     subAgentId: number;
     task: string;
+    title?: string;
     status: string;
     sessionId?: string | null;
     createdAt: string;

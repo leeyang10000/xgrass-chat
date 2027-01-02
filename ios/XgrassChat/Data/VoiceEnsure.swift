@@ -74,31 +74,44 @@ enum VoiceEnsure {
 
     static func autoStart(api: HarnessAPI, prefs: VoicePrefs, locale: String) async {
         if prefs.autoTts {
-            _ = try? await run(api: api, kind: .tts, catalogId: prefs.autoTtsModel, locale: locale, immediate: true)
+            _ = try? await run(api: api, kind: .tts, catalogId: prefs.ttsModel, locale: locale, immediate: true)
         }
-        if prefs.autoAsrModel != VoiceCatalog.off {
-            _ = try? await run(api: api, kind: .asr, catalogId: prefs.autoAsrModel, locale: locale, immediate: true)
+        if prefs.autoAsr {
+            _ = try? await run(api: api, kind: .asr, catalogId: prefs.asrModel, locale: locale, immediate: true)
         }
     }
 }
 
 enum VoicePrefsStore {
-    static let ttsKey = "voice_auto_tts_model"
-    static let asrKey = "voice_auto_asr_model"
+    static let legacyTtsKey = "voice_auto_tts_model"
+    static let legacyAsrKey = "voice_auto_asr_model"
+    static let autoTtsKey = "voice_auto_tts"
+    static let ttsModelKey = "voice_tts_model"
+    static let autoAsrKey = "voice_auto_asr"
+    static let asrModelKey = "voice_asr_model"
     static let sendKey = "voice_auto_asr_send"
 
     static func load(_ store: SecureStore?) -> VoicePrefs {
         guard let store else { return VoicePrefs() }
-        return VoicePrefs(
-            autoTtsModel: VoiceCatalog.normalizeTts(store.getPref(ttsKey, default: VoiceCatalog.off)),
-            autoAsrModel: VoiceCatalog.normalizeAsr(store.getPref(asrKey, default: VoiceCatalog.off)),
-            autoAsrSend: store.getPref(sendKey, default: "false") == "true"
-        )
+        var raw: [String: JSONValue] = ["autoAsrSend": .bool(store.getPref(sendKey, default: "false") == "true")]
+        let strings = [("autoTtsModel", legacyTtsKey), ("autoAsrModel", legacyAsrKey),
+                       ("ttsModel", ttsModelKey), ("asrModel", asrModelKey)]
+        for (field, key) in strings {
+            let value = store.getPref(key, default: "")
+            if !value.isEmpty { raw[field] = .string(value) }
+        }
+        for (field, key) in [("autoTts", autoTtsKey), ("autoAsr", autoAsrKey)] {
+            let value = store.getPref(key, default: "")
+            if !value.isEmpty { raw[field] = .bool(value == "true") }
+        }
+        return VoicePrefs.from(.object(raw))
     }
 
     static func save(_ store: SecureStore?, _ prefs: VoicePrefs) {
-        store?.setPref(ttsKey, prefs.autoTtsModel)
-        store?.setPref(asrKey, prefs.autoAsrModel)
+        store?.setPref(autoTtsKey, prefs.autoTts ? "true" : "false")
+        store?.setPref(ttsModelKey, prefs.ttsModel)
+        store?.setPref(autoAsrKey, prefs.autoAsr ? "true" : "false")
+        store?.setPref(asrModelKey, prefs.asrModel)
         store?.setPref(sendKey, prefs.autoAsrSend ? "true" : "false")
     }
 }

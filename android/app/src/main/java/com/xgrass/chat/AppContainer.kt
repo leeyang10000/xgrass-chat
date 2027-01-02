@@ -1,6 +1,7 @@
 package com.xgrass.chat
 
 import android.app.Application
+import android.app.KeyguardManager
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -9,6 +10,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.os.SystemClock
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
@@ -68,6 +70,7 @@ import com.xgrass.chat.data.SecureStore
 import com.xgrass.chat.data.SettingsRepository
 import com.xgrass.chat.data.VoiceEnsure
 import com.xgrass.chat.data.TaskRepository
+import com.xgrass.chat.data.TtsPlayer
 import com.xgrass.chat.node.NativeHostBridge
 import com.xgrass.chat.node.NodeControlHandler
 import com.xgrass.chat.node.NodeHostController
@@ -483,9 +486,13 @@ class AppContainer(private val application: Application) {
                 }
             }
         }
+        val power = application.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val keyguard = application.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        TtsPlayer.watchScreenLock { power?.isInteractive == false || keyguard?.isKeyguardLocked == true }
         val screenOffReceiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context?, intent: Intent?) {
                 if (intent?.action == Intent.ACTION_SCREEN_OFF) {
+                    TtsPlayer.interrupt()
                     liveSession.stop("screen_off")
                     controlSession.revoke("screen_off")
                     controlExecutor.invalidateForGrantChange()

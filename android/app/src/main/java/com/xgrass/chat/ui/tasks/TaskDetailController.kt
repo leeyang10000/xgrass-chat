@@ -32,7 +32,12 @@ import com.xgrass.chat.domain.ComposerDraftSnapshot
 import com.xgrass.chat.domain.ToolUi
 import com.xgrass.chat.domain.UserEntry
 import com.xgrass.chat.data.WorkerSummaryCard
+import com.xgrass.chat.domain.isDraftTaskStatus
+import com.xgrass.chat.domain.taskEventId
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -70,6 +75,10 @@ data class TaskDetailState(
     val subAgentStatus: String = "",
     val draft: String = "",
     val planModeActive: Boolean = false,
+    /** The first message of a draft is on its way to the node. */
+    val sendingFirstMessage: Boolean = false,
+    /** This draft just started; its title and transcript may still be provisional. */
+    val startingDraft: Boolean = false,
 ) {
     val latestFailure: String?
         get() = entries.asReversed().asSequence().filterIsInstance<AssistantEntry>()
@@ -102,6 +111,9 @@ class TaskDetailController(
     /** Turn bodies loaded in this task-detail version; reused by outline reloads. */
     private val turnCache = HashMap<Int, TaskPreviewTurnPayload>()
     private val turnJobs = HashMap<Int, Job>()
+    private var startMetaJob: Job? = null
+    private var startMetaConfirmed = false
+    private var modeTouched = false
 
     private fun draftKey(): String {
         val nodeId = container.nodeManager.current()?.harnessId.orEmpty()
@@ -126,36 +138,91 @@ class TaskDetailController(
         return ComposerCommands.decodeDraft(container.store.getPref(key, "")).text
     }
 
+    private fun isCurrent(gen: Long): Boolean = gen == container.nodeManager.currentGeneration()
+
     fun sendDraft(): Boolean {
         val text = state.draft.trim()
-        if (text.isEmpty()) return false
+        if (text.isEmpty() || state.sendingFirstMessage) return false
+        val gen = state.generation
+        if (!isCurrent(gen)) return false
         val plan = state.planModeActive
+        val first = state.isDraftTask
         updateDraft("")
+        if (first) publish(state.copy(sendingFirstMessage = true, error = null))
+        else if (state.startingDraft) publish(state.copy(entries = sealStartingUser(state.entries)))
         scope.launch {
-            runCatching { container.taskRepository.sendTaskMessage(taskId, text, plan = plan) }
-                .onFailure { error ->
-                    publish(state.copy(error = error.message ?: "发送失败"))
-                    if (state.draft.isEmpty()) updateDraft(text)
+            try {
+                container.taskRepository.sendTaskMessage(taskId, text, plan = plan)
+                if (first && isCurrent(gen)) {
+                    synchronized(lock) {
+                        publish(state.startDraft(text, System.currentTimeMillis()).copy(sendingFirstMessage = false))
+                    }
+                    refreshStartedDraft()
                 }
+            } catch (e: CancellationException) {
+                if (first && isCurrent(gen)) publish(state.copy(sendingFirstMessage = false))
+                throw e
+            } catch (error: Exception) {
+                currentCoroutineContext().ensureActive()
+                if (!isCurrent(gen)) return@launch
+                publish(state.copy(error = error.message ?: "发送失败", sendingFirstMessage = false))
+                if (state.draft.isEmpty()) updateDraft(text)
+            }
         }
         return true
     }
 
+    /** Fetch the title, instruction and worker the node assigned to a just-started draft. */
+    private fun refreshStartedDraft() {
+        if (startMetaConfirmed || startMetaJob?.isActive == true) return
+        val gen = state.generation
+        startMetaJob = scope.launch {
+            for (attempt in 0 until 4) {
+                if (attempt > 0) delay(500L * attempt)
+                if (!isCurrent(gen)) return@launch
+                val detail = try {
+                    container.taskRepository.loadDetail(taskId, "meta")
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    continue
+                }
+                if (!isCurrent(gen)) return@launch
+                synchronized(lock) { publish(state.applyStartedDraftMeta(detail)) }
+                if (startedDraftConfirmed(detail.payload)) {
+                    startMetaConfirmed = true
+                    return@launch
+                }
+            }
+        }
+    }
+
     fun togglePlanMode() {
         val next = !state.planModeActive
+        val gen = state.generation
+        if (!isCurrent(gen)) return
+        modeTouched = true
         scope.launch {
-            val result = runCatching { container.taskRepository.setTaskMode(taskId, next) }.getOrNull()
+            val result = try {
+                container.taskRepository.setTaskMode(taskId, next)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            }
+            if (!isCurrent(gen)) return@launch
             publish(state.copy(planModeActive = result?.bool("active", next) ?: next))
         }
     }
 
     fun compactTask() {
+        if (state.isDraftTask) return
         scope.launch { runCatching { container.taskRepository.compactTask(taskId) } }
     }
 
     fun interruptSubAgent() {
         val id = state.subAgentId
-        if (id <= 0) return
+        if (id <= 0 || state.isDraftTask) return
         scope.launch { runCatching { container.taskRepository.interruptSubAgent(id) } }
     }
 
@@ -163,7 +230,7 @@ class TaskDetailController(
         if (started) return
         started = true
         val gen = container.nodeManager.currentGeneration()
-        val hint = taskHint(taskId, container.chatController.stateFlow.value)
+        val hint = taskHint(taskId, container.chatController.stateFlow.value, container.taskRepository.createdDraft(taskId, gen))
         publish(
             state.copy(
                 generation = gen,
@@ -177,7 +244,13 @@ class TaskDetailController(
         scope.launch {
             container.chatController.events.collect { (eventGen, event) ->
                 if (eventGen != gen || gen != container.nodeManager.currentGeneration()) return@collect
-                if (!matches(event)) return@collect
+                if (!matches(event)) {
+                    // An unmodelled task event may announce that this draft started elsewhere.
+                    if (taskEventId(event) == taskId) {
+                        if (state.isDraftTask) calibrate() else if (state.startingDraft) refreshStartedDraft()
+                    }
+                    return@collect
+                }
                 synchronized(lock) {
                     if (loadingInitial) buffered.add(event) else applyLiveLocked(event)
                 }
@@ -406,7 +479,8 @@ class TaskDetailController(
                 if (gen != container.nodeManager.currentGeneration()) return
                 val entries = buildEntries(payload, gen)
                 val status = payload.status
-                publish(
+                val wasStarting = state.startingDraft || state.isDraftTask
+                val loaded = state.reconcileLoaded(
                     state.copy(
                         generation = gen,
                         payload = payload,
@@ -427,10 +501,16 @@ class TaskDetailController(
                         live = status == "running" || status == "waiting_user" || status == "retrying",
                     ),
                 )
+                // A mode toggle made while this load was in flight wins over the snapshot.
+                publish(if (modeTouched && isDraftTaskStatus(status)) loaded.copy(planModeActive = state.planModeActive) else loaded)
                 loadingInitial = false
                 val pending = buffered.toList()
                 buffered.clear()
-                for (event in pending) applyLiveLocked(event)
+                for (event in pending) {
+                    val agent = event.agent
+                    if (wasStarting && event.type == "subagent" && agent != null && isReplayedFirstMessage(state.entries, agent)) continue
+                    applyLiveLocked(event)
+                }
                 if (pending.isNotEmpty() && allowRefetch && pending.none { it.type == "subagent-settled" || it.type == "subagent-report" }) {
                     reload(silent = true)
                 }
@@ -581,6 +661,14 @@ class TaskDetailController(
     private fun applyAgentEvent(event: ChatEvent) {
         val agent = event.agent ?: return
         val kind = agent.str("event")
+        if (state.isDraftTask || state.startingDraft) {
+            val wasDraft = state.isDraftTask
+            val prepared = state.beforeAgentEvent(agent, System.currentTimeMillis()) ?: return
+            if (prepared != state) publish(prepared)
+            if (wasDraft && !state.isDraftTask) refreshStartedDraft()
+            else if (state.startingDraft && (kind == "message" || kind == "turn-start")) refreshStartedDraft()
+            if (wasDraft && kind == "mode") return
+        }
         if (kind.isEmpty()) return
         when (kind) {
             "retry" -> {
@@ -595,6 +683,11 @@ class TaskDetailController(
             "message" -> {
                 val text = agent.str("text")
                 if (text.isEmpty()) return
+                val echoed = replaceStartingUser(state.entries, text)
+                if (echoed != null) {
+                    publish(state.copy(entries = echoed, status = "running", live = true))
+                    return
+                }
                 val settled = state.entries.map { e ->
                     if (e is AssistantEntry && e.live) e.copy(live = false, finalized = true, stopReason = "aborted") else e
                 }
@@ -694,7 +787,7 @@ class TaskDetailController(
                 publish(state.copy(
                     entries = entries,
                     status = "waiting_user",
-                    pendingQuestion = QuestionAsk("live", questions),
+                    pendingQuestion = QuestionAsk(agent.str("requestId").ifBlank { "live" }, questions),
                     live = true,
                 ))
                 return

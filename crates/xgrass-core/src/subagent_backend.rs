@@ -2,7 +2,9 @@
 //!
 //! Each instance runs at most one `AgentLoop` at a time. A dispatch creates a
 //! `pending` task row, and the runtime starts it FIFO when capacity allows.
-//! Task completion is gated on `summary`. `promote` is recommended only when
+//! Task completion is gated on `summary`, except for tasks the user created by
+//! hand: those finish with a plain reply and report to the lead only when they
+//! call `summary` or the lead itself asked. `promote` is recommended only when
 //! the task produced a reusable class improvement. Summaries are queued as
 //! parent surface context; an async completion also pools a bounded reminder
 //! so the lead wakes to write a short user-facing answer. A worker question
@@ -36,7 +38,8 @@ use xgrass_harness::tools::orchestrator::{DispatchTaskRequest, OrchestratorBacke
 use xgrass_harness::tools::worker::{PromoteBackend, SummaryBackend};
 
 use crate::agent_class::{
-    ClassPatch, ClassRecord, ClassSkill, ClassStore, SubAgentRecord, TaskFilter, TaskRecord,
+    ClassPatch, ClassRecord, ClassSkill, ClassStore, DraftClaim, SubAgentRecord, TaskFilter,
+    TaskRecord, TASK_STATUS_DRAFT,
 };
 use crate::chat::{
     assemble_worker_pipeline, KbCompactionArchiver, MainPool, PendingLog, PendingRecord,
@@ -47,6 +50,18 @@ use crate::events::ChatEvent;
 use crate::handoff;
 use crate::sandbox_host::CwdScopedHost;
 use crate::settings::{Settings, WorkerModel};
+use crate::task_draft::{started_fields, DraftSeed};
+
+/// Held from claiming a draft until its worker is live, so a concurrent
+/// message waits and then reaches that worker. Process-wide because a
+/// settings rebuild replaces the runtime.
+static DRAFT_START_LOCK: Mutex<()> = Mutex::new(());
+
+fn draft_start_guard() -> std::sync::MutexGuard<'static, ()> {
+    DRAFT_START_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+}
 
 /// Maximum live worker loops across every instance.
 const MAX_CONCURRENCY: usize = 8;
@@ -100,12 +115,26 @@ struct RunProgress {
     summary_called: AtomicBool,
     promote_called: AtomicBool,
     report: Mutex<Option<WorkerReport>>,
+    /// The user created this task by hand, so `summary` is optional.
+    manual: bool,
+    /// The lead sent work into this run and expects to hear back.
+    lead_requested: AtomicBool,
+    /// Number of child-log events written before this run started.
+    run_start: usize,
 }
 
-/// A task may only become `completed` once it recorded its `summary`.
+/// A dispatched task may only become `completed` once it recorded its
+/// `summary`; a task the user created by hand completes with its reply.
 /// `promote` stays optional: it only carries reusable class learning.
 fn completion_gate(progress: &RunProgress) -> bool {
-    progress.summary_called.load(Ordering::SeqCst)
+    progress.manual || progress.summary_called.load(Ordering::SeqCst)
+}
+
+/// Source field marking a message the lead sent to a manual task's instance.
+const LEAD_REQUEST_FIELD: &str = "leadRequest";
+
+fn is_lead_request(message: &Message) -> bool {
+    message.source().extra.get(LEAD_REQUEST_FIELD) == Some(&Value::Bool(true))
 }
 
 /// Stamp the report fields onto a dispatch card. Kept separate so the shape is
@@ -208,6 +237,24 @@ fn compose_worker_system_prompt(
     )
 }
 
+/// [`compose_worker_system_prompt`] for a task the user created by hand.
+fn compose_manual_system_prompt(
+    class_prompt: &str,
+    tools: &[String],
+    skills_prompt: &str,
+    task_dir: &Path,
+    workdir: &Path,
+    capabilities: &str,
+) -> String {
+    format!(
+        "{}\n\n{}\n\n{}\n\n{skills_prompt}{capabilities}\n\n{}",
+        crate::worker_prompt::manual_class_prompt(class_prompt),
+        crate::worker_prompt::manual_delivery_rules(tools),
+        task_workspace_prompt(task_dir, workdir),
+        crate::worker_prompt::manual_answer_shape_reminder(),
+    )
+}
+
 /// Worker-only capability rules. Empty unless the setting is on **and** the
 /// class opted in with the pseudo tool, so a disabled capability is invisible.
 /// Desktop control is disclosed after CUA preload, not here.
@@ -271,6 +318,7 @@ struct WorkerPromptRebuild {
     skill_available: bool,
     supports_images: bool,
     mobile: bool,
+    manual: bool,
 }
 
 fn apply_computer_use_disclosure(agent: &mut AgentLoop, parts: &WorkerPromptRebuild) {
@@ -296,7 +344,12 @@ fn apply_computer_use_disclosure(agent: &mut AgentLoop, parts: &WorkerPromptRebu
         "{}{}{}",
         parts.browser_capabilities, disclosure.entry, disclosure.inline
     );
-    let prompt = compose_worker_system_prompt(
+    let compose = if parts.manual {
+        compose_manual_system_prompt
+    } else {
+        compose_worker_system_prompt
+    };
+    let prompt = compose(
         &parts.class_prompt,
         &parts.tools,
         &listing,
@@ -523,11 +576,15 @@ impl SubAgentRuntime {
             .as_ref()
             .map(|handle| handle.plan.projection())
             .unwrap_or_else(|| plan.projection());
-        let status = self
-            .classes
-            .get_sub_agent(task.sub_agent_id)
-            .map(|sub| sub.status)
-            .unwrap_or_else(|_| "sleeping".into());
+        let status = if task.is_draft() {
+            // Clients copy this onto the card; keep the draft's own status.
+            task.status.clone()
+        } else {
+            self.classes
+                .get_sub_agent(task.sub_agent_id)
+                .map(|sub| sub.status)
+                .unwrap_or_else(|_| "sleeping".into())
+        };
         let _ = self.env.events.send(ChatEvent::Subagent {
             agent: json!({
                 "name": name,
@@ -655,13 +712,7 @@ impl SubAgentRuntime {
     fn spawn_task(self: &Arc<Self>, task: TaskRecord) -> Result<(), String> {
         let sub = self.classes.get_sub_agent(task.sub_agent_id)?;
         let class = self.classes.get_class(task.class_id)?;
-        let session_id = uuid::Uuid::new_v4().to_string();
-        let mut header = SessionHeader::new(session_id.clone(), Some(self.cwd.clone()));
-        header.parent_session = Some(self.parent_id());
-        header.origin = Some("subagent".into());
-        header.delegation_depth = 1;
-        let session = Session::create(self.session_store.clone(), header)
-            .map_err(|error| error.to_string())?;
+        let (session_id, session) = self.create_child_session()?;
 
         self.classes.set_task_session(task.id, &session_id)?;
         let first = Message::user(task.task.clone());
@@ -683,18 +734,27 @@ impl SubAgentRuntime {
         )
     }
 
+    fn create_child_session(&self) -> Result<(String, Session), String> {
+        let session_id = uuid::Uuid::new_v4().to_string();
+        let mut header = SessionHeader::new(session_id.clone(), Some(self.cwd.clone()));
+        header.parent_session = Some(self.parent_id());
+        header.origin = Some("subagent".into());
+        header.delegation_depth = 1;
+        let session = Session::create(self.session_store.clone(), header)
+            .map_err(|error| error.to_string())?;
+        Ok((session_id, session))
+    }
+
     /// Reopen a task's existing child session after an unclean shutdown and
     /// nudge the worker to finish the original task. No new task row and no
     /// second copy of the original instruction: the resumed log already has it.
     fn resume_task(self: &Arc<Self>, task: &TaskRecord, session_id: &str) -> Result<(), String> {
-        self.reopen_task(
-            task,
-            session_id,
-            agent_message(
-                "lead",
-                "The app exited unexpectedly last time and the task was interrupted. Check the finished work, resume the original task from where it stopped, and call `summary` when done. If there is a reusable class improvement, call `promote` as well.",
-            ),
-        )
+        let text = if self.classes.is_manual_task(task.id)? {
+            "The app exited unexpectedly last time and this turn was interrupted. Check the finished work, resume from where it stopped, and answer the user in your reply when done."
+        } else {
+            "The app exited unexpectedly last time and the task was interrupted. Check the finished work, resume the original task from where it stopped, and call `summary` when done. If there is a reusable class improvement, call `promote` as well."
+        };
+        self.reopen_task(task, session_id, agent_message("lead", text))
     }
 
     /// Reopen an interrupted, waiting or completed task because the user asked
@@ -736,7 +796,7 @@ impl SubAgentRuntime {
     /// Reclaim tasks an unclean shutdown left `running` or `waiting_user`.
     /// `resume` reopens each child session; otherwise (the default) the task
     /// is marked interrupted and its sub-agent goes back to sleep. Queued
-    /// `pending` tasks are never started here.
+    /// `pending` tasks and unstarted `draft` tasks are never touched here.
     pub(crate) fn reclaim_orphaned_tasks(self: &Arc<Self>, resume: bool) -> Result<(), String> {
         let mut orphans = self.classes.list_tasks(TaskFilter {
             status: Some("running".into()),
@@ -862,6 +922,31 @@ impl SubAgentRuntime {
         initial: Option<(Message, SendMode)>,
         handoff: Option<String>,
     ) -> Result<(), String> {
+        self.start_child_with(
+            task,
+            sub,
+            class,
+            session,
+            initial.into_iter().collect(),
+            handoff,
+            false,
+        )
+    }
+
+    /// [`Self::start_child`] with every opening message queued before the loop
+    /// runs. `from_draft` adds the new `title`/`task` to the start event and
+    /// publishes each message as a `message` event ahead of the first turn.
+    #[allow(clippy::too_many_arguments)]
+    fn start_child_with(
+        self: &Arc<Self>,
+        task: TaskRecord,
+        sub: SubAgentRecord,
+        class: ClassRecord,
+        session: Session,
+        initial: Vec<(Message, SendMode)>,
+        handoff: Option<String>,
+        from_draft: bool,
+    ) -> Result<(), String> {
         let session_id = session.header().id.clone();
         let workdir = PathBuf::from(&self.cwd);
         // The task directory is the default cwd for new files; reads and
@@ -903,6 +988,7 @@ impl SubAgentRuntime {
         // an unpinned or no-longer-available pair falls back to the chat route.
         let (route, profile) = self.task_route(&task);
         let cua_text_only = !profile.supports_images;
+        let manual = from_draft || self.classes.is_manual_task(task.id)?;
         self.classes.set_task_status(task.id, "running")?;
         self.classes.set_sub_agent_status(sub.id, "working")?;
 
@@ -910,7 +996,14 @@ impl SubAgentRuntime {
             task_dir.clone(),
             Some(self.env.runtime.clone()),
         ));
-        let progress = Arc::new(RunProgress::default());
+        let progress = Arc::new(RunProgress {
+            manual,
+            lead_requested: AtomicBool::new(
+                initial.iter().any(|(message, _)| is_lead_request(message)),
+            ),
+            run_start: session.events().len(),
+            ..RunProgress::default()
+        });
         let task_tools = Arc::new(WorkerTaskTools {
             classes: self.classes.clone(),
             events: self.env.events.clone(),
@@ -933,6 +1026,7 @@ impl SubAgentRuntime {
                 sub_agent_id: sub.id,
                 task_id: task.id,
                 name: sub.name.clone(),
+                notify_lead: !manual,
             });
         let external: Arc<Mutex<Vec<(Message, SendMode)>>> = Arc::new(Mutex::new(Vec::new()));
         let notify = Arc::new(Notify::new());
@@ -1024,6 +1118,7 @@ impl SubAgentRuntime {
                 skill_available,
                 supports_images: !cua_text_only,
                 mobile: mobile_node,
+                manual,
             }),
             plan,
         };
@@ -1040,7 +1135,12 @@ impl SubAgentRuntime {
             session_id.clone(),
             profile.context_window,
         );
-        let system_prompt = compose_worker_system_prompt(
+        let compose = if manual {
+            compose_manual_system_prompt
+        } else {
+            compose_worker_system_prompt
+        };
+        let system_prompt = compose(
             &class.system_prompt,
             &static_names,
             &skills_listing,
@@ -1078,6 +1178,10 @@ impl SubAgentRuntime {
             self.env.db.clone(),
         ));
         agent.set_agent_role("worker");
+        if manual {
+            // Sessions started while `summary` was mandatory logged that head.
+            agent.set_prompt_migration_version(crate::worker_prompt::MANUAL_TASK_MARKER);
+        }
         agent.set_cancel_token(cancel.lock().expect("child cancel lock").clone());
         agent.set_plan_mode(handle.plan.clone());
         agent.set_workspace_changes(workspace_changes);
@@ -1118,24 +1222,50 @@ impl SubAgentRuntime {
                 SendMode::NextTurn,
             ));
         }
-        if let Some((message, mode)) = initial {
+        let mut announced = Vec::new();
+        if !initial.is_empty() {
+            if from_draft {
+                announced = initial
+                    .iter()
+                    .map(|(message, _)| message_display_parts(message))
+                    .collect();
+            }
             external
                 .lock()
                 .expect("child external lock")
-                .push((message, mode));
+                .extend(initial);
             notify.notify_one();
         }
 
-        let _ = self.env.events.send(ChatEvent::Subagent {
-            agent: json!({
-                "name": sub.name,
-                "subAgentId": sub.id,
-                "classId": class.id,
-                "taskId": task.id,
-                "childId": session_id,
-                "status": "working",
-            }),
+        let mut started = json!({
+            "name": sub.name,
+            "subAgentId": sub.id,
+            "classId": class.id,
+            "taskId": task.id,
+            "childId": session_id,
+            "status": "working",
         });
+        if from_draft {
+            started["title"] = json!(task.title);
+            started["task"] = json!(task.task);
+        }
+        let _ = self.env.events.send(ChatEvent::Subagent { agent: started });
+        for (text, attachments) in announced {
+            let _ = self.env.events.send(ChatEvent::Subagent {
+                agent: json!({
+                    "name": sub.name,
+                    "subAgentId": sub.id,
+                    "taskId": task.id,
+                    "childId": session_id,
+                    "status": "working",
+                    "event": "message",
+                    "text": text,
+                    "attachments": attachments,
+                    "title": task.title,
+                    "task": task.task,
+                }),
+            });
+        }
         let runtime = self.clone();
         tokio::spawn(async move {
             runtime.run_child(handle, agent).await;
@@ -1250,6 +1380,13 @@ impl SubAgentRuntime {
                 outcome = "error";
                 break;
             }
+            if handle.progress.manual && !handle.progress.summary_called.load(Ordering::SeqCst) {
+                // A notice that arrived as the turn ended still gets its turn.
+                agent.drain_external_into_inbox();
+                if agent.has_pending() {
+                    continue;
+                }
+            }
             if completion_gate(&handle.progress) {
                 outcome = "completed";
                 break;
@@ -1337,11 +1474,48 @@ impl SubAgentRuntime {
                     "tools": tools,
                 }),
             ));
-        let report = if outcome == "completed" {
+        let mut report = if outcome == "completed" {
             take_report(&handle.progress, agent)
         } else {
             None
         };
+        if handle.progress.manual {
+            let events = agent.session().events();
+            let run = &events[handle.progress.run_start.min(events.len())..];
+            let lead_requested = handle.progress.lead_requested.load(Ordering::SeqCst);
+            if report.is_none() && outcome == "completed" {
+                let files = merge_files(Vec::new(), presented_files_in(run));
+                let title = self
+                    .classes
+                    .get_task(task_id)
+                    .map(|task| task.title)
+                    .unwrap_or_default();
+                if lead_requested {
+                    let reply = last_reply(run).unwrap_or_else(|| "Task completed.".into());
+                    report = Some(WorkerReport {
+                        title,
+                        summary: reply,
+                        files,
+                        citations: crate::history::harvest_citations(run),
+                        workspace_changes: xgrass_harness::workspace_changes::merge_session_events(
+                            run,
+                        ),
+                    });
+                } else if !files.is_empty() {
+                    let delivery_id = format!("delivery-{}", uuid::Uuid::new_v4().simple());
+                    self.record_artifacts(task_id, &handle.session_id, &delivery_id, title, &files);
+                }
+            }
+            if report.is_none() && !lead_requested {
+                // The reply already reached the user in the task chat.
+                self.release_child(
+                    &handle,
+                    task_id,
+                    json!({ "taskId": task_id, "status": task_status, "reason": outcome }),
+                );
+                return;
+            }
+        }
         // Publish a report as an assistant reply on the lead transcript. The
         // completion card carries the task info, status and worker summary; the
         // summary markdown is no longer glued onto any existing live row.
@@ -1364,7 +1538,7 @@ impl SubAgentRuntime {
         let citations = report
             .as_ref()
             .map(|report| report.citations.clone())
-            .filter(|citations| !citations.is_empty())
+            .filter(|citations| !citations.is_empty() || handle.progress.manual)
             .unwrap_or_else(|| {
                 crate::history::harvest_citations_for_last_summary(agent.session().events())
             });
@@ -1372,6 +1546,9 @@ impl SubAgentRuntime {
             .as_ref()
             .and_then(|report| report.workspace_changes.clone())
             .or_else(|| {
+                if handle.progress.manual {
+                    return None;
+                }
                 xgrass_harness::workspace_changes::merge_session_events(agent.session().events())
             });
         let workspace_changes = merged_changes
@@ -1396,34 +1573,13 @@ impl SubAgentRuntime {
         // deliverable list once, before publishing the report. Failures are
         // diagnostics only and never swallow the report or completion card.
         if let Some(report) = &report {
-            if let Some(store) = self.env.apps.artifact_store() {
-                let workspace = PathBuf::from(&self.cwd);
-                let task_dir = task_workspace_dir(&workspace, task_id);
-                let task_source = self
-                    .classes
-                    .get_task(task_id)
-                    .map(|task| task.task)
-                    .unwrap_or_default();
-                let meta = crate::artifacts::ArtifactDeliveryMeta {
-                    title: report.title.clone(),
-                    source: task_source,
-                    delivered_at: None,
-                };
-                let (_, diagnostics) = store.record_delivery_with_meta(
-                    &workspace,
-                    &task_dir,
-                    task_id,
-                    &handle.session_id,
-                    &delivery_id,
-                    &report.files,
-                    &meta,
-                );
-                for diagnostic in diagnostics {
-                    warn!("task {task_id} artifact index: {diagnostic}");
-                }
-            } else if let Some(error) = self.env.apps.artifact_error() {
-                warn!("task {task_id} artifact index unavailable: {error}");
-            }
+            self.record_artifacts(
+                task_id,
+                &handle.session_id,
+                &delivery_id,
+                report.title.clone(),
+                &report.files,
+            );
         }
         let _ = self.env.events.send(ChatEvent::SubagentReport {
             summary: summary.clone(),
@@ -1463,7 +1619,6 @@ impl SubAgentRuntime {
                 .expect("awaited tasks lock")
                 .remove(&task_id);
         }
-        let _ = self.main_pool_tx.send(());
         let finished = report
             .map(|report| {
                 json!({
@@ -1483,6 +1638,50 @@ impl SubAgentRuntime {
                     "reason": outcome,
                 })
             });
+        self.release_child(&handle, task_id, finished);
+    }
+
+    fn record_artifacts(
+        &self,
+        task_id: i64,
+        session_id: &str,
+        delivery_id: &str,
+        title: String,
+        files: &[Value],
+    ) {
+        if let Some(store) = self.env.apps.artifact_store() {
+            let workspace = PathBuf::from(&self.cwd);
+            let task_dir = task_workspace_dir(&workspace, task_id);
+            let task_source = self
+                .classes
+                .get_task(task_id)
+                .map(|task| task.task)
+                .unwrap_or_default();
+            let meta = crate::artifacts::ArtifactDeliveryMeta {
+                title,
+                source: task_source,
+                delivered_at: None,
+            };
+            let (_, diagnostics) = store.record_delivery_with_meta(
+                &workspace,
+                &task_dir,
+                task_id,
+                session_id,
+                delivery_id,
+                files,
+                &meta,
+            );
+            for diagnostic in diagnostics {
+                warn!("task {task_id} artifact index: {diagnostic}");
+            }
+        } else if let Some(error) = self.env.apps.artifact_error() {
+            warn!("task {task_id} artifact index unavailable: {error}");
+        }
+    }
+
+    fn release_child(&self, handle: &LiveHandle, task_id: i64, finished: Value) {
+        // An empty pool starts no lead turn; this only flushes the pending log.
+        let _ = self.main_pool_tx.send(());
         {
             let mut reports = self.finished.lock().expect("finished tasks lock");
             reports.insert(task_id, finished);
@@ -1574,11 +1773,20 @@ impl SubagentBackend for SubAgentRuntime {
     async fn send(&self, sub_agent_id: i64, message: &str, mode: &str) -> Result<Value, String> {
         // The lead's send_subagent tool stays text-only; the UI task popup
         // delivers a full built user Message through `deliver`.
-        self.send_message(sub_agent_id, Message::user(message), mode)
-            .await
+        let message = self.lead_message(sub_agent_id, message);
+        self.send_message(sub_agent_id, message, mode).await
     }
 
     async fn interrupt(&self, sub_agent_id: i64) -> Result<Value, String> {
+        // The lead waits for the outcome of a wrap-up it asked for.
+        if let Some(handle) = self
+            .live
+            .lock()
+            .expect("live agents lock")
+            .get(&sub_agent_id)
+        {
+            handle.progress.lead_requested.store(true, Ordering::SeqCst);
+        }
         self.interrupt_with(sub_agent_id, false).await
     }
 
@@ -1815,6 +2023,9 @@ impl SubAgentRuntime {
         {
             let mut inbox = handle.external.lock().expect("child external lock");
             for message in messages {
+                if is_lead_request(&message) {
+                    handle.progress.lead_requested.store(true, Ordering::SeqCst);
+                }
                 let view = message_display_parts(&message);
                 inbox.push((message, SendMode::NextTurn));
                 views.push(view);
@@ -1882,6 +2093,9 @@ impl SubAgentRuntime {
         // SQLite status may already have moved off `working` (for example
         // `sleeping` while the worker waits on a question) even though the
         // loop is still thinking, so presence of the handle is what matters.
+        if is_lead_request(&message) {
+            handle.progress.lead_requested.store(true, Ordering::SeqCst);
+        }
         handle
             .external
             .lock()
@@ -1913,6 +2127,202 @@ impl SubAgentRuntime {
         if let Ok(card) = self.task_card_for(task_id) {
             value["taskCard"] = card.clone();
             value["taskCards"] = json!([card]);
+        }
+        Ok(value)
+    }
+
+    /// A message from the lead. On an instance holding a manual task it is
+    /// marked so that run reports back even without `summary`.
+    fn lead_message(&self, sub_agent_id: i64, text: &str) -> Message {
+        let mut message = Message::user(text);
+        if self.classes.has_manual_task(sub_agent_id).unwrap_or(false) {
+            if let Message::User { source, .. } = &mut message {
+                source.extra.insert(LEAD_REQUEST_FIELD.into(), json!(true));
+            }
+        }
+        message
+    }
+
+    /// Wait briefly for a settling loop to release its slot. Clients flush
+    /// queued messages as soon as they see `subagent-settled`.
+    async fn wait_for_release(&self, task: &TaskRecord) {
+        let settling = || {
+            self.live
+                .lock()
+                .expect("live agents lock")
+                .get(&task.sub_agent_id)
+                .is_some_and(|handle| {
+                    handle.progress.manual && handle.task_id.load(Ordering::SeqCst) == task.id
+                })
+        };
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while settling() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Delivery from the task composer. The first message to a draft starts
+    /// its worker; everything else follows [`Self::deliver`] /
+    /// [`Self::deliver_messages`], reopening a completed task in place.
+    pub(crate) async fn deliver_user(
+        self: &Arc<Self>,
+        task_id: i64,
+        messages: Vec<Message>,
+        seeds: &[DraftSeed],
+        mode: &str,
+        batch: bool,
+    ) -> Result<Value, String> {
+        if messages.is_empty() {
+            return Err("message is empty".into());
+        }
+        let task = {
+            let _guard = draft_start_guard();
+            let task = self.classes.get_task(task_id)?;
+            if task.is_draft() {
+                return self.start_draft(task, messages, seeds, mode, batch);
+            }
+            task
+        };
+        let resume_completed = task.status == "completed";
+        if resume_completed {
+            self.wait_for_release(&task).await;
+        }
+        if batch {
+            return self
+                .deliver_messages(
+                    task.sub_agent_id,
+                    Some(task_id),
+                    messages,
+                    mode,
+                    resume_completed,
+                )
+                .await;
+        }
+        let message = messages.into_iter().next().expect("non-empty messages");
+        self.deliver(
+            task.sub_agent_id,
+            Some(task_id),
+            message,
+            mode,
+            resume_completed,
+        )
+        .await
+    }
+
+    /// Start a draft's worker on the same task id. The caller's messages are
+    /// the opening turn, so attachments, mentions and the plan mark survive.
+    /// Like a user resume this starts at once. `summary` stays optional for
+    /// the life of the task. A failure leaves the draft untouched for a retry.
+    fn start_draft(
+        self: &Arc<Self>,
+        mut draft: TaskRecord,
+        messages: Vec<Message>,
+        seeds: &[DraftSeed],
+        mode: &str,
+        batch: bool,
+    ) -> Result<Value, String> {
+        let class = self.classes.get_class(draft.class_id)?;
+        let busy = self
+            .live
+            .lock()
+            .expect("live agents lock")
+            .contains_key(&draft.sub_agent_id);
+        draft.sub_agent_id = self.classes.draft_instance(&draft, busy)?;
+        let sub = self.classes.get_sub_agent(draft.sub_agent_id)?;
+        let model = self
+            .settings
+            .read()
+            .map_err(|_| "settings lock".to_string())?
+            .fallback_worker_model();
+        let (text, title) = started_fields(seeds, &draft.title);
+        ensure_task_workspace(Path::new(&self.cwd), draft.id)?;
+        let (session_id, session) = self.create_child_session()?;
+        let discard_session = || {
+            let log = xgrass_harness::session::log_path(
+                &self.session_store,
+                Some(&self.cwd),
+                &session_id,
+            );
+            if let Some(dir) = log.parent() {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        };
+        let claimed = self.classes.claim_draft_task(
+            draft.id,
+            &DraftClaim {
+                sub_agent_id: sub.id,
+                task: &text,
+                title: &title,
+                session_id: &session_id,
+                model: model
+                    .as_ref()
+                    .map(|entry| (entry.provider.as_str(), entry.model.as_str())),
+            },
+        );
+        match claimed {
+            Ok(true) => {}
+            other => {
+                drop(session);
+                discard_session();
+                other?;
+                return Err(format!(
+                    "task {} changed while it was starting; retry",
+                    draft.id
+                ));
+            }
+        }
+        let task = TaskRecord {
+            task: text.trim().to_string(),
+            title: title.trim().to_string(),
+            status: "running".into(),
+            session_id: Some(session_id.clone()),
+            provider: model
+                .as_ref()
+                .map(|entry| entry.provider.trim().to_string()),
+            model: model.as_ref().map(|entry| entry.model.trim().to_string()),
+            ..draft.clone()
+        };
+        let texts: Vec<String> = messages
+            .iter()
+            .map(|message| message_display_parts(message).0)
+            .collect();
+        let initial = messages
+            .into_iter()
+            .map(|message| (message, SendMode::NextTurn))
+            .collect();
+        if let Err(error) = self.start_child_with(
+            task.clone(),
+            sub.clone(),
+            class.clone(),
+            session,
+            initial,
+            None,
+            true,
+        ) {
+            if let Err(restore) = self.classes.restore_draft_task(&draft, &session_id) {
+                warn!("{restore}");
+            }
+            let _ = self.classes.set_sub_agent_status(sub.id, "sleeping");
+            discard_session();
+            return Err(format!("start task {}: {error}", draft.id));
+        }
+        // The worker is live; a failed re-read must not look like a failed send.
+        let task = self.classes.get_task(task.id).unwrap_or(task);
+        let card = self.task_card(&task, &sub, &class);
+        let mut value = json!({
+            "subAgentId": sub.id,
+            "delivered": true,
+            "started": true,
+            "resumed": false,
+            "mode": mode,
+            "taskId": task.id,
+            "status": task.status,
+            "message": texts.last().cloned().unwrap_or_default(),
+            "taskCard": card.clone(),
+            "taskCards": [card],
+        });
+        if batch {
+            value["messages"] = json!(texts);
         }
         Ok(value)
     }
@@ -1970,6 +2380,8 @@ impl SubAgentRuntime {
         if resume_completed && task_id.is_none() {
             return Err("resume_completed requires task_id".into());
         }
+        // Wait out a draft start in flight so its worker is already live.
+        drop(draft_start_guard());
         let live_task = self
             .live
             .lock()
@@ -2045,6 +2457,10 @@ impl SubAgentRuntime {
         resume_completed: bool,
     ) -> Result<Value, String> {
         match task.status.as_str() {
+            TASK_STATUS_DRAFT => Err(format!(
+                "task {} is a blank draft that only the user's first message can start; dispatch a new task instead",
+                task.id
+            )),
             "completed" => {
                 if !resume_completed {
                     return Err(format!(
@@ -2379,7 +2795,11 @@ impl SubAgentRuntime {
             .push((
                 agent_message(
                     "lead",
-                    "The user asked to stop the current task. Do not start any new steps; wrap up now: call `summary` to explain that the task was interrupted by the user and what was already completed. If there is a reusable class improvement, call `promote` as well.",
+                    if handle.progress.manual {
+                        "The user asked to stop the current task. Do not start any new steps; wrap up now and explain in your reply that the task was interrupted by the user and what was already completed."
+                    } else {
+                        "The user asked to stop the current task. Do not start any new steps; wrap up now: call `summary` to explain that the task was interrupted by the user and what was already completed. If there is a reusable class improvement, call `promote` as well."
+                    },
                 ),
                 SendMode::NextStep,
             ));
@@ -2488,6 +2908,10 @@ struct WorkerTaskTools {
 
 #[async_trait]
 impl SummaryBackend for WorkerTaskTools {
+    fn optional(&self) -> bool {
+        self.progress.manual
+    }
+
     async fn record_summary(
         &self,
         title: &str,
@@ -2503,7 +2927,15 @@ impl SummaryBackend for WorkerTaskTools {
             Some(&self.cwd),
             &self.session_id,
         )
-        .map(|(_header, events)| crate::history::harvest_citations_since_last_summary(&events))
+        .map(|(_header, events)| {
+            if self.progress.manual {
+                // Earlier turns of a manual task end without `summary`.
+                let start = self.progress.run_start.min(events.len());
+                crate::history::harvest_citations(&events[start..])
+            } else {
+                crate::history::harvest_citations_since_last_summary(&events)
+            }
+        })
         .unwrap_or_default();
         *self.progress.report.lock().expect("worker report lock") = Some(WorkerReport {
             title: title.to_string(),
@@ -2536,6 +2968,10 @@ impl SummaryBackend for WorkerTaskTools {
 
 #[async_trait]
 impl PromoteBackend for WorkerTaskTools {
+    fn summary_optional(&self) -> bool {
+        self.progress.manual
+    }
+
     async fn promote(&self, args: Value) -> Result<Value, String> {
         let no_change = args
             .get("no_change")
@@ -2551,7 +2987,11 @@ impl PromoteBackend for WorkerTaskTools {
         let mut patch = ClassPatch::default();
         let mut changed: Vec<&str> = Vec::new();
         if let Some(prompt) = args.get("system_prompt").and_then(Value::as_str) {
-            patch.system_prompt = Some(prompt.to_string());
+            patch.system_prompt = Some(if self.progress.manual {
+                crate::worker_prompt::restore_class_prompt(prompt, &current.system_prompt)
+            } else {
+                prompt.to_string()
+            });
             changed.push("system_prompt");
         }
         let mcp_patch = string_list(args.get("mcp"));
@@ -3152,10 +3592,29 @@ async fn wait_for_task_ids(ids: &[i64], finished: &Mutex<HashMap<i64, Value>>, n
 /// Take the recorded summary and merge the child's `present` deliverables.
 fn take_report(progress: &RunProgress, agent: &AgentLoop) -> Option<WorkerReport> {
     let mut report = progress.report.lock().expect("worker report lock").take()?;
-    report.files = merge_files(report.files, child_presented_files(agent));
-    report.workspace_changes =
-        xgrass_harness::workspace_changes::merge_session_events(agent.session().events());
+    let events = agent.session().events();
+    // A manual task is a running conversation: report only this run's output.
+    let events = if progress.manual {
+        &events[progress.run_start.min(events.len())..]
+    } else {
+        events
+    };
+    report.files = merge_files(report.files, presented_files_in(events));
+    report.workspace_changes = xgrass_harness::workspace_changes::merge_session_events(events);
     Some(report)
+}
+
+/// Text of the newest assistant reply in `events`.
+pub(crate) fn last_reply(events: &[xgrass_harness::session::SessionEvent]) -> Option<String> {
+    events
+        .iter()
+        .rev()
+        .filter(|event| event.kind == "assistant/message")
+        .filter_map(|event| {
+            serde_json::from_value::<Message>(event.data.get("message")?.clone()).ok()
+        })
+        .map(|message| message.text("\n").trim().to_string())
+        .find(|text| !text.is_empty())
 }
 
 /// Deduplicate presented files by equivalent path; a later description wins.
@@ -3164,10 +3623,10 @@ fn merge_files(mut base: Vec<Value>, extra: Vec<Value>) -> Vec<Value> {
     base
 }
 
-/// Files declared by the child's `present` calls, in call order.
-fn child_presented_files(agent: &AgentLoop) -> Vec<Value> {
+/// Files declared by `present` calls in `events`, in call order.
+fn presented_files_in(events: &[xgrass_harness::session::SessionEvent]) -> Vec<Value> {
     let mut calls = HashSet::new();
-    for event in agent.session().events() {
+    for event in events {
         if event.kind != "assistant/message" {
             continue;
         }
@@ -3188,7 +3647,7 @@ fn child_presented_files(agent: &AgentLoop) -> Vec<Value> {
         }
     }
     let mut files = Vec::new();
-    for event in agent.session().events() {
+    for event in events {
         if event.kind != "tool/result" {
             continue;
         }
@@ -3459,6 +3918,11 @@ mod tests {
         // `promote` is optional and never blocks completion.
         progress.promote_called.store(true, Ordering::SeqCst);
         assert!(completion_gate(&progress));
+        let manual = RunProgress {
+            manual: true,
+            ..RunProgress::default()
+        };
+        assert!(completion_gate(&manual));
     }
 
     #[test]
@@ -4587,6 +5051,7 @@ impl Orchestrator {
             .latest_task_for_sub_agent(sub.id)
             .ok()
             .flatten()
+            .filter(|task| !task.is_draft())
             .map(|task| {
                 json!({
                     "id": task.id,
@@ -4684,10 +5149,21 @@ impl OrchestratorBackend for Orchestrator {
     }
 
     async fn list_agents(&self) -> Result<Value, String> {
+        // Instances reserved for a user's blank draft are not free workers.
+        let reserved: HashSet<i64> = self
+            .classes
+            .list_tasks(TaskFilter {
+                status: Some(TASK_STATUS_DRAFT.into()),
+                ..TaskFilter::default()
+            })?
+            .into_iter()
+            .map(|task| task.sub_agent_id)
+            .collect();
         let agents = self
             .classes
             .list_sub_agents()?
             .iter()
+            .filter(|sub| !reserved.contains(&sub.id))
             .map(|sub| self.agent_view(sub))
             .collect::<Vec<_>>();
         Ok(json!({ "subAgents": agents }))
@@ -4726,7 +5202,11 @@ impl OrchestratorBackend for Orchestrator {
             sub_agent_id: Some(id),
             ..TaskFilter::default()
         })? {
-            if !matches!(task.status.as_str(), "completed" | "failed") {
+            // A draft survives and moves to a fresh instance when started.
+            if !matches!(
+                task.status.as_str(),
+                "completed" | "failed" | TASK_STATUS_DRAFT
+            ) {
                 let _ = self.classes.set_task_status(task.id, "failed");
             }
         }
@@ -4747,14 +5227,9 @@ impl OrchestratorBackend for Orchestrator {
         mode: &str,
         resume_completed: bool,
     ) -> Result<Value, String> {
+        let message = self.runtime.lead_message(sub_agent_id, message);
         self.runtime
-            .deliver(
-                sub_agent_id,
-                task_id,
-                Message::user(message),
-                mode,
-                resume_completed,
-            )
+            .deliver(sub_agent_id, task_id, message, mode, resume_completed)
             .await
     }
 

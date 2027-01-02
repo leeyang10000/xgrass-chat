@@ -1,11 +1,15 @@
 import AVFoundation
 import Combine
 import Foundation
+import UIKit
 
 /// Plays WAV clips returned by host `/api/tts`. Synthesis always runs on the node.
 @MainActor
 final class TtsPlayer: NSObject, AVAudioPlayerDelegate, ObservableObject {
-    static let shared = TtsPlayer()
+    static let shared = TtsPlayer(
+        center: .default,
+        inBackground: { UIApplication.shared.applicationState == .background }
+    )
 
     @Published private(set) var activeKey: String?
     @Published private(set) var busy = false
@@ -16,6 +20,36 @@ final class TtsPlayer: NSObject, AVAudioPlayerDelegate, ObservableObject {
     private var runTask: Task<Void, Never>?
     private var nextFetch: Task<JSONValue?, Error>?
     private var hostApi: HarnessAPI?
+    private let inBackground: @MainActor () -> Bool
+
+    init(center: NotificationCenter, inBackground: @escaping @MainActor () -> Bool) {
+        self.inBackground = inBackground
+        super.init()
+        // iOS suspends app audio in the background (screen lock included) and
+        // never reports the clip as finished, so end playback there.
+        observe(center, UIApplication.didEnterBackgroundNotification) { _ in true }
+        observe(center, AVAudioSession.mediaServicesWereResetNotification) { _ in true }
+        observe(center, AVAudioSession.interruptionNotification) { note in
+            let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+            return raw.flatMap(AVAudioSession.InterruptionType.init(rawValue:)) == .began
+        }
+    }
+
+    private func observe(
+        _ center: NotificationCenter,
+        _ name: Notification.Name,
+        when matches: @escaping @Sendable (Notification) -> Bool
+    ) {
+        center.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+            guard matches(note) else { return }
+            MainActor.assumeIsolated { self?.interrupt() }
+        }
+    }
+
+    private func interrupt() {
+        guard activeKey != nil else { return }
+        stop()
+    }
 
     /// True while a text-speak stream owns the player (ignore `tts-play` clip events).
     var ownsSpeakPlayback: Bool {
@@ -60,7 +94,7 @@ final class TtsPlayer: NSObject, AVAudioPlayerDelegate, ObservableObject {
 
     func speak(text: String, api: HarnessAPI, catalogId: String = VoiceCatalog.off, key: String? = nil) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard !trimmed.isEmpty, !inBackground() else { return }
         let token = generation + 1
         generation = token
         nextFetch?.cancel()
@@ -76,7 +110,7 @@ final class TtsPlayer: NSObject, AVAudioPlayerDelegate, ObservableObject {
 
     func playClip(id: String, api: HarnessAPI) {
         let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard !trimmed.isEmpty, !inBackground() else { return }
         if ownsSpeakPlayback { return }
         let token = generation + 1
         generation = token
@@ -160,7 +194,7 @@ final class TtsPlayer: NSObject, AVAudioPlayerDelegate, ObservableObject {
                 MediaPlaybackSession.deactivateAfterCurrentFrame()
             }
         } catch is CancellationError {
-            return
+            if token == generation { stop() }
         } catch {
             guard token == generation else { return }
             let reason = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
@@ -207,10 +241,15 @@ final class TtsPlayer: NSObject, AVAudioPlayerDelegate, ObservableObject {
 
     nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
         Task { @MainActor in
-            if self.player === player {
-                self.player = nil
-            }
+            guard self.player === player else { return }
+            self.player = nil
             self.finishPlayWait()
+        }
+    }
+
+    nonisolated func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: Error?) {
+        Task { @MainActor in
+            if self.player === player { self.interrupt() }
         }
     }
 }

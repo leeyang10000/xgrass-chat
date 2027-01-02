@@ -284,6 +284,11 @@ fn build_source(
                 .unwrap_or_default();
         }
     }
+    if summary.trim().is_empty() && classes.is_manual_task(task_id)? {
+        // `summary` is optional for a task the user created by hand.
+        title = task.title.clone();
+        summary = crate::subagent_backend::last_reply(&events).unwrap_or_default();
+    }
     if summary.trim().is_empty() {
         return Err(format!(
             "related task {task_id} has no recorded summary; cannot build a silent handoff"

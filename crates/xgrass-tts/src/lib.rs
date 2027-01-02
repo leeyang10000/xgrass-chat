@@ -14,3 +14,6 @@ pub use engine::{
 };
 pub use mix::{Mix, Place};
 pub use wav::encode_pcm16_wav;
+
+/// Silence inserted between sentences by every engine.
+const SENTENCE_GAP_SECS: f32 = 0.18;

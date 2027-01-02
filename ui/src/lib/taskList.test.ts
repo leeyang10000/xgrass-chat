@@ -4,7 +4,10 @@ import {
   DEFAULT_TASK_SIDEBAR_WIDTH,
   MAX_TASK_SIDEBAR_WIDTH,
   MIN_TASK_SIDEBAR_WIDTH,
+  applyTaskListEvent,
   clampTaskSidebarWidth,
+  parseNewTaskPayload,
+  refreshStartedTaskCard,
   detectTaskSidebarOpen,
   filterTaskCards,
   taskSidebarDragMax,
@@ -297,4 +300,90 @@ test("task sidebar stays closed until the user opens it", () => {
       });
     }
   }
+});
+
+const draftRecord = {
+  taskId: 17,
+  sessionId: null,
+  subAgentId: 3,
+  subAgentName: "task",
+  classId: 1,
+  className: "worker",
+  task: "",
+  title: "新任务",
+  status: "draft",
+  createdAt: "2027-01-03T00:00:00Z",
+};
+
+function draftCard(overrides: Record<string, unknown> = {}) {
+  return parseTaskListPayload({ tasks: [{ ...draftRecord, ...overrides }] }).tasks[0];
+}
+
+test("task list keeps drafts with empty text and no session", () => {
+  const page = parseTaskListPayload({
+    tasks: [
+      draftRecord,
+      { taskId: 16, sessionId: null, subAgentId: null, subAgentName: null, task: null, status: "draft" },
+      { task: "no id" },
+    ],
+  });
+  assert.deepEqual(page.tasks.map((task) => task.taskId), [17, 16]);
+  assert.equal(page.tasks[0].task, "");
+  assert.equal(page.tasks[0].sessionId, null);
+  assert.equal(page.tasks[0].status, "draft");
+  assert.equal(page.tasks[1].subAgentId, 0);
+  assert.equal(page.tasks[1].subAgentName, "");
+  assert.equal(page.tasks[1].task, "");
+  assert.equal(
+    filterTaskCards(page.tasks, "未开始", () => "未开始").length,
+    2,
+  );
+});
+
+test("new task responses parse and failures throw", () => {
+  const created = parseNewTaskPayload({ ok: true, taskId: 17, reused: true, task: draftRecord });
+  assert.equal(created.taskId, 17);
+  assert.equal(created.reused, true);
+  assert.equal(created.task.title, "新任务");
+  const bare = parseNewTaskPayload({ ok: true, taskId: 5 }, "New task");
+  assert.equal(bare.reused, false);
+  assert.equal(bare.task.status, "draft");
+  assert.equal(bare.task.title, "New task");
+  assert.throws(() => parseNewTaskPayload({ ok: false, error: "no class" }), /no class/);
+  for (const raw of [null, [], {}, { ok: true }, { ok: true, taskId: "x" }, { taskId: 3 }]) {
+    assert.throws(() => parseNewTaskPayload(raw), String(JSON.stringify(raw)));
+  }
+});
+
+test("reusing a draft merges one row and never revives a started task", () => {
+  const once = mergeTaskCards([draftCard({ taskId: 9, status: "completed" })], [draftCard()]);
+  const twice = mergeTaskCards(once, [draftCard()]);
+  assert.deepEqual(twice.map((task) => task.taskId), [17, 9]);
+  const started = draftCard({ status: "running", task: "go", title: "go" });
+  assert.equal(mergeTaskCards([started], [draftCard()])[0].status, "running");
+  assert.equal(mergeTaskCards([draftCard()], [started])[0].title, "go");
+});
+
+test("live events move a draft row to working but ignore mode switches", () => {
+  const rows = [draftCard()];
+  assert.equal(applyTaskListEvent(rows, 17, "mode", { status: "working" }), rows);
+  const live = applyTaskListEvent(rows, 17, "turn-start", { status: "working" });
+  assert.equal(live[0].status, "working");
+  assert.equal(applyTaskListEvent(live, 17, "mode", { status: "draft" })[0].status, "working");
+  assert.equal(applyTaskListEvent(live, 17, "turn-end", { status: "sleeping" })[0].status, "sleeping");
+});
+
+test("refreshing a started draft adopts its title and keeps live status", () => {
+  const fresh = draftCard({ status: "running", task: "写周报\n附数据", title: "写周报", sessionId: "s1" });
+  const rows = [draftCard()];
+  assert.equal(refreshStartedTaskCard(rows, draftCard()), rows);
+  const [row] = refreshStartedTaskCard(rows, fresh);
+  assert.equal(row.title, "写周报");
+  assert.equal(row.task, "写周报\n附数据");
+  assert.equal(row.sessionId, "s1");
+  assert.equal(row.status, "running");
+  const settled = refreshStartedTaskCard([draftCard({ status: "completed" })], fresh);
+  assert.equal(settled[0].status, "completed");
+  assert.equal(settled[0].title, "写周报");
+  assert.equal(refreshStartedTaskCard([], fresh)[0].taskId, 17);
 });

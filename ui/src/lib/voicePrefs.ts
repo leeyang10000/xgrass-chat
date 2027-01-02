@@ -1,21 +1,26 @@
 import {
   normalizeAsrCatalogId,
   normalizeTtsCatalogId,
-  setVoiceCatalogPrefs,
+  resolveAsrCatalogId,
+  resolveTtsCatalogId,
   VOICE_OFF,
 } from "./voiceCatalog.ts";
 
 export const VOICE_PREFS_KEY = "xgrass.voicePrefs";
 
 export type VoicePrefs = {
-  autoTtsModel: string;
-  autoAsrModel: string;
+  autoTts: boolean;
+  ttsModel: string;
+  autoAsr: boolean;
+  asrModel: string;
   autoAsrSend: boolean;
 };
 
 export const DEFAULT_VOICE_PREFS: VoicePrefs = {
-  autoTtsModel: VOICE_OFF,
-  autoAsrModel: VOICE_OFF,
+  autoTts: false,
+  ttsModel: resolveTtsCatalogId(undefined),
+  autoAsr: false,
+  asrModel: resolveAsrCatalogId(undefined),
   autoAsrSend: false,
 };
 
@@ -28,14 +33,14 @@ function emit() {
 
 export function normalizeVoicePrefs(value: unknown): VoicePrefs {
   const raw = value && typeof value === "object" ? (value as Record<string, unknown>) : {};
-  const legacyTts = raw.autoTts === true ? "mili-tts" : VOICE_OFF;
+  // Older builds stored one id per engine, where "off" disabled auto mode.
+  const legacyTts = normalizeTtsCatalogId(typeof raw.autoTtsModel === "string" ? raw.autoTtsModel : undefined);
+  const legacyAsr = normalizeAsrCatalogId(typeof raw.autoAsrModel === "string" ? raw.autoAsrModel : undefined);
   return {
-    autoTtsModel: normalizeTtsCatalogId(
-      typeof raw.autoTtsModel === "string" ? raw.autoTtsModel : legacyTts,
-    ),
-    autoAsrModel: normalizeAsrCatalogId(
-      typeof raw.autoAsrModel === "string" ? raw.autoAsrModel : undefined,
-    ),
+    autoTts: typeof raw.autoTts === "boolean" ? raw.autoTts : legacyTts !== VOICE_OFF,
+    ttsModel: resolveTtsCatalogId(raw.ttsModel ?? legacyTts),
+    autoAsr: typeof raw.autoAsr === "boolean" ? raw.autoAsr : legacyAsr !== VOICE_OFF,
+    asrModel: resolveAsrCatalogId(raw.asrModel ?? legacyAsr),
     autoAsrSend: raw.autoAsrSend === true,
   };
 }
@@ -51,10 +56,7 @@ function readStored(): VoicePrefs {
 }
 
 export function loadVoicePrefs(): VoicePrefs {
-  if (!cached) {
-    cached = readStored();
-    setVoiceCatalogPrefs({ tts: cached.autoTtsModel, asr: cached.autoAsrModel });
-  }
+  if (!cached) cached = readStored();
   return cached;
 }
 
@@ -65,13 +67,20 @@ export function saveVoicePrefs(prefs: VoicePrefs): VoicePrefs {
   } catch {
     /* quota / private mode */
   }
-  setVoiceCatalogPrefs({ tts: cached.autoTtsModel, asr: cached.autoAsrModel });
   emit();
   return cached;
 }
 
 export function voicePrefsAutoTts(prefs: VoicePrefs = loadVoicePrefs()): boolean {
-  return prefs.autoTtsModel !== VOICE_OFF;
+  return prefs.autoTts;
+}
+
+/** Engines to start after a settings change: newly enabled, or switched while enabled. */
+export function voiceModelsToStart(prev: VoicePrefs, next: VoicePrefs): { tts: boolean; asr: boolean } {
+  return {
+    tts: next.autoTts && (!prev.autoTts || prev.ttsModel !== next.ttsModel),
+    asr: next.autoAsr && (!prev.autoAsr || prev.asrModel !== next.asrModel),
+  };
 }
 
 export function subscribeVoicePrefs(listener: () => void): () => void {

@@ -428,6 +428,23 @@ class ManagerTests(unittest.TestCase):
             self.assertEqual(ctx2.exception.code, "RESOURCE_BUSY")
             self.assertEqual(len(env.host.approval_calls), calls_before)
 
+            # Restart keeps the runtime, models and port.
+            op = env.manager.execute_action("engine_restart", {"instance_id": instance_id, "request_id": "restart-1"})
+            done = self.wait_op(env.manager, op["operation_id"])
+            self.assertEqual(done["status"], "completed", done)
+            self.assertEqual(done["result"]["previous_instance_id"], instance_id)
+            self.assertEqual(done["result"]["port"], ready["port"])
+            self.assertEqual(env.manager.engine_status({"instance_id": instance_id})["instance"]["status"], "stopped")
+            instance_id = done["result"]["instance_id"]
+            restarted = helpers.wait_until(
+                lambda: env.manager.engine_status({"instance_id": instance_id})["instance"]["status"] == "ready"
+                and env.manager.engine_status({"instance_id": instance_id})["instance"],
+                timeout=3,
+            )
+            self.assertTrue(restarted)
+            self.assertEqual(restarted["runtime_id"], runtime_id)
+            self.assertEqual(restarted["model_ids"], [model_id])
+
             # Stop the single instance by id.
             op = env.manager.execute_action("engine_stop", {"instance_id": instance_id, "request_id": "stop-1"})
             done = self.wait_op(env.manager, op["operation_id"])
@@ -989,6 +1006,36 @@ class ManagerTests(unittest.TestCase):
             self.assertEqual(done["status"], "completed", done)
             self.assertEqual(env.host.tts_voice, "linxi")
             self.assertEqual(env.manager.state()["tts_voices"]["mili-small"], "linxi")
+
+            # Restart reloads the same model on the same runtime with the chosen voice.
+            instance_id = done["result"]["instance_id"]
+            calls_before = len(env.host.approval_calls)
+            env.host.host_calls.clear()
+            op = env.manager.execute_action(
+                "engine_restart", {"instance_id": instance_id, "voice": "suqing", "request_id": "tts-restart"}
+            )
+            self.assertEqual(op["kind"], "engine_start")
+            self.assertEqual(op["resource_ids"]["model_ids"], ["mili-small"])
+            done = self.wait_op(env.manager, op["operation_id"])
+            self.assertEqual(done["status"], "completed", done)
+            self.assertEqual(len(env.host.approval_calls), calls_before)
+            self.assertEqual(
+                [c["capability"] for c in env.host.host_calls if c["method"] == "POST"],
+                ["tts.unload", "tts.voice", "tts.load"],
+            )
+            self.assertEqual(env.host.tts_voice, "suqing")
+            self.assertIn("mili-small", env.host.loaded_tts)
+            self.assertEqual(env.manager.engine_status({"instance_id": instance_id})["instance"]["status"], "stopped")
+            restarted = env.manager.engine_status({"instance_id": done["result"]["instance_id"]})["instance"]
+            self.assertEqual(restarted["status"], "ready")
+            self.assertEqual(restarted["runtime_id"], "host-mili-tts")
+            self.assertEqual(restarted["model_ids"], ["mili-small"])
+
+            # A stale instance id must not start a second copy.
+            op = env.manager.execute_action("engine_restart", {"instance_id": instance_id, "request_id": "tts-restart-stale"})
+            done = self.wait_op(env.manager, op["operation_id"])
+            self.assertEqual(done["status"], "failed", done)
+            self.assertEqual(done["error"]["code"], "RESOURCE_BUSY")
         finally:
             env.close()
 

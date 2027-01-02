@@ -821,7 +821,7 @@ fun LoadingChatState(topReserve: Dp = 0.dp, bottomReserve: Dp = 0.dp) {
 }
 
 @Composable
-fun EmptyChatState(topReserve: Dp = 0.dp, bottomReserve: Dp = 0.dp) {
+fun EmptyChatState(topReserve: Dp = 0.dp, bottomReserve: Dp = 0.dp, hint: String? = null) {
     val c = LocalXColors.current
     val en = LocalAppLocale.current == "en"
     BoxWithConstraints(Modifier.fillMaxSize().padding(top = topReserve, bottom = bottomReserve)) {
@@ -835,12 +835,16 @@ fun EmptyChatState(topReserve: Dp = 0.dp, bottomReserve: Dp = 0.dp) {
             verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterVertically),
         ) {
             BrandMark(40.dp)
-            Text(if (en) "Start a conversation" else "开始一段对话", style = XType.title16(chatFontScale()), color = c.text)
-            Text(
-                if (en) "For example: Explore the workspace / Summarize this week's progress / Check whether project tests pass"
-                else "例如：看看工作区里有什么 / 帮我整理本周进展 / 检查项目测试是否通过",
-                color = c.tertiary, style = MaterialTheme.typography.bodySmall, textAlign = TextAlign.Center,
-            )
+            if (hint != null) {
+                Text(hint, style = XType.body(chatFontScale()), color = c.secondary, textAlign = TextAlign.Center)
+            } else {
+                Text(if (en) "Start a conversation" else "开始一段对话", style = XType.title16(chatFontScale()), color = c.text)
+                Text(
+                    if (en) "For example: Explore the workspace / Summarize this week's progress / Check whether project tests pass"
+                    else "例如：看看工作区里有什么 / 帮我整理本周进展 / 检查项目测试是否通过",
+                    color = c.tertiary, style = MaterialTheme.typography.bodySmall, textAlign = TextAlign.Center,
+                )
+            }
         }
     }
 }

@@ -1,5 +1,6 @@
 package com.xgrass.chat.ui.tasks
 
+import com.xgrass.chat.data.TaskCard
 import com.xgrass.chat.data.TaskDetailResponse
 import com.xgrass.chat.data.TaskPreviewPayload
 import com.xgrass.chat.data.WorkerSummaryCard
@@ -9,9 +10,9 @@ import com.xgrass.chat.domain.ChatState
 import com.xgrass.chat.domain.UserEntry
 import com.xgrass.chat.domain.mergePresentedFiles
 
-internal fun taskHint(taskId: Int, chat: ChatState): TaskDetailResponse? {
+internal fun taskHint(taskId: Int, chat: ChatState, created: TaskCard? = null): TaskDetailResponse? {
     val assistants = chat.entries.asSequence().filterIsInstance<AssistantEntry>()
-    val card = chat.allTasks.firstOrNull { it.taskId == taskId }
+    val card = chat.allTasks.firstOrNull { it.taskId == taskId } ?: created?.takeIf { it.taskId == taskId }
     val report = assistants.flatMap { it.taskReports.asSequence() }.firstOrNull { it.taskId == taskId }
     if (card == null && report == null) return null
     return TaskDetailResponse(
@@ -30,19 +31,25 @@ internal fun taskHint(taskId: Int, chat: ChatState): TaskDetailResponse? {
             summaryTitle = null,
             summaryFiles = emptyList(),
             pendingQuestion = null,
+            title = card?.title ?: report?.shortTitle.orEmpty(),
         ),
         subAgentId = card?.subAgentId ?: 0,
     )
 }
 
 internal fun TaskDetailState.toChatState(transcript: List<ChatEntry>): ChatState {
-    val loadingTranscript = loading && payload == null || (!full && error == null && transcript.isEmpty())
+    // A draft has no transcript to wait for, so its composer opens right away.
+    val draftTask = isDraftTask
+    val loadingTranscript = loading && payload == null ||
+        (!draftTask && !full && error == null && transcript.isEmpty())
+    val busy = !draftTask && (live || status == "running" || status == "retrying")
     return ChatState(
         entries = transcript,
-        busy = live || status == "running" || status == "retrying",
-        streamStatus = if (live || status == "running" || status == "retrying") "open" else "idle",
+        busy = busy,
+        streamStatus = if (busy) "open" else "idle",
         streamGeneration = generation,
-        questions = listOfNotNull(pendingQuestion),
+        questions = if (draftTask) emptyList() else listOfNotNull(pendingQuestion),
+        submitting = sendingFirstMessage,
         todos = latestTodos,
         planModeActive = planModeActive,
         draft = draft,

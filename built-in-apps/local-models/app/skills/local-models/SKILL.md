@@ -129,6 +129,8 @@ All write tools return immediately after preflight with `operation_id` and
    them; stop/delete in the right order and re-read the lists to confirm. The
    Model Center ⋯ menu and details dialog can open the local files folder in
    the system file manager; that is a UI-only action and is not an MCP tool.
+   The Manage dialog offers Start, or Restart for a running model; restart is
+   also UI-only, so use `engine_stop` then `engine_start` over MCP.
 
 ## 4. Tool arguments and examples
 

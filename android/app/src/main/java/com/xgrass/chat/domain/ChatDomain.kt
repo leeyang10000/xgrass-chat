@@ -1031,15 +1031,40 @@ object ChatReducer {
             else -> rawStatus
         }
         val existing = state.allTasks.firstOrNull { it.taskId == taskId }
+        if (!settled) {
+            val modeOnly = agent.str("event") == "mode"
+            if (existing != null && isDraftTaskStatus(existing.status)) {
+                if (!startsDraftTask(agent)) return state
+                val text = agent.str("task").ifBlank { if (agent.str("event") == "message") agent.str("text") else "" }
+                return upsertTaskCard(state, existing.copy(
+                    status = status,
+                    task = text.ifBlank { existing.task },
+                    title = agent.str("title").ifBlank { taskFirstLine(text).ifEmpty { existing.title } },
+                    subAgentId = agent.int("subAgentId").takeIf { it > 0 } ?: existing.subAgentId,
+                    subAgentName = agent.str("name").ifBlank { existing.subAgentName },
+                    sessionId = agent.strOrNull("childId")?.takeIf { it.isNotBlank() } ?: existing.sessionId,
+                    capability = agent.strOrNull("capability") ?: existing.capability,
+                    capabilityApp = agent.strOrNull("capabilityApp") ?: existing.capabilityApp,
+                ))
+            }
+            // A mode change on a task without a worker session (a draft) is not activity.
+            if (existing == null && modeOnly && agent.str("childId").isBlank()) return state
+        }
+        val lateText = if (existing != null && existing.task.isBlank() && agent.str("event") == "message") {
+            agent.str("task").ifBlank { agent.str("text") }
+        } else ""
         val card = existing?.copy(
             status = status,
+            task = lateText.ifBlank { existing.task },
+            title = if (lateText.isBlank()) existing.title
+            else agent.str("title").ifBlank { taskFirstLine(lateText) },
             capability = agent.strOrNull("capability") ?: existing.capability,
             capabilityApp = agent.strOrNull("capabilityApp") ?: existing.capabilityApp,
         ) ?: TaskCard(
             taskId = taskId,
             subAgentId = agent.int("subAgentId"),
             subAgentName = agent.str("name", "子智能体"),
-            task = agent.str("task", "任务 #$taskId"),
+            task = if (isDraftTaskStatus(status)) agent.str("task") else agent.str("task", "任务 #$taskId"),
             title = agent.str("title"),
             status = status,
             capability = agent.strOrNull("capability"),

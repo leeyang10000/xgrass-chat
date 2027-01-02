@@ -342,6 +342,7 @@ struct ChatState: Equatable, Sendable {
             }
             for report in assistant.taskReports where report.taskId > 0 {
                 var card = tasks[report.taskId] ?? TaskCard(taskId: report.taskId)
+                if TaskDraft.isDraft(card.status) { card.title = report.shortTitle ?? "" }
                 if card.task.isEmpty { card.task = report.task.isEmpty ? report.title ?? "" : report.task }
                 if card.subAgentName.isEmpty { card.subAgentName = report.subAgentName }
                 card.status = report.status
@@ -359,6 +360,95 @@ struct ChatState: Equatable, Sendable {
             for card in a.taskCards where seen.insert(card.taskId).inserted { result.append(card) }
         }
         return result
+    }
+}
+
+// MARK: - Blank tasks
+
+/// Blank tasks created from the drawer stay in `draft` until their first
+/// message starts a worker. A draft is idle: not running, live, or terminal.
+enum TaskDraft {
+    static let status = "draft"
+
+    static func isDraft(_ value: String) -> Bool { value == status }
+
+    static func buttonLabel(locale: String) -> String { locale == "en" ? "New task" : "新建任务" }
+    static func placeholderTitle(locale: String) -> String { locale == "en" ? "New task" : "新任务" }
+    static func createFailed(locale: String) -> String { locale == "en" ? "Couldn't create task" : "新建任务失败" }
+    static func emptyHint(locale: String) -> String {
+        locale == "en" ? "Send a message to start this task" : "发送第一条消息开始这个任务"
+    }
+
+    static func taskId(of event: ChatEvent) -> Int? {
+        switch event.type {
+        case "subagent", "subagent-settled", "subagent-summary":
+            guard let agent = event.agent else { return nil }
+            return agent.has("taskId") ? agent.intOrNull("taskId") : agent.intOrNull("task_id")
+        case "subagent-report":
+            return event.taskId ?? event.taskReport?.taskId
+        default:
+            return nil
+        }
+    }
+
+    /// Status a live `subagent` event moves a draft to. Mode switches and
+    /// unrecognized idle events leave the draft untouched.
+    static func startedStatus(_ agent: JSONValue) -> String? {
+        switch agent.str("event") {
+        case "mode", "interrupted":
+            return nil
+        case "waiting-user":
+            return "waiting_user"
+        case "retry":
+            return "retrying"
+        case "message", "turn-start", "step-start", "text-delta", "reasoning-delta",
+             "tool-start", "tool-end", "question-answered", "question-unanswered":
+            return "running"
+        default:
+            switch agent.str("status") {
+            case "working", "running": return "running"
+            case "pending", "waiting_user", "retrying": return agent.str("status")
+            default: return nil
+            }
+        }
+    }
+
+    /// Task title carried by a `subagent` event, when the host sends one.
+    static func eventTitle(_ agent: JSONValue) -> String {
+        let nested = agent.obj("taskCard")?.str("title") ?? ""
+        let title = nested.isEmpty ? agent.str("title") : nested
+        return title.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func eventTask(_ agent: JSONValue) -> String {
+        let nested = agent.obj("taskCard")?.str("task") ?? ""
+        if !nested.isEmpty { return nested }
+        let task = agent.str("task")
+        if !task.isEmpty { return task }
+        return agent.str("event") == "message" ? agent.str("text") : ""
+    }
+
+    /// Stand-in title shown until the host's derived title arrives.
+    static func provisionalTitle(_ text: String) -> String {
+        let line = text.split(whereSeparator: \.isNewline)
+            .map { $0.split(whereSeparator: \.isWhitespace).joined(separator: " ") }
+            .first { !$0.isEmpty } ?? ""
+        guard line.count > 40 else { return line }
+        return String(line.prefix(40)).trimmingCharacters(in: .whitespaces) + "…"
+    }
+
+    /// Local view of a draft that has just been started.
+    static func started(_ card: TaskCard, status: String, text: String, title: String = "") -> TaskCard {
+        var next = card
+        next.status = status
+        if next.task.isEmpty { next.task = text }
+        if !title.isEmpty {
+            next.title = title
+        } else {
+            let provisional = provisionalTitle(next.task)
+            if !provisional.isEmpty { next.title = provisional }
+        }
+        return next
     }
 }
 
@@ -1000,6 +1090,22 @@ enum ChatReducer {
 
     private static func applySubagentEvent(_ state: ChatState, _ event: ChatEvent, settled: Bool) -> ChatState {
         guard let agent = event.agent, let taskId = taskIdOf(agent) else { return state }
+        let existing = state.allTasks.first { $0.taskId == taskId }
+        if !settled {
+            // A draft has no worker: keep it out of the transcript and ignore
+            // events (such as a plan-mode switch) that do not start it.
+            if let existing, TaskDraft.isDraft(existing.status) {
+                guard let started = TaskDraft.startedStatus(agent) else { return state }
+                var card = TaskDraft.started(existing, status: started, text: TaskDraft.eventTask(agent),
+                                             title: TaskDraft.eventTitle(agent))
+                if card.subAgentId <= 0 { card.subAgentId = agent.int("subAgentId") }
+                if card.sessionId == nil { card.sessionId = agent.strOrNull("childId") }
+                return upsertTaskCard(state, card, now: Int64(Date().timeIntervalSince1970 * 1000))
+            }
+            if TaskDraft.isDraft(agent.str("status")) && TaskDraft.startedStatus(agent) == nil { return state }
+            if existing == nil, agent.str("event") == "mode", agent.has("childId"),
+               agent.str("childId").isEmpty { return state }
+        }
         let status: String
         if settled {
             switch agent.str("stopReason") {
@@ -1012,13 +1118,17 @@ enum ChatReducer {
             status = "waiting_user"
         } else {
             let rawStatus = agent.str("status", "running")
-            status = rawStatus == "working" ? "running" : rawStatus
+            if TaskDraft.isDraft(rawStatus) {
+                status = TaskDraft.startedStatus(agent) ?? "running"
+            } else {
+                status = rawStatus == "working" ? "running" : rawStatus
+            }
         }
-        let existing = state.allTasks.first { $0.taskId == taskId }
         var card = existing ?? TaskCard(taskId: taskId, sessionId: nil,
                                         subAgentId: agent.int("subAgentId"),
                                         subAgentName: agent.str("name", "子智能体"),
-                                        task: agent.str("task", "任务 #\(taskId)"), status: status)
+                                        task: agent.str("task", "任务 #\(taskId)"),
+                                        title: settled ? "" : TaskDraft.eventTitle(agent), status: status)
         card.status = status
         card.capability = agent.strOrNull("capability") ?? card.capability
         card.capabilityApp = agent.strOrNull("capabilityApp") ?? card.capabilityApp

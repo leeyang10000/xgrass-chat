@@ -132,7 +132,7 @@ fun TaskDetailScreen(
             .imePadding(),
     ) {
         if (payload == null) {
-            TaskDetailHeader(taskId = taskId, en = en, status = status, subAgentId = state.subAgentId, onBack = onBack, onInterrupt = controller::interruptSubAgent)
+            TaskDetailHeader(taskId = taskId, payload = payload, en = en, status = status, subAgentId = state.subAgentId, onBack = onBack, onInterrupt = controller::interruptSubAgent)
             DividerLine()
             Column(
                 Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(24.dp),
@@ -170,7 +170,7 @@ fun TaskDetailScreen(
                     .onSizeChanged { headerOverlayHeightPx = it.height }
                     .chatSurface(ChatSurface.Header),
             ) {
-                TaskDetailHeader(taskId = taskId, en = en, status = status, subAgentId = state.subAgentId, onBack = onBack, onInterrupt = controller::interruptSubAgent)
+                TaskDetailHeader(taskId = taskId, payload = payload, en = en, status = status, subAgentId = state.subAgentId, onBack = onBack, onInterrupt = controller::interruptSubAgent)
             }
         }
     }
@@ -241,7 +241,11 @@ private fun TaskChatPane(
         Box(Modifier.weight(1f).fillMaxWidth()) {
             when {
                 chat.awaitingSessionData -> LoadingChatState(topReserve = headerOverlayDp, bottomReserve = reserve)
-                chat.entries.isEmpty() -> EmptyChatState(topReserve = headerOverlayDp, bottomReserve = reserve)
+                chat.entries.isEmpty() -> EmptyChatState(
+                    topReserve = headerOverlayDp,
+                    bottomReserve = reserve,
+                    hint = if (state.isDraftTask) draftTaskHint(en) else null,
+                )
                 else -> {
                     ChatTimeline(
                         entries = chat.entries,
@@ -361,6 +365,7 @@ private fun TaskChatPane(
 @Composable
 private fun TaskDetailHeader(
     taskId: Int,
+    payload: TaskPreviewPayload?,
     en: Boolean,
     status: String,
     subAgentId: Int,
@@ -368,12 +373,13 @@ private fun TaskDetailHeader(
     onInterrupt: () -> Unit,
 ) {
     val c = LocalXColors.current
+    val header = taskHeaderText(taskId, payload, status.takeIf { it.isNotBlank() }?.let { statusLabel(it, en) }, en)
     TopBar(
-        title = if (en) "Task #$taskId" else "任务 #$taskId",
-        subtitle = status.takeIf { it.isNotBlank() }?.let { statusLabel(it, en) },
+        title = header.title,
+        subtitle = header.subtitle,
         onBack = onBack,
         actions = {
-            if (subAgentId > 0) {
+            if (canInterruptTask(status, subAgentId)) {
                 XInlineIconButton(
                     icon = Icons.Outlined.StopCircle,
                     contentDescription = if (en) "Interrupt sub-agent" else "中断子代理",
@@ -385,7 +391,8 @@ private fun TaskDetailHeader(
     )
 }
 
-private fun statusLabel(status: String, en: Boolean): String = if (!en) taskStatusLabel(status) else when (status) {
+internal fun statusLabel(status: String, en: Boolean): String = if (!en) taskStatusLabel(status) else when (status) {
+    "draft" -> "Not started"
     "pending" -> "Pending"
     "running", "working" -> "Running"
     "waiting_user" -> "Waiting for you"

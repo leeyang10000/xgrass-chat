@@ -754,6 +754,7 @@ struct ChatTimelineView: View {
     var topReserve: CGFloat = 0
     var bottomReserve: CGFloat = 0
     var jumpEpoch: Int = 0
+    var emptyHint: String? = nil
     @Binding var showBackToBottom: Bool
 
     @StateObject private var coordinator = TimelineCoordinator()
@@ -1054,7 +1055,28 @@ struct ChatTimelineView: View {
         .accessibilityLabel(title)
     }
 
+    @ViewBuilder
     private var emptyState: some View {
+        if let emptyHint {
+            VStack(spacing: UiSpace.lg) {
+                Image(systemName: "text.bubble")
+                    .font(.system(size: 28))
+                    .foregroundStyle(c.tertiary)
+                    .accessibilityHidden(true)
+                Text(emptyHint)
+                    .font(.system(size: 15 * scale))
+                    .foregroundStyle(c.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, UiSpace.xxxl)
+            }
+            .frame(maxWidth: .infinity)
+            .accessibilityIdentifier("task-draft-hint")
+        } else {
+            defaultEmptyState
+        }
+    }
+
+    private var defaultEmptyState: some View {
         let en = locale == "en"
         return VStack(spacing: 8) {
             BrandMark(size: 40)
@@ -1852,7 +1874,8 @@ struct TaskCardRow: View {
             systemName: "cpu",
             iconTint: tint,
             iconBackground: taskIconBackground(card.status, c),
-            title: card.task.isEmpty ? "#\(card.taskId)" : "#\(card.taskId) \(card.task)",
+            title: (card.task.isEmpty ? card.title : card.task).isEmpty
+                ? "#\(card.taskId)" : "#\(card.taskId) \(card.task.isEmpty ? card.title : card.task)",
             meta: [card.subAgentName.isEmpty ? (locale == "en" ? "Sub-agent" : "子智能体") : card.subAgentName,
                    statusLabel(card.status, locale: locale)].filter { !$0.isEmpty }.joined(separator: " · "),
             actionLabel: locale == "en" ? "Open" : "打开",
@@ -1966,6 +1989,7 @@ func taskTint(_ status: String, _ c: XColors) -> Color {
     switch status {
     case "failed", "interrupted": return c.red
     case "completed": return c.green
+    case "draft": return c.secondary
     default: return c.blue
     }
 }
@@ -1974,6 +1998,7 @@ func taskIconBackground(_ status: String, _ c: XColors) -> Color {
     switch status {
     case "failed", "interrupted": return c.red.opacity(c.dark ? 0.16 : 0.10)
     case "completed": return c.green.opacity(c.dark ? 0.16 : 0.10)
+    case "draft": return c.bgSoft
     default: return c.blueSoft
     }
 }
@@ -1985,6 +2010,7 @@ func statusLabel(_ status: String, locale: String = "zh") -> String {
     case "completed": return en ? "Completed" : "已完成"
     case "failed": return en ? "Failed" : "失败"
     case "interrupted": return en ? "Interrupted" : "已中断"
+    case "draft": return en ? "Not started" : "未开始"
     case "running": return en ? "Running" : "运行中"
     case "pending": return en ? "Pending" : "等待中"
     case "waiting_user": return en ? "Waiting" : "等待用户"
@@ -2000,6 +2026,7 @@ func statusColor(_ status: String, _ c: XColors) -> Color {
     case "interrupted", "aborted": return c.amber
     case "running", "pending": return c.blue
     case "waiting_user": return c.amber
+    case "draft": return c.secondary
     default: return c.tertiary
     }
 }

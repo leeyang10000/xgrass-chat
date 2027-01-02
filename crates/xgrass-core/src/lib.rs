@@ -44,6 +44,7 @@ pub mod schedule_host;
 pub mod settings;
 pub mod skills;
 pub mod subagent_backend;
+mod task_draft;
 pub mod task_preview;
 pub mod tasks_host;
 pub mod tts_host;

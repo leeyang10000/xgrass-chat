@@ -12,6 +12,7 @@ import type {
   EnvStatus,
   HistoryPayload,
   KbPage,
+  NewTaskPayload,
   TaskListPayload,
   McpServerInput,
   Meta,
@@ -58,7 +59,7 @@ import {
   type SseStatus,
   type SubscribeSseOptions,
 } from "./harnessClient.ts";
-import { parseTaskListPayload } from "./lib/taskList.ts";
+import { parseNewTaskPayload, parseTaskListPayload } from "./lib/taskList.ts";
 import {
   diagRequest,
   jsonTopType,
@@ -1188,6 +1189,18 @@ export const transport = {
     );
   },
 
+  /** Create a blank draft task, or return the untouched one that exists. */
+  async createTask(title = ""): Promise<NewTaskPayload> {
+    const placeholder = title.trim();
+    return parseNewTaskPayload(
+      await requestJson<unknown>("/api/tasks/new", {
+        method: "POST",
+        body: placeholder ? { title: placeholder } : {},
+      }),
+      placeholder,
+    );
+  },
+
   /** Metadata plus the child transcript for one dispatched task overlay. */
   async taskPreview(
     taskId: number,
@@ -1315,6 +1328,7 @@ export const transport = {
 
   async ttsStatus(): Promise<{
     engine: string;
+    engines?: { engine?: string; loaded?: boolean; ready?: boolean }[];
     voice?: string;
     ready?: boolean;
     loaded?: boolean;

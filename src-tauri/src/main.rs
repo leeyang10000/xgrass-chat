@@ -28,6 +28,7 @@ mod round_notify;
 mod screenshot;
 mod secure_store;
 mod sidecar;
+mod system_suspend;
 mod tts_out;
 
 use round_notify::{apply_activity_event, notice_body, ActivityTracker, PendingNotice};
@@ -2219,6 +2220,7 @@ fn main() {
             #[cfg(windows)]
             protect_host_integrity(app.handle());
             let window = create_main_window(app)?;
+            tts_out::watch_system(app.handle());
             // Tray before native chrome: pinning the overlay titlebar can
             // re-enter AppKit layout on this thread and would otherwise leave
             // the app with no status item.
@@ -2323,6 +2325,7 @@ fn main() {
             dictation::dictation_take,
             dictation::dictation_stop,
             dictation::dictation_cancel,
+            tts_out::tts_interrupts,
             tts_out::tts_play,
             tts_out::tts_enqueue,
             tts_out::tts_finish,

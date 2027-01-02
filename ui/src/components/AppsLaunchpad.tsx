@@ -34,7 +34,12 @@ import {
 import { BuiltInAppIcon } from "./BuiltInAppIcon";
 import { useLocale } from "../lib/locale";
 import { AppGridSkeleton } from "../lib/skeleton";
-import { dialogPortalTarget, useDialogChrome, useDialogFocus } from "../lib/useDialogChrome";
+import {
+  dialogPortalTarget,
+  useDialogChrome,
+  useDialogFocus,
+  useEscapeLayer,
+} from "../lib/useDialogChrome";
 import { fileToBase64, transport } from "../transport";
 
 export interface AppsLaunchpadProps {
@@ -112,28 +117,19 @@ export function AppsLaunchpad({
   const dialogRef = useDialogFocus(open);
   const confirmRef = useDialogFocus(open && Boolean(confirmApp));
 
-  useEffect(() => {
-    if (!open) return;
-    const handleKey = (event: globalThis.KeyboardEvent) => {
-      if (event.key !== "Escape") return;
-      if (menuKey) {
-        event.preventDefault();
-        setMenuKey(null);
-      } else if (confirmApp) {
-        event.preventDefault();
-        setConfirmApp(null);
-      } else if (pendingImport) {
-        event.preventDefault();
-        setPendingImport(null);
-        setImportError(null);
-      } else {
-        event.preventDefault();
-        onClose();
-      }
-    };
-    document.addEventListener("keydown", handleKey);
-    return () => document.removeEventListener("keydown", handleKey);
-  }, [open, menuKey, confirmApp, pendingImport, onClose]);
+  // Shared stack so Escape closes this dialog before the task view behind it.
+  useEscapeLayer(open, () => {
+    if (menuKey) {
+      setMenuKey(null);
+    } else if (confirmApp) {
+      setConfirmApp(null);
+    } else if (pendingImport) {
+      setPendingImport(null);
+      setImportError(null);
+    } else {
+      onClose();
+    }
+  });
 
   useEffect(() => {
     if (!open) return;

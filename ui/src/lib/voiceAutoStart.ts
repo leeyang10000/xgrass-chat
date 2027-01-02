@@ -1,17 +1,17 @@
 import { detectLocale, translate } from "../locale/translate";
 import { transport } from "../transport";
-import { preferredAsrCatalogId, preferredTtsCatalogId, VOICE_OFF } from "./voiceCatalog";
+import { ttsStatusForCatalog } from "./voiceCatalog";
 import { withVoiceEnsure } from "./voiceEnsure";
+import { loadVoicePrefs } from "./voicePrefs";
 
 let generation = 0;
 
 /** Start the locally chosen TTS/ASR engines and toast progress at the top of the window. */
-export async function autoStartVoiceModels() {
+export async function autoStartVoiceModels(only = { tts: true, asr: true }) {
   const token = ++generation;
   const locale = detectLocale();
-  const tts = preferredTtsCatalogId();
-  const asr = preferredAsrCatalogId();
-  if (tts !== VOICE_OFF) {
+  const { autoTts, ttsModel: tts, autoAsr, asrModel: asr } = loadVoicePrefs();
+  if (only.tts && autoTts) {
     try {
       await withVoiceEnsure(
         () => transport.ttsEnsure({ catalogId: tts }),
@@ -19,7 +19,7 @@ export async function autoStartVoiceModels() {
           preparing: translate(locale, "tts.preparing"),
           ready: translate(locale, "tts.ready"),
         },
-        () => transport.ttsStatus(),
+        async () => ttsStatusForCatalog(await transport.ttsStatus(), tts),
         { immediate: true },
       );
     } catch {
@@ -27,7 +27,7 @@ export async function autoStartVoiceModels() {
     }
   }
   if (token !== generation) return;
-  if (asr !== VOICE_OFF) {
+  if (only.asr && autoAsr) {
     try {
       await withVoiceEnsure(
         () => transport.asrEnsure({ catalogId: asr }),
