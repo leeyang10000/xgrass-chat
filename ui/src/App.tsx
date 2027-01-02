@@ -166,7 +166,7 @@ import {
   createAppInstanceId,
   devTaskIds,
   emptyTasksFocusSeqState,
-  hasUsableLaunchTicket,
+  planWorkerAppOpenTicket,
   normalizeAppMessageRecord,
   pendingAppOpenForRpc,
   planAppOpen,
@@ -2223,42 +2223,32 @@ export default function App() {
               )
             : event.app;
           if (event.source === "worker") {
-            // Worker SSE never carries a ticket. Auto-refresh POSTs
-            // /api/apps/open for this client's Origin. Do not consume a user
-            // request queue entry or remount another instance's iframe.
+            // Worker SSE never carries a ticket. POST /api/apps/open for this
+            // client's Origin. Do not consume a user request queue entry or
+            // remount another instance's iframe. Auto-refresh skips opening
+            // tabs, so this RPC is the only way the pane leaves「请求启动…」.
             if (openRecord) {
               const current = appPlatformRef.current;
-              const matches = current.open.filter(
-                (existing) => existing.app.key === openRecord.app.key,
+              const plan = planWorkerAppOpenTicket(
+                current.open,
+                current.selectedKey,
+                openRecord,
+                createAppInstanceId(),
               );
-              let targetInstanceId: string | undefined;
-              let needsTicket = true;
-              if (matches.length > 0) {
-                const selectedIsSame =
-                  current.selectedKey !== null &&
-                  matches.some(
-                    (existing) => existing.instanceId === current.selectedKey,
-                  );
-                const target = selectedIsSame
-                  ? matches.find(
-                      (existing) =>
-                        existing.instanceId === current.selectedKey,
-                    )!
-                  : matches[matches.length - 1];
-                targetInstanceId = target.instanceId;
-                needsTicket = !hasUsableLaunchTicket(target);
-              } else {
-                targetInstanceId = createAppInstanceId();
-              }
               dispatchApps({
                 type: "opened",
                 record: openRecord,
                 source: "worker",
-                awaitingTicket: needsTicket || undefined,
-                ...(matches.length === 0 && targetInstanceId
-                  ? { instanceId: targetInstanceId }
-                  : {}),
+                awaitingTicket: plan.needsTicket || undefined,
+                ...(plan.isNewTab ? { instanceId: plan.instanceId } : {}),
               });
+              if (plan.needsTicket) {
+                void requestAppTicket({
+                  appKey: openRecord.app.key,
+                  instanceId: plan.instanceId,
+                  existing: true,
+                });
+              }
             }
           } else {
             const matched = key
@@ -2328,6 +2318,7 @@ export default function App() {
       attachAppProxy,
       compactionJobError,
       commitLiveStream,
+      requestAppTicket,
     ],
   );
   handleEventRef.current = handleEvent;

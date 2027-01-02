@@ -55,6 +55,7 @@ import {
   parseOpenLibraryTaskMessage,
   pendingAppOpenForRpc,
   planAppOpen,
+  planWorkerAppOpenTicket,
   positiveSafeTaskId,
   prunePendingAppOpens,
   redactAppErrorText,
@@ -1665,6 +1666,100 @@ test("selected visible tabs without a usable launch ticket auto-refresh once", (
     false,
   );
   assert.equal(shouldAutoRefreshAppLaunch(null, base), false);
+});
+
+test("worker app-open plans a ticket RPC because auto-refresh skips opening tabs", () => {
+  const browser = summary("release:browser", { status: "running" });
+  const record = openRecord(browser);
+
+  // First worker show: a new tab always needs a client-origin ticket.
+  assert.deepEqual(
+    planWorkerAppOpenTicket([], null, record, "browser-new"),
+    { instanceId: "browser-new", needsTicket: true, isNewTab: true },
+  );
+
+  // After dispatch with awaitingTicket, opening is true and auto-refresh
+  // still refuses — the handler must POST /api/apps/open itself.
+  let state = appPlatformReducer(EMPTY_APP_PLATFORM_STATE, {
+    type: "list",
+    payload: { apps: [browser], diagnostics: [] },
+  });
+  const plan = planWorkerAppOpenTicket(
+    state.open,
+    state.selectedKey,
+    record,
+    "browser-1",
+  );
+  assert.equal(plan.needsTicket, true);
+  state = appPlatformReducer(state, {
+    type: "opened",
+    record,
+    source: "worker",
+    awaitingTicket: plan.needsTicket || undefined,
+    ...(plan.isNewTab ? { instanceId: plan.instanceId } : {}),
+  });
+  assert.equal(state.open.length, 1);
+  assert.equal(state.open[0].instanceId, "browser-1");
+  assert.equal(state.open[0].opening, true);
+  assert.equal(state.open[0].launch_ticket, undefined);
+  assert.equal(
+    shouldAutoRefreshAppLaunch(state.open[0], {
+      selected: true,
+      visible: true,
+      attempted: false,
+    }),
+    false,
+  );
+
+  // Existing tab with a usable ticket: do not POST again.
+  const ticketed: AppTabRecord[] = [
+    {
+      ...openRecord(browser),
+      instanceId: "browser-1",
+      launch_ticket: "lt_ok",
+      ticket_expires_at: "2099-12-24T10:00:00Z",
+    },
+  ];
+  assert.deepEqual(
+    planWorkerAppOpenTicket(ticketed, "browser-1", record, "browser-new"),
+    { instanceId: "browser-1", needsTicket: false, isNewTab: false },
+  );
+
+  // Existing tab missing a ticket: reuse it and request.
+  const missing: AppTabRecord[] = [
+    { ...openRecord(browser), instanceId: "browser-1" },
+  ];
+  assert.deepEqual(
+    planWorkerAppOpenTicket(missing, "browser-1", record, "browser-new"),
+    { instanceId: "browser-1", needsTicket: true, isNewTab: false },
+  );
+
+  // Multi-instance: worker focuses the latest matching tab, not a new one.
+  const two: AppTabRecord[] = [
+    { ...openRecord(browser), instanceId: "browser-1" },
+    { ...openRecord(browser), instanceId: "browser-2" },
+  ];
+  assert.deepEqual(
+    planWorkerAppOpenTicket(two, "other", record, "browser-new"),
+    { instanceId: "browser-2", needsTicket: true, isNewTab: false },
+  );
+  assert.deepEqual(
+    planWorkerAppOpenTicket(two, "browser-1", record, "browser-new"),
+    { instanceId: "browser-1", needsTicket: true, isNewTab: false },
+  );
+
+  // Handler must call requestAppTicket after dispatch; auto-refresh cannot.
+  const host = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
+  assert.match(host, /planWorkerAppOpenTicket/);
+  assert.match(
+    host,
+    /if \(plan\.needsTicket\) \{\s*void requestAppTicket\(\{/,
+  );
+  assert.match(
+    host,
+    /existing: true,\s*\}\);/,
+  );
+  assert.match(host, /commitLiveStream,\s*requestAppTicket,/);
 });
 
 test("SSE-first and RPC-first app opens reuse one preallocated instance and one ticket", () => {

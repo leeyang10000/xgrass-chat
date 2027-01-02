@@ -857,6 +857,41 @@ export function planAppOpen(input: {
   return { mode: "request", instanceId: newInstanceId, existing: false };
 }
 
+export interface WorkerAppOpenTicketPlan {
+  instanceId: string;
+  needsTicket: boolean;
+  isNewTab: boolean;
+}
+
+/**
+ * Worker `app-open` SSE never carries a usable ticket. Reuse the focused or
+ * latest matching tab; a fresh tab always needs `/api/apps/open`.
+ */
+export function planWorkerAppOpenTicket(
+  open: readonly AppTabRecord[],
+  selectedKey: string | null,
+  record: Pick<AppOpenRecord, "app">,
+  newInstanceId: string,
+): WorkerAppOpenTicketPlan {
+  const matches = open.filter(
+    (existing) => existing.app.key === record.app.key,
+  );
+  if (matches.length === 0) {
+    return { instanceId: newInstanceId, needsTicket: true, isNewTab: true };
+  }
+  const selectedIsSame =
+    selectedKey !== null &&
+    matches.some((existing) => existing.instanceId === selectedKey);
+  const target = selectedIsSame
+    ? matches.find((existing) => existing.instanceId === selectedKey)!
+    : matches[matches.length - 1];
+  return {
+    instanceId: target.instanceId,
+    needsTicket: !hasUsableLaunchTicket(target),
+    isNewTab: false,
+  };
+}
+
 /** Remove URL/query/fragment credentials before showing an open failure. */
 export function redactAppErrorText(text: string): string {
   return String(text ?? "")
