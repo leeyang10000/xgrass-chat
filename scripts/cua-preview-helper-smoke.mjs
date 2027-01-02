@@ -1,17 +1,21 @@
 #!/usr/bin/env node
-// Smoke test for the Windows preview helper binary. It invokes the helper with
-// no window handle (must fail closed with a JSON error) and, when a real test
-// window handle is supplied via XGRASS_PREVIEW_SMOKE_HWND, verifies one JPEG
-// frame can be captured. It never sends input.
+// Smoke test for the Windows/macOS preview helper binary. It invokes the helper
+// with no window handle (must fail closed with a JSON error) and, when a real
+// test window handle is supplied via XGRASS_PREVIEW_SMOKE_HWND, verifies one
+// JPEG frame can be captured. It never sends input.
 
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 function helperPath(runtimeDir) {
-  return process.platform === "win32" && process.arch === "x64"
-    ? join(runtimeDir, "native", "xgrass-preview-helper.exe")
-    : null;
+  if (process.platform === "win32" && process.arch === "x64") {
+    return join(runtimeDir, "native", "xgrass-preview-helper.exe");
+  }
+  if (process.platform === "darwin" && (process.arch === "arm64" || process.arch === "x64")) {
+    return join(runtimeDir, "native", "xgrass-preview-helper");
+  }
+  return null;
 }
 
 export async function runPreviewHelperSmoke(runtimeDir) {

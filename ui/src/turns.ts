@@ -344,9 +344,12 @@ export function assistantText(assistant: AssistantEntry): string {
 
 /** True when the row carries no visible reply, process step, card or artifact. */
 export function isEmptyAssistant(assistant: AssistantEntry): boolean {
+  return assistantHasNoOutput(assistant) && assistantSteps(assistant).length === 0;
+}
+
+function assistantHasNoOutput(assistant: AssistantEntry): boolean {
   return (
     assistantText(assistant).length === 0 &&
-    assistantSteps(assistant).length === 0 &&
     assistant.cards.length === 0 &&
     assistant.planCards.length === 0 &&
     assistant.taskCards.length === 0 &&
@@ -358,6 +361,20 @@ export function isEmptyAssistant(assistant: AssistantEntry): boolean {
     assistant.citations.length === 0 &&
     !assistant.error
   );
+}
+
+/**
+ * Trailing chrome after an optimistic user row: an empty placeholder, or a
+ * thinking-only row that received deltas before the matching `user` event.
+ * Live vs settled does not matter — an immediate send often interrupts that
+ * placeholder before the server id arrives.
+ */
+function isOptimisticUserSkipAssistant(entry: Entry): boolean {
+  if (entry.kind !== "assistant") return false;
+  if (isEmptyAssistant(entry)) return true;
+  if (!assistantHasNoOutput(entry)) return false;
+  const steps = assistantSteps(entry);
+  return steps.length > 0 && steps.every((step) => step.kind === "thinking");
 }
 
 /** A new process group opens after a reply (or at the start of the turn). */
@@ -943,6 +960,8 @@ export function mergeUserAttachments(
   return optimistic;
 }
 
+const USER_EVENT_MATCH_MS = 15_000;
+
 /**
  * Fold a broadcast `user` event into the transcript. A sender that already
  * painted the optimistic row gets the server id stamped instead of a second
@@ -959,27 +978,25 @@ export function applyUserEvent(
   ) {
     return entries;
   }
-  // The sender's optimistic row may be followed by the empty live assistant
-  // that `launch()` opens immediately; look past that pair only.
+  // The sender's optimistic row may be followed by the empty (or thinking-only)
+  // assistant that `launch()` opens immediately. An immediate send often
+  // settles that row before the `user` event, so skip placeholders whether or
+  // not they are still live — same rule as `applyTaskPreviewMessage`.
   let index = entries.length - 1;
   while (index >= 0) {
-    const candidate = entries[index];
-    if (
-      candidate.kind === "assistant" &&
-      candidate.live &&
-      !candidate.finalized &&
-      isEmptyAssistant(candidate)
-    ) {
+    if (isOptimisticUserSkipAssistant(entries[index])) {
       index -= 1;
       continue;
     }
     break;
   }
   const candidate = index >= 0 ? entries[index] : undefined;
+  const now = Date.now();
   if (
     candidate?.kind === "user" &&
     !candidate.serverId &&
-    candidate.text === event.text
+    candidate.text === event.text &&
+    now - candidate.timestamp < USER_EVENT_MATCH_MS
   ) {
     const next = [...entries];
     next[index] = {
@@ -995,7 +1012,7 @@ export function applyUserEvent(
     id: event.id,
     serverId: event.id,
     text: event.text,
-    timestamp: Date.now(),
+    timestamp: now,
     attachments:
       event.attachments && event.attachments.length > 0
         ? event.attachments
@@ -1005,7 +1022,7 @@ export function applyUserEvent(
   return [...settleLiveAssistants(entries, "interrupted"), entry];
 }
 
-const TASK_PREVIEW_MESSAGE_MATCH_MS = 15_000;
+const TASK_PREVIEW_MESSAGE_MATCH_MS = USER_EVENT_MATCH_MS;
 
 /**
  * Fold a worker `message` event into the task overlay. The sender already
@@ -1027,9 +1044,9 @@ export function applyTaskPreviewMessage(
   let index = entries.length - 1;
   while (index >= 0) {
     const candidate = entries[index];
-    // Skip the empty live (or just-aborted) assistant that send paints after
-    // the optimistic user row so a repeat event does not add a second bubble.
-    if (candidate.kind === "assistant" && isEmptyAssistant(candidate)) {
+    // Skip the empty or thinking-only assistant that send paints after the
+    // optimistic user row so a repeat event does not add a second bubble.
+    if (isOptimisticUserSkipAssistant(candidate)) {
       index -= 1;
       continue;
     }

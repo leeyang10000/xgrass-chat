@@ -910,7 +910,7 @@ test("user event dedupes the sender's optimistic row and inserts for peers", () 
     kind: "user",
     id: "local-1",
     text: "hello",
-    timestamp: 1,
+    timestamp: Date.now(),
   };
   const painted: Entry[] = [local, newAssistant()];
   const deduped = applyUserEvent(painted, {
@@ -967,7 +967,7 @@ test("user event fills the optimistic attachment path from the server", () => {
     kind: "user",
     id: "local-2",
     text: "看这个",
-    timestamp: 1,
+    timestamp: Date.now(),
     attachments: [{ name: "clip.mp4", path: "" }],
   };
   const next = applyUserEvent([local], {
@@ -980,6 +980,79 @@ test("user event fills the optimistic attachment path from the server", () => {
   if (row.kind !== "user") return;
   assert.equal(row.attachments?.[0].path, "C:\\uploads\\a.mp4");
   assert.equal(row.attachments?.[0].size, 9);
+});
+
+test("user event still dedupes after an immediate send settles the placeholder assistant", () => {
+  const local: Entry = {
+    kind: "user",
+    id: "local-now",
+    text: "我在测试cua",
+    timestamp: Date.now(),
+  };
+  const previous = settleAssistant(newAssistant(), "stop");
+  const placeholder = settleAssistant(newAssistant(), "interrupted");
+  const painted: Entry[] = [local, previous, placeholder];
+  const next = applyUserEvent(painted, {
+    id: "server-now",
+    text: "我在测试cua",
+  });
+  assert.equal(next.filter((entry) => entry.kind === "user").length, 1);
+  const row = next[0];
+  assert.equal(row.kind, "user");
+  if (row.kind === "user") {
+    assert.equal(row.id, "local-now");
+    assert.equal(row.serverId, "server-now");
+  }
+});
+
+test("user event dedupes when thinking already landed on the launch assistant", () => {
+  const local: Entry = {
+    kind: "user",
+    id: "local-think",
+    text: "hello",
+    timestamp: Date.now(),
+  };
+  const thinking = appendThinking(newAssistant(), "weighing options");
+  const next = applyUserEvent([local, thinking], {
+    id: "server-think",
+    text: "hello",
+  });
+  assert.equal(next.filter((entry) => entry.kind === "user").length, 1);
+  const row = next[0];
+  assert.equal(row.kind, "user");
+  if (row.kind === "user") assert.equal(row.serverId, "server-think");
+  assert.equal(next.length, 2);
+  assert.equal(assistantAt(next, 1).live, true);
+});
+
+test("user event still appends a later follow-up that repeats history text", () => {
+  const previous: Entry = {
+    kind: "user",
+    id: "history-user",
+    text: "我在测试cua",
+    timestamp: 1,
+  };
+  const live = appendText(newAssistant(), "already replied");
+  const next = applyUserEvent([previous, live], {
+    id: "server-new",
+    text: "我在测试cua",
+  });
+  assert.equal(next.filter((entry) => entry.kind === "user").length, 2);
+});
+
+test("user event does not stamp an old empty turn that happens to share the same text", () => {
+  const previous: Entry = {
+    kind: "user",
+    id: "history-user",
+    text: "我在测试cua",
+    timestamp: 1,
+  };
+  const empty = settleAssistant(newAssistant(), "stop");
+  const next = applyUserEvent([previous, empty], {
+    id: "server-new",
+    text: "我在测试cua",
+  });
+  assert.equal(next.filter((entry) => entry.kind === "user").length, 2);
 });
 
 test("task preview message keeps the optimistic user row and ignores a repeat", () => {

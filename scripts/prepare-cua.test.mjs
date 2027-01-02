@@ -88,7 +88,8 @@ test("native helper layout follows platform and architecture", () => {
   assert.match(animatorRuntimePath("darwin", "arm64"), /darwin-arm64\/dsh-cua-animator$/);
   assert.equal(animatorRuntimePath("linux", "x64"), null);
   assert.equal(previewHelperRuntimePath("win32", "x64"), "native/xgrass-preview-helper.exe");
-  assert.equal(previewHelperRuntimePath("darwin", "arm64"), null);
+  assert.equal(previewHelperRuntimePath("darwin", "arm64"), "native/xgrass-preview-helper");
+  assert.equal(previewHelperRuntimePath("darwin", "x64"), "native/xgrass-preview-helper");
   assert.equal(previewHelperRuntimePath("linux", "x64"), null);
 });
 

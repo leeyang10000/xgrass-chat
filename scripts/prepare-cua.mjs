@@ -106,9 +106,11 @@ export function animatorRuntimePath(platform, arch) {
 }
 
 export function previewHelperRuntimePath(platform, arch) {
-  return platform === "win32" && arch === "x64"
-    ? "native/xgrass-preview-helper.exe"
-    : null;
+  if (platform === "win32" && arch === "x64") return "native/xgrass-preview-helper.exe";
+  if (platform === "darwin" && (arch === "arm64" || arch === "x64")) {
+    return "native/xgrass-preview-helper";
+  }
+  return null;
 }
 
 export function runtimeComponents(platform, arch) {
@@ -156,7 +158,10 @@ export function runtimeComponents(platform, arch) {
   if (preview) {
     components.push({
       id: "cua-preview-helper",
-      path: "vendor/deepseek-cua/native/xgrass-preview-helper/PreviewHelper.cpp",
+      path:
+        platform === "darwin"
+          ? "vendor/deepseek-cua/native/xgrass-preview-helper/PreviewHelper.swift"
+          : "vendor/deepseek-cua/native/xgrass-preview-helper/PreviewHelper.cpp",
       runtimePath: preview,
     });
   }
@@ -437,6 +442,7 @@ function vendorDigest() {
     "adapter/patch-runtime.mjs",
     "UPSTREAM.md",
     "native/xgrass-preview-helper/PreviewHelper.cpp",
+    "native/xgrass-preview-helper/PreviewHelper.swift",
   ];
   const hash = createHash("sha256");
   for (const file of files) {
@@ -543,19 +549,62 @@ export function buildAnimator(runtimeDir, platform, arch) {
   }
 }
 
-/** Build the Windows WGC preview helper with MSVC and the Windows SDK. */
+function fillMissingNativeHelpers(outDir, platform, arch) {
+  if (!existsSync(outDir)) return 0;
+  let built = 0;
+  const previewRel = previewHelperRuntimePath(platform, arch);
+  if (previewRel && !existsSync(join(outDir, previewRel))) {
+    buildPreviewHelper(outDir, platform, arch);
+    built += 1;
+  }
+  return built;
+}
+
+/** Build the Windows WGC or macOS ScreenCaptureKit preview helper. */
 export function buildPreviewHelper(runtimeDir, platform, arch) {
   const relative = previewHelperRuntimePath(platform, arch);
   if (!relative) return;
-  const source = join(
-    VENDOR_DIR,
-    "native",
-    "xgrass-preview-helper",
-    "PreviewHelper.cpp",
-  );
+  const sourceName = platform === "darwin" ? "PreviewHelper.swift" : "PreviewHelper.cpp";
+  const source = join(VENDOR_DIR, "native", "xgrass-preview-helper", sourceName);
   if (!existsSync(source)) throw new Error(`preview helper source missing: ${source}`);
   const output = join(runtimeDir, relative);
   mkdirSync(dirname(output), { recursive: true });
+  if (platform === "darwin") {
+    const tripleArch = arch === "x64" ? "x86_64" : "arm64";
+    const result = spawnSync(
+      "/usr/bin/xcrun",
+      [
+        "swiftc",
+        "-O",
+        "-target",
+        `${tripleArch}-apple-macos14.0`,
+        "-framework",
+        "ScreenCaptureKit",
+        "-framework",
+        "CoreGraphics",
+        "-framework",
+        "ImageIO",
+        "-framework",
+        "UniformTypeIdentifiers",
+        "-framework",
+        "Foundation",
+        "-o",
+        output,
+        source,
+      ],
+      { stdio: "inherit" },
+    );
+    if (result.error || result.status !== 0) {
+      throw new Error(
+        "xgrass preview helper build failed; install Xcode Command Line Tools and the Swift toolchain" +
+          (result.error ? `: ${result.error.message}` : ""),
+      );
+    }
+    if (!existsSync(output)) {
+      throw new Error(`xgrass preview helper build did not produce ${output}`);
+    }
+    return;
+  }
   const vswhere = join(
     process.env["ProgramFiles(x86)"] ?? "C:\\Program Files (x86)",
     "Microsoft Visual Studio",
@@ -659,6 +708,7 @@ export async function prepareCuaRuntime(options = {}) {
     vendorTreeDigest: vDigest,
   };
   if (options.reuseExisting || !options.force) {
+    fillMissingNativeHelpers(outDir, platform, arch);
     const existing = reusableRuntime(outDir, expected);
     if (existing) {
       if (options.verify) smokeTest(outDir);

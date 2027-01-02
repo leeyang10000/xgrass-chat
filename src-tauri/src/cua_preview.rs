@@ -1,4 +1,4 @@
-//! Desktop CUA live window preview (Windows).
+//! Desktop CUA live window preview (Windows WGC / macOS ScreenCaptureKit).
 //!
 //! The harness sends only window target/clear metadata over a private named
 //! pipe (never pixels). The Tauri host validates that the event came from the

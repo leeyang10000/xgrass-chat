@@ -1344,11 +1344,16 @@ impl CuaRuntime {
         let (state, reason, mut notes) = platform_preconditions();
         // Display features degrade independently from control: report them as
         // notes instead of marking the whole capability unavailable.
-        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+        #[cfg(any(
+            all(target_os = "windows", target_arch = "x86_64"),
+            target_os = "macos"
+        ))]
         {
-            let preview_helper = runtime_dir
-                .join("native")
-                .join("xgrass-preview-helper.exe");
+            let preview_helper = runtime_dir.join("native").join(if cfg!(windows) {
+                "xgrass-preview-helper.exe"
+            } else {
+                "xgrass-preview-helper"
+            });
             if !preview_helper.is_file() {
                 notes.push(
                     "Live window preview is unavailable because the native preview helper is missing."
@@ -1356,7 +1361,10 @@ impl CuaRuntime {
                 );
             }
         }
-        #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+        #[cfg(not(any(
+            all(target_os = "windows", target_arch = "x86_64"),
+            target_os = "macos"
+        )))]
         {
             notes.push(
                 "Live window preview is unavailable on this platform in this build; desktop control still works without it."
