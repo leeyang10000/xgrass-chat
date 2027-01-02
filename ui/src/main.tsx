@@ -48,19 +48,25 @@ if (transport.isTauri && import.meta.env.PROD) {
   );
 }
 
-void registerWebPwa({
-  isTauri: transport.isTauri,
-  isProd: import.meta.env.PROD,
-  serviceWorker: navigator.serviceWorker,
-});
+// If an app tab falls back to this document, AppPane will retry on load.
+// Mounting App here would start a second login flow inside the tab.
+if (window.frameElement?.classList.contains("app-pane-frame")) {
+  document.getElementById("xg-splash")?.remove();
+} else {
+  void registerWebPwa({
+    isTauri: transport.isTauri,
+    isProd: import.meta.env.PROD,
+    serviceWorker: navigator.serviceWorker,
+  });
 
-createRoot(document.getElementById("root")!).render(
-  <StrictMode>
-    <ThemeProvider>
-      <LocaleProvider>
-        <App />
-        <ToastHost />
-      </LocaleProvider>
-    </ThemeProvider>
-  </StrictMode>,
-);
+  createRoot(document.getElementById("root")!).render(
+    <StrictMode>
+      <ThemeProvider>
+        <LocaleProvider>
+          <App />
+          <ToastHost />
+        </LocaleProvider>
+      </ThemeProvider>
+    </StrictMode>,
+  );
+}

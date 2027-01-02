@@ -394,11 +394,12 @@ export function visibleAppProxyPhase(
   options: { requireProxy: boolean; hasFrame: boolean; hasError: boolean },
 ): "requesting" | "establishing" | "loading" | null {
   const phase = record.proxy?.phase;
+  if (options.hasError) return null;
   if (phase === "establishing" || phase === "loading") return phase;
   if (phase === "loaded" || phase === "failed") return null;
   if (!options.requireProxy) return null;
   if (record.opening) return "requesting";
-  if (!record.proxy && !options.hasFrame && !options.hasError) return "establishing";
+  if (!record.proxy && !options.hasFrame) return "establishing";
   return null;
 }
 

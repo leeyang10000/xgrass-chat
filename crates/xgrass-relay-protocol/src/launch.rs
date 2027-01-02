@@ -111,7 +111,12 @@ macro_rules! launch_js_src {
           return;
         }
         var appearance = data.appearance && typeof data.appearance === "object" ? data.appearance : appearanceFromSearch();
-        window.location.replace(prefix + withAppearanceQuery(body.redirect_url, appearance));
+        var entry = new URL(prefix + withAppearanceQuery(body.redirect_url, appearance), window.location.href);
+        if (entry.origin !== window.location.origin) {
+          fail("invalid_launch", "Invalid app origin");
+          return;
+        }
+        window.location.replace(entry.href);
       });
     }).catch(function (error) {
       fail("network_error", String(error));
@@ -204,8 +209,10 @@ mod tests {
         assert!(!LAUNCH_JS.contains("application/x-www-form-urlencoded"));
         assert!(!LAUNCH_JS.contains("form.method"));
         assert!(LAUNCH_JS.contains(
-            "window.location.replace(prefix + withAppearanceQuery(body.redirect_url, appearance))"
+            "new URL(prefix + withAppearanceQuery(body.redirect_url, appearance), window.location.href)"
         ));
+        assert!(LAUNCH_JS.contains("entry.origin !== window.location.origin"));
+        assert!(LAUNCH_JS.contains("window.location.replace(entry.href)"));
         assert!(LAUNCH_JS.contains("function withAppearanceQuery("));
         assert!(LAUNCH_JS.contains("function appearanceFromSearch("));
         assert!(!LAUNCH_HTML.contains("background:#111"));

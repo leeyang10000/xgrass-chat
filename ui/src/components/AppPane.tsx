@@ -886,13 +886,40 @@ export function AppPane({
                     else frameRefs.current.delete(instanceId);
                   }}
                   className="app-pane-frame"
+                  style={
+                    record.proxy && record.proxy.phase !== "loaded"
+                      ? { visibility: "hidden" }
+                      : undefined
+                  }
                   src={frameSrc}
                   title={t("apps.frameTitle", {
                     name: localizedAppText(record.app, locale).name,
                   })}
                   sandbox={APP_PANE_FRAME_SANDBOX}
                   referrerPolicy="no-referrer"
-                  onLoad={() => {
+                  onLoad={(event) => {
+                    const frame = event.currentTarget;
+                    if (frameRefs.current.get(instanceId) !== frame) return;
+                    // Desktop app documents are cross-origin. A same-origin
+                    // shell fallback can never complete the proxy handshake.
+                    if (
+                      record.proxy &&
+                      frame.contentDocument?.location.origin === window.location.origin
+                    ) {
+                      if (
+                        onRefresh && !refreshingKey &&
+                        !autoRecoverAttemptedRef.current.has(instanceId)
+                      ) {
+                        autoRecoverAttemptedRef.current.add(instanceId);
+                        void refresh(instanceId);
+                      } else {
+                        setErrors((value) => ({
+                          ...value,
+                          [instanceId]: t("apps.launchInvalid"),
+                        }));
+                      }
+                      return;
+                    }
                     sendTasksActive(
                       record,
                       record.instanceId === selectedKeyRef.current,

@@ -2438,6 +2438,14 @@ test("AppPane launch resolution prefers the native proxy and maps proxy failures
   });
   assert.equal(withProxy.frameSrc, proxy.launchUrl);
   assert.equal(withProxy.loading, false);
+  assert.equal(
+    visibleAppProxyPhase(
+      { proxy: { ...proxy, phase: "loading" } },
+      { requireProxy: true, hasFrame: true, hasError: true },
+    ),
+    null,
+    "a failed entry retry must not leave the loading banner above the error",
+  );
 
   const failed = resolveAppPaneLaunch(
     { ...base, proxy: { ...proxy, phase: "failed", errorCode: "session_invalid" } },
