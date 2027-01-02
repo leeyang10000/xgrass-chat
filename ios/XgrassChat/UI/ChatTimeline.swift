@@ -1175,6 +1175,32 @@ struct ChatTimelineView: View {
     }
 }
 
+private struct ReplyCopyButton: View {
+    let text: String
+    var locale: String = "zh"
+    @State private var copied = false
+    @Environment(\.xColors) private var c
+    @Environment(\.xChatFontScale) private var scale
+
+    var body: some View {
+        let en = locale == "en"
+        let label = copied ? (en ? "Copied" : "已复制") : (en ? "Copy" : "复制")
+        Button {
+            UIPasteboard.general.string = text
+            copied = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { copied = false }
+        } label: {
+            Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                .font(.system(size: 13 * scale, weight: .medium))
+                .foregroundStyle(c.tertiary)
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
+    }
+}
+
 @ViewBuilder
 private func messageTextActions(copyText: String, quoteText: String, locale: String,
                                 onQuote: @escaping (String) -> Void,
@@ -1422,6 +1448,9 @@ struct AssistantRow: View {
             }
             if let footer {
                 HStack(spacing: 4) {
+                    if !footer.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        ReplyCopyButton(text: footer.text, locale: locale)
+                    }
                     if footer.timestamp > 0 {
                         TimestampToggle(milliseconds: footer.timestamp, locale: locale)
                     }

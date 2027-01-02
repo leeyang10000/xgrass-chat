@@ -20,7 +20,9 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Storage
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -29,6 +31,7 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -36,6 +39,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.Role
@@ -55,15 +60,37 @@ import com.xgrass.chat.ui.LocalXColors
 import com.xgrass.chat.ui.LocalXChatFontScale
 import com.xgrass.chat.ui.UiRadius
 import com.xgrass.chat.ui.XType
+import kotlinx.coroutines.delay
 
 @Composable
 fun ReplyActionRow(target: TurnFooterTarget, modifier: Modifier = Modifier) {
     val c = LocalXColors.current
     val locale = LocalAppLocale.current
     val en = locale == "en"
+    val clipboard = LocalClipboardManager.current
     var usageOpen by rememberSaveable(target.entryId) { mutableStateOf(false) }
     var exact by rememberSaveable(target.entryId) { mutableStateOf(false) }
+    var copied by remember(target.entryId) { mutableStateOf(false) }
+    LaunchedEffect(copied) {
+        if (copied) {
+            delay(1400)
+            copied = false
+        }
+    }
     Row(modifier.fillMaxWidth().padding(top = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+        if (target.text.isNotBlank()) {
+            XInlineIconButton(
+                icon = if (copied) Icons.Outlined.Check else Icons.Outlined.ContentCopy,
+                contentDescription = if (copied) (if (en) "Copied" else "已复制") else (if (en) "Copy" else "复制"),
+                onClick = {
+                    clipboard.setText(AnnotatedString(target.text))
+                    copied = true
+                },
+                visualSize = 28.dp,
+                iconSize = 16.dp,
+                tint = c.tertiary,
+            )
+        }
         Box(Modifier.weight(1f)) {
             if (target.timestamp > 0) {
                 val text = remember(target.timestamp, locale, exact) { replyTimestamp(target.timestamp, locale, exact) }
