@@ -26,6 +26,8 @@ import {
   createAppInstanceId,
   devTaskIds,
   freezeLaunchFrameSrc,
+  isChatShellOrigin,
+  isNativeProxyLaunchSrc,
   resolveAppPaneLaunch,
   resolveLaunchPageUrl,
   resolveProxyLaunchPageUrl,
@@ -1331,6 +1333,19 @@ test("resolveNodeAppUrl joins apps paths onto path-prefixed node origins", () =>
     resolveNodeAppUrl("/apps/__launch", "http://127.0.0.1:4567"),
     "http://127.0.0.1:4567/apps/__launch",
   );
+  // The Vite/Tauri shell origin must never become the app iframe.
+  assert.equal(
+    resolveNodeAppUrl("/apps/__launch", "http://127.0.0.1:1420"),
+    null,
+  );
+  assert.equal(
+    resolveNodeAppUrl("/apps/__launch", "http://localhost:1420"),
+    null,
+  );
+  assert.equal(
+    resolveLaunchPageUrl("/apps/__launch", "http://127.0.0.1:1420"),
+    null,
+  );
   // Empty or non-http(s) origins reject relative paths rather than letting
   // the browser resolve `/apps/...` against the parent SPA page.
   assert.equal(resolveNodeAppUrl("/apps/__launch", ""), null);
@@ -1538,6 +1553,35 @@ test("launch pane only mounts /apps/__launch and never echoes raw URLs or creden
     ),
     themed.toString(),
     "a later theme switch must not remount the launch iframe",
+  );
+
+  assert.equal(isNativeProxyLaunchSrc(launchBase), true);
+  assert.equal(isNativeProxyLaunchSrc(themed.toString()), true);
+  assert.equal(isNativeProxyLaunchSrc("http://127.0.0.1:1420/apps/__launch"), false);
+  assert.equal(isChatShellOrigin("http://tauri.localhost"), true);
+  assert.equal(isChatShellOrigin("https://tauri.localhost"), true);
+  assert.equal(isChatShellOrigin("http://127.0.0.1:4567"), false);
+
+  const upgrade = new Map<string, string>();
+  const shellLaunch = "http://127.0.0.1:1420/apps/__launch?xgTheme=dark";
+  assert.equal(
+    freezeLaunchFrameSrc(upgrade, "tab:shell", shellLaunch),
+    null,
+    "the chat SPA origin must never be frozen as an app iframe",
+  );
+  assert.equal(
+    freezeLaunchFrameSrc(upgrade, "tab:shell", themed.toString()),
+    themed.toString(),
+  );
+  const raced = new Map<string, string>();
+  assert.equal(
+    freezeLaunchFrameSrc(raced, "tab:race", "http://127.0.0.1:4567/apps/__launch"),
+    "http://127.0.0.1:4567/apps/__launch",
+  );
+  assert.equal(
+    freezeLaunchFrameSrc(raced, "tab:race", launchBase),
+    launchBase,
+    "a later native proxy URL must replace a node/SPA launch frame",
   );
 
   const loading = resolveAppPaneLaunch(

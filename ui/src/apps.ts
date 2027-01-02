@@ -1338,6 +1338,55 @@ export function positiveSafeTaskId(value: unknown): number | null {
     : null;
 }
 
+function runningInTauriShell(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+/**
+ * True when `origin` is the chat webview (packaged `tauri.localhost` or the
+ * Tauri `devUrl`), not a Harness node. Pointing the app iframe at that origin
+ * boots a nested copy of the shell SPA and shows the host login form.
+ */
+export function isChatShellOrigin(origin: string | null | undefined): boolean {
+  const raw = typeof origin === "string" ? origin.trim() : "";
+  if (!raw) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return false;
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (host === "tauri.localhost") return true;
+  if (
+    parsed.port === "1420" &&
+    (host === "127.0.0.1" || host === "localhost")
+  ) {
+    return true;
+  }
+  return (
+    runningInTauriShell() &&
+    typeof location !== "undefined" &&
+    Boolean(location.origin) &&
+    parsed.origin === location.origin
+  );
+}
+
+/** Native desktop proxy launch page: `http://127.0.0.1:<port>/n/<token>/apps/__launch`. */
+export function isNativeProxyLaunchSrc(src: string): boolean {
+  try {
+    const parsed = new URL(src);
+    return (
+      parsed.protocol === "http:" &&
+      parsed.hostname === "127.0.0.1" &&
+      Boolean(parsed.port) &&
+      /^\/n\/[A-Za-z0-9_-]+\/apps\/__launch$/.test(parsed.pathname)
+    );
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Resolve an app URL onto the selected node connection base. The input must
  * be a relative `/apps/...` path or an absolute http(s) URL whose pathname
@@ -1364,6 +1413,7 @@ export function resolveNodeAppUrl(
   } catch {
     return null;
   }
+  if (isChatShellOrigin(base.origin)) return null;
   if (
     (base.protocol !== "http:" && base.protocol !== "https:") ||
     base.origin === "null" ||
@@ -1487,7 +1537,29 @@ export function freezeLaunchFrameSrc(
     frozen.delete(slot);
     return null;
   }
+  let parsedSrc: URL | null = null;
+  try {
+    parsedSrc = new URL(src);
+  } catch {
+    frozen.delete(slot);
+    return null;
+  }
+  if (isChatShellOrigin(parsedSrc.origin)) {
+    const existing = frozen.get(slot);
+    if (existing && isNativeProxyLaunchSrc(existing)) return existing;
+    frozen.delete(slot);
+    return null;
+  }
   const existing = frozen.get(slot);
+  if (
+    existing &&
+    existing !== src &&
+    isNativeProxyLaunchSrc(src) &&
+    !isNativeProxyLaunchSrc(existing)
+  ) {
+    frozen.set(slot, src);
+    return src;
+  }
   if (existing) return existing;
   frozen.set(slot, src);
   return src;

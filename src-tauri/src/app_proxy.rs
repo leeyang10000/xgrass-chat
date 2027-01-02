@@ -28,6 +28,9 @@ use tauri::{AppHandle, Emitter, Manager};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message as UpstreamMessage;
 use tokio_util::sync::CancellationToken;
+use xgrass_relay_protocol::{
+    launch_asset_for_path, LAUNCH_CACHE_CONTROL, LAUNCH_CONTENT_TYPE_OPTIONS,
+};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
 const ENTRY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -886,6 +889,34 @@ fn with_query(path: &str, query: Option<&str>) -> String {
     }
 }
 
+/// Serve `/apps/__launch` from the bundled bootstrap page. Forwarding that
+/// GET to the node is how a Vite/`devUrl` origin (the chat SPA) ended up in
+/// the app iframe and painted the host login form.
+fn local_launch_asset_response(upstream_path: &str) -> Option<Response> {
+    let path = upstream_path.split('?').next().unwrap_or(upstream_path);
+    let asset = launch_asset_for_path(path)?;
+    let mut response = Response::new(Body::from(asset.body()));
+    *response.status_mut() = StatusCode::OK;
+    let headers = response.headers_mut();
+    if let Ok(value) = HeaderValue::from_str(asset.content_type()) {
+        headers.insert(header::CONTENT_TYPE, value);
+    }
+    if let Some(csp) = asset.content_security_policy() {
+        if let Ok(value) = HeaderValue::from_str(csp) {
+            headers.insert(header::CONTENT_SECURITY_POLICY, value);
+        }
+    }
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(LAUNCH_CACHE_CONTROL),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static(LAUNCH_CONTENT_TYPE_OPTIONS),
+    );
+    Some(response)
+}
+
 fn upstream_url(instance: &ProxyInstance, upstream_path: &str) -> Result<url::Url, Response> {
     let raw = format!("{}{}", instance.node.base, upstream_path);
     let parsed = url::Url::parse(&raw)
@@ -1589,58 +1620,8 @@ async fn proxy_handler(AxumState(runtime): AxumState<ProxyRuntime>, request: Req
             exchange_request(&runtime, request, &upstream_path).await
         }
         MappedRoute::LaunchAsset { upstream_path } => {
-            let url = match upstream_url(instance, &upstream_path) {
-                Ok(url) => url,
-                Err(response) => return response,
-            };
-            let headers = request_headers_for_upstream(instance, request.headers(), false);
-            let send = instance
-                .client
-                .request(method.clone(), url)
-                .headers(headers)
-                .send();
-            let upstream = tokio::select! {
-                _ = instance.cancel.cancelled() => return error_response(StatusCode::GATEWAY_TIMEOUT, "timeout"),
-                result = send => result,
-            };
-            match upstream {
-                Ok(upstream) => {
-                    let status = upstream.status();
-                    let mut out = HeaderMap::new();
-                    for (name, value) in upstream.headers().iter() {
-                        let lower = name.as_str().to_ascii_lowercase();
-                        if is_hop_by_hop(&lower)
-                            || lower == "content-length"
-                            || lower == "set-cookie"
-                        {
-                            continue;
-                        }
-                        if let (Ok(header_name), Ok(header_value)) = (
-                            HeaderName::from_bytes(name.as_str().as_bytes()),
-                            HeaderValue::from_bytes(value.as_bytes()),
-                        ) {
-                            out.append(header_name, header_value);
-                        }
-                    }
-                    let stream = upstream
-                        .bytes_stream()
-                        .map(|item| item.map_err(std::io::Error::other));
-                    let mut response = Response::new(Body::from_stream(stream));
-                    *response.status_mut() = status;
-                    *response.headers_mut() = out;
-                    response
-                }
-                Err(error) => {
-                    let message = crate::lan::error_chain(&error);
-                    let code = map_error_code(&message, None);
-                    let status = if code == "certificate_untrusted" {
-                        StatusCode::from_u16(495).unwrap_or(StatusCode::BAD_GATEWAY)
-                    } else {
-                        StatusCode::BAD_GATEWAY
-                    };
-                    error_response(status, code)
-                }
-            }
+            local_launch_asset_response(&upstream_path)
+                .unwrap_or_else(|| error_response(StatusCode::NOT_FOUND, "not_found"))
         }
         MappedRoute::App {
             upstream_path,
@@ -2141,5 +2122,20 @@ mod tests {
             MappedRoute::App { is_entry, .. } => assert!(!is_entry),
             other => panic!("expected non-entry app route, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn launch_bootstrap_assets_are_served_locally() {
+        let page = local_launch_asset_response("/apps/__launch?xgTheme=dark").unwrap();
+        assert_eq!(page.status(), StatusCode::OK);
+        assert_eq!(
+            page.headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()),
+            Some("text/html; charset=utf-8")
+        );
+        let script = local_launch_asset_response("/apps/__launch.js").unwrap();
+        assert_eq!(script.status(), StatusCode::OK);
+        assert!(local_launch_asset_response("/apps/release/share/ui/index.html").is_none());
     }
 }
