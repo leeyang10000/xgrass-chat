@@ -1,6 +1,5 @@
 import type { CompactEntry, CompactionJobView, Entry } from "../types";
 import type { Translator } from "../locale/translate";
-import { liveAssistantIndex } from "../turns.ts";
 
 const CODE_HEAD = /^[A-Z][A-Z0-9_]*$/;
 
@@ -106,24 +105,30 @@ export function dedupeAdjacentCompacts(entries: Entry[]): Entry[] {
 }
 
 /**
- * Compact rows that landed after the live assistant belong with the folded
- * history, not under the running reply.
+ * Compact rows that landed after an assistant belong with the folded
+ * history above that reply, matching the live fold (spliced in front of the
+ * running assistant). History JSONL often stores the checkpoint after the
+ * round, so reopen would otherwise drop the fold under the usage row.
  */
 export function placeCompactsBeforeLive(entries: Entry[]): Entry[] {
-  const live = liveAssistantIndex(entries);
-  if (live === -1) return entries;
-  let end = live + 1;
-  while (end < entries.length && entries[end]?.kind === "compact") {
-    end += 1;
+  const next: Entry[] = [];
+  let changed = false;
+  for (const entry of entries) {
+    if (entry.kind !== "compact") {
+      next.push(entry);
+      continue;
+    }
+    let insertAt = next.length;
+    for (let i = next.length - 1; i >= 0; i--) {
+      const item = next[i];
+      if (item.kind === "compact") continue;
+      if (item.kind === "assistant") insertAt = i;
+      break;
+    }
+    if (insertAt !== next.length) changed = true;
+    next.splice(insertAt, 0, entry);
   }
-  if (end === live + 1) return entries;
-  const trailing = entries.slice(live + 1, end);
-  return [
-    ...entries.slice(0, live),
-    ...trailing,
-    entries[live],
-    ...entries.slice(end),
-  ];
+  return changed ? next : entries;
 }
 
 /** Dedupe identical compact rows and keep them in front of the live reply. */

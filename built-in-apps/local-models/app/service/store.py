@@ -26,20 +26,22 @@ from pathlib import Path
 
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 BUILTIN_ONNX_RUNTIME_ID = "host-onnxruntime"
+BUILTIN_MILI_TTS_RUNTIME_ID = "host-mili-tts"
+BUILTIN_RUNTIME_IDS = (BUILTIN_ONNX_RUNTIME_ID, BUILTIN_MILI_TTS_RUNTIME_ID)
 
 
-def builtin_onnx_runtime_manifest() -> dict:
+def _builtin_runtime_manifest(runtime_id: str, engine: str, identity: str) -> dict:
     return {
         "schema_version": 1,
         "kind": "runtime",
-        "id": BUILTIN_ONNX_RUNTIME_ID,
-        "engine": "onnxruntime",
+        "id": runtime_id,
+        "engine": engine,
         "backend": "cpu",
         "tag": "host",
         "variant": "builtin",
         "entry": None,
         "builtin": True,
-        "identity_hash": "builtin-onnxruntime",
+        "identity_hash": identity,
         "dependencies": [],
         "assets": [],
         "total_bytes": 0,
@@ -47,6 +49,22 @@ def builtin_onnx_runtime_manifest() -> dict:
         "created_at": "1970-01-01T00:00:00Z",
         "updated_at": "1970-01-01T00:00:00Z",
     }
+
+
+def builtin_onnx_runtime_manifest() -> dict:
+    return _builtin_runtime_manifest(BUILTIN_ONNX_RUNTIME_ID, "onnxruntime", "builtin-onnxruntime")
+
+
+def builtin_mili_tts_runtime_manifest() -> dict:
+    return _builtin_runtime_manifest(BUILTIN_MILI_TTS_RUNTIME_ID, "mili-tts", "builtin-mili-tts")
+
+
+def builtin_runtime_manifest(runtime_id: str) -> dict | None:
+    if runtime_id == BUILTIN_ONNX_RUNTIME_ID:
+        return builtin_onnx_runtime_manifest()
+    if runtime_id == BUILTIN_MILI_TTS_RUNTIME_ID:
+        return builtin_mili_tts_runtime_manifest()
+    return None
 SAFE_SEGMENT_RE = re.compile(r"^[^<>:\"/\\|?*\x00-\x1f]+$")
 RESERVED_NAMES = {
     "con", "prn", "aux", "nul",
@@ -385,8 +403,9 @@ class AppStore:
         atomic_write_json(self.runtime_dir_for(runtime_id) / "manifest.json", manifest)
 
     def read_runtime_manifest(self, runtime_id: str) -> dict:
-        if runtime_id == BUILTIN_ONNX_RUNTIME_ID:
-            return builtin_onnx_runtime_manifest()
+        builtin = builtin_runtime_manifest(runtime_id)
+        if builtin is not None:
+            return builtin
         path = self.runtime_dir_for(runtime_id) / "manifest.json"
         if not path.is_file():
             raise StoreError("NOT_FOUND", "runtime manifest not found")
@@ -477,14 +496,20 @@ class AppStore:
                 "status": "ready",
                 "problem": "",
                 "manifest": builtin_onnx_runtime_manifest(),
-            }
+            },
+            {
+                "dir": BUILTIN_MILI_TTS_RUNTIME_ID,
+                "status": "ready",
+                "problem": "",
+                "manifest": builtin_mili_tts_runtime_manifest(),
+            },
         ]
         if not self.runtime_dir.is_dir():
             return results
         for child in sorted(self.runtime_dir.iterdir(), key=lambda p: p.name):
             if not child.is_dir() or not ID_RE.match(child.name):
                 continue
-            if child.name == BUILTIN_ONNX_RUNTIME_ID:
+            if child.name in BUILTIN_RUNTIME_IDS:
                 continue
             manifest_path = child / "manifest.json"
             status = "ready"
@@ -534,6 +559,22 @@ class AppStore:
             return shutil.disk_usage(path).free
         except OSError:
             return 0
+
+    def prefs_path(self) -> Path:
+        return self.root / "prefs.json"
+
+    def read_prefs(self) -> dict:
+        path = self.prefs_path()
+        if not path.is_file():
+            return {}
+        try:
+            data = read_json(path)
+        except (OSError, ValueError, UnicodeDecodeError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def write_prefs(self, prefs: dict) -> None:
+        atomic_write_json(self.prefs_path(), prefs if isinstance(prefs, dict) else {})
 
 
 def sanitize_error(message: str, root: Path | None = None) -> str:

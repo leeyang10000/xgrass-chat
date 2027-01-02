@@ -31,12 +31,16 @@ HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 REVISION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$")
 
 ONNX_ENGINE = "onnxruntime"
+MILI_TTS_ENGINE = "mili-tts"
 SENSEVOICE_FAMILY = "sensevoice"
+MILI_TTS_FAMILY = "mili"
+MILI_TTS_VOICES = ("suqing", "linxi", "luchuan")
 MODEL_MODES = {
     "llama.cpp": ("chat", "vision", "embedding", "rerank"),
     "audio.cpp": ("tts", "asr"),
     "stable-diffusion.cpp": ("image",),
     ONNX_ENGINE: ("asr",),
+    MILI_TTS_ENGINE: ("tts",),
 }
 MODEL_ROLES = {
     "llama.cpp": ("main", "mmproj", "tokenizer", "config", "other"),
@@ -51,6 +55,7 @@ MODEL_ROLES = {
         "other",
     ),
     ONNX_ENGINE: ("main", "tokenizer", "config", "other"),
+    MILI_TTS_ENGINE: ("main", "yomi", "voice"),
 }
 
 
@@ -423,6 +428,9 @@ def validate_model_spec(spec: dict) -> dict:
     if engine == ONNX_ENGINE:
         if family != SENSEVOICE_FAMILY:
             raise StoreError("INVALID_ARGUMENTS", "onnxruntime v1 requires family sensevoice")
+    if engine == MILI_TTS_ENGINE:
+        if family != MILI_TTS_FAMILY:
+            raise StoreError("INVALID_ARGUMENTS", "mili-tts requires family mili")
     task = spec.get("task")
     if task is not None:
         if not isinstance(task, str) or task != mode:
@@ -501,6 +509,29 @@ def validate_model_spec(spec: dict) -> dict:
             raise StoreError("INVALID_ARGUMENTS", "onnxruntime ASR needs a tokenizer file (tokens.json)")
         if not any(item["path"].replace("\\", "/").rsplit("/", 1)[-1].lower() == "am.mvn" for item in others):
             raise StoreError("INVALID_ARGUMENTS", "onnxruntime SenseVoice needs am.mvn as role other")
+    elif engine == MILI_TTS_ENGINE:
+        mains = [f for f in normalized_files if f["role"] == "main"]
+        yomis = [f for f in normalized_files if f["role"] == "yomi"]
+        voices = [f for f in normalized_files if f["role"] == "voice"]
+        if len(mains) != 1:
+            raise StoreError("INVALID_ARGUMENTS", "mili-tts needs exactly one main GGUF trunk")
+        if not mains[0]["path"].lower().endswith(".gguf"):
+            raise StoreError("INVALID_ARGUMENTS", "mili-tts trunk must be .gguf")
+        if len(yomis) != 1:
+            raise StoreError("INVALID_ARGUMENTS", "mili-tts needs one yomi GGUF")
+        if not yomis[0]["path"].lower().endswith(".gguf"):
+            raise StoreError("INVALID_ARGUMENTS", "mili-tts yomi must be .gguf")
+        found = set()
+        for item in voices:
+            name = item["path"].replace("\\", "/").rsplit("/", 1)[-1].lower()
+            for voice in MILI_TTS_VOICES:
+                if voice in name:
+                    found.add(voice)
+        if found != set(MILI_TTS_VOICES):
+            raise StoreError(
+                "INVALID_ARGUMENTS",
+                "mili-tts needs suqing, linxi, and luchuan voice adapters",
+            )
     else:
         checkpoints = [f for f in normalized_files if f["role"] == "checkpoint"]
         diffusion = [f for f in normalized_files if f["role"] == "diffusion_model"]

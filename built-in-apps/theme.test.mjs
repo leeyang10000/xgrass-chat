@@ -120,6 +120,22 @@ test("every app loads the theme before its own styles and starts live sync", () 
     assert.ok(js.includes("window.XgrassTheme"), `${id}: app.js must use XgrassTheme`);
     assert.match(js, /Theme\.start\(/, `${id}: app.js must start host settings sync`);
     assert.ok(js.includes("Theme.onChange"), `${id}: app.js must re-render on host locale change`);
+    assert.match(js, /\.locale\b/, `${id}: app.js must read host locale`);
+  }
+});
+
+test("every built-in app ships zh and en UI copy", () => {
+  for (const id of APPS) {
+    const parts = ["app.js", "i18n.js", "text.js", "messages.js"].map((file) => {
+      try {
+        return read(id, file);
+      } catch {
+        return "";
+      }
+    });
+    const js = parts.join("\n");
+    assert.match(js, /\bzh\s*[:=]\s*\{/, `${id}: missing zh copy table`);
+    assert.match(js, /\ben\s*[:=]\s*\{/, `${id}: missing en copy table`);
   }
 });
 

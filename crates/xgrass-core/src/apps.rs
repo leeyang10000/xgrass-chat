@@ -172,6 +172,7 @@ impl AppRuntime {
             approvals: RwLock::new(None),
             approval_broker: Arc::new(AppApprovalBroker::default()),
             onnx: RwLock::new(None),
+            tts: RwLock::new(None),
         });
         manager.attach_host_api(host_api.clone());
         // Built-in autostart happens only after host bridges are attached; the
@@ -353,7 +354,8 @@ impl AppRuntime {
             self.events.clone(),
         ));
         self.manager.attach_tts(host.clone());
-        *self.tts_host.write().expect("tts host lock") = Some(host);
+        *self.tts_host.write().expect("tts host lock") = Some(host.clone());
+        *self.host_api.tts.write().expect("tts host api lock") = Some(host);
     }
 
     pub(crate) fn tts_host(&self) -> Option<Arc<crate::tts_host::TtsHost>> {
@@ -1177,6 +1179,7 @@ struct CoreHostApi {
     approvals: RwLock<Option<crate::chat::ApprovalRegistry>>,
     approval_broker: Arc<AppApprovalBroker>,
     onnx: RwLock<Option<Arc<crate::onnx_host::OnnxHost>>>,
+    tts: RwLock<Option<Arc<crate::tts_host::TtsHost>>>,
 }
 
 /// Result of one `approval.request` Host API call, shared with duplicate
@@ -1409,6 +1412,25 @@ impl CoreHostApi {
             })
     }
 
+    fn require_local_models_tts(&self, key: &AppKey) -> Result<Arc<crate::tts_host::TtsHost>, AppError> {
+        if key.id() != "local-models" || !self.manager.is_trusted_builtin_release(key) {
+            return Err(AppError::new(
+                xgrass_app::codes::UNAUTHORIZED,
+                "tts.load/unload/voice is only available to release:local-models",
+            ));
+        }
+        self.tts
+            .read()
+            .expect("tts host lock")
+            .clone()
+            .ok_or_else(|| {
+                AppError::new(
+                    xgrass_app::codes::SERVICE_FAILED,
+                    "tts host is not attached",
+                )
+            })
+    }
+
     async fn handle_onnx_load(&self, key: &AppKey, body: &Value) -> Result<Value, AppError> {
         let host = self.require_local_models_onnx(key)?;
         let data_dir = self.manager.data_dir(key)?;
@@ -1418,6 +1440,36 @@ impl CoreHostApi {
     async fn handle_onnx_unload(&self, key: &AppKey, body: &Value) -> Result<Value, AppError> {
         let host = self.require_local_models_onnx(key)?;
         host.unload(body).await
+    }
+
+    async fn handle_tts_load(&self, key: &AppKey, body: &Value) -> Result<Value, AppError> {
+        let host = self.require_local_models_tts(key)?;
+        let data_dir = self.manager.data_dir(key)?;
+        host.load(&data_dir, body).await
+    }
+
+    async fn handle_tts_unload(&self, key: &AppKey, body: &Value) -> Result<Value, AppError> {
+        let host = self.require_local_models_tts(key)?;
+        host.unload(body).await
+    }
+
+    async fn handle_tts_status(&self, key: &AppKey) -> Result<Value, AppError> {
+        let host = self.require_local_models_tts(key)?;
+        Ok(host.status_value().await)
+    }
+
+    async fn handle_tts_set_voice(&self, key: &AppKey, body: &Value) -> Result<Value, AppError> {
+        let voice = body
+            .get("voice")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                AppError::new(xgrass_app::codes::INVALID_ARGUMENTS, "voice is required")
+            })?;
+        let host = self.require_local_models_tts(key)?;
+        let voice = host.set_voice(voice)?;
+        Ok(json!({ "voice": voice }))
     }
 
     async fn handle_approval_request(&self, key: &AppKey, body: &Value) -> Result<Value, AppError> {
@@ -1758,6 +1810,22 @@ impl AppHostApi for CoreHostApi {
                 "onnx.unload" => {
                     require_method(&request.method, "POST")?;
                     self.handle_onnx_unload(&key, &request.body).await
+                }
+                "tts.load" => {
+                    require_method(&request.method, "POST")?;
+                    self.handle_tts_load(&key, &request.body).await
+                }
+                "tts.unload" => {
+                    require_method(&request.method, "POST")?;
+                    self.handle_tts_unload(&key, &request.body).await
+                }
+                "tts.voice" => {
+                    if request.method == "GET" {
+                        self.handle_tts_status(&key).await
+                    } else {
+                        require_method(&request.method, "POST")?;
+                        self.handle_tts_set_voice(&key, &request.body).await
+                    }
                 }
                 "approval.request" => {
                     require_method(&request.method, "POST")?;
@@ -3584,6 +3652,7 @@ mod tests {
             approvals: RwLock::new(None),
             approval_broker: Arc::new(AppApprovalBroker::default()),
             onnx: RwLock::new(None),
+            tts: RwLock::new(None),
         };
         let first = host
             .handle(
@@ -3657,6 +3726,19 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(onnx.code, xgrass_app::codes::UNAUTHORIZED);
+        let tts = host
+            .handle(
+                &key.as_string(),
+                HostApiRequest {
+                    capability: "tts.voice".into(),
+                    method: "GET".into(),
+                    query: Vec::new(),
+                    body: Value::Null,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(tts.code, xgrass_app::codes::UNAUTHORIZED);
         manager.shutdown().await;
         let _ = std::fs::remove_dir_all(root);
     }
@@ -3733,6 +3815,7 @@ mod tests {
             approvals: RwLock::new(Some(approvals.clone())),
             approval_broker: Arc::new(AppApprovalBroker::default()),
             onnx: RwLock::new(None),
+            tts: RwLock::new(None),
         });
         let generation = manager.run_generation(&key).unwrap();
         let body = json!({
@@ -3918,6 +4001,7 @@ mod tests {
             approvals: RwLock::new(Some(approvals.clone())),
             approval_broker: Arc::new(AppApprovalBroker::default()),
             onnx: RwLock::new(None),
+            tts: RwLock::new(None),
         });
         let generation = manager.run_generation(&key).unwrap();
         let request = move |request_id: &str| HostApiRequest {

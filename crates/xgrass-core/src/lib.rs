@@ -47,6 +47,7 @@ pub mod task_preview;
 pub mod tasks_host;
 pub mod onnx_host;
 pub mod tts_host;
+mod tts_playback;
 pub mod web;
 pub mod web_backend;
 mod worker_prompt;

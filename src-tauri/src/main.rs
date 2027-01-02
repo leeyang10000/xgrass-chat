@@ -28,6 +28,7 @@ mod round_notify;
 mod screenshot;
 mod secure_store;
 mod sidecar;
+mod tts_out;
 
 use round_notify::{apply_activity_event, notice_body, ActivityTracker, PendingNotice};
 
@@ -2212,6 +2213,7 @@ fn main() {
             // sidecar manager is managed.
             app.manage(screenshot::ScreenshotState::default());
             app.manage(dictation::Dictation::default());
+            app.manage(tts_out::TtsOut::default());
             screenshot::init(app.handle());
             #[cfg(windows)]
             protect_host_integrity(app.handle());
@@ -2319,6 +2321,10 @@ fn main() {
             dictation::dictation_start,
             dictation::dictation_stop,
             dictation::dictation_cancel,
+            tts_out::tts_play,
+            tts_out::tts_enqueue,
+            tts_out::tts_finish,
+            tts_out::tts_stop,
             cua_preview::cua_preview_list,
             cua_preview::cua_preview_close,
             cua_preview::cua_preview_retry,

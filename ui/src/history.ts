@@ -33,7 +33,7 @@ import {
   presentedFromTool,
   stampPresentedTaskId,
 } from "./present.ts";
-import { dedupeAdjacentCompacts } from "./lib/compactJob.ts";
+import { normalizeCompactRows } from "./lib/compactJob.ts";
 import { isReportOnlyAssistant, jobToolStep, startTool } from "./turns.ts";
 import { normalizeSessionStats } from "./session-stats.ts";
 import { mergeAppMessages, normalizeAppMessages } from "./apps.ts";
@@ -1000,5 +1000,5 @@ export function historyToEntries(
     entries.splice(entries.length - 2, 2, foldReportIntoReply(last, prior));
   }
 
-  return { entries: dedupeAdjacentCompacts(entries), schedules, stats };
+  return { entries: normalizeCompactRows(entries), schedules, stats };
 }

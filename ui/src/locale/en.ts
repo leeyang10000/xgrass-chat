@@ -8,6 +8,7 @@ export const en: Record<LocaleKey, string> = {
   "common.speaking": "Speaking",
   "common.stopSpeak": "Stop speaking",
   "tts.error": "Could not speak this reply",
+  "tts.needModel": "Start mili-tts in Local Models first, then try speaking again",
   "connection.keychainReadFailed":
     "Could not read sign-in information from the keychain. Retry reading, or sign in again.",
   "connection.keychainCancelled":

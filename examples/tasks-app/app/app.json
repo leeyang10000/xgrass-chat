@@ -3,6 +3,12 @@
   "name": "Tasks Example",
   "version": "0.1.0",
   "description": "Ordinary stdio MCP app with a shared task list, live updates and a same-origin URL UI.",
+  "i18n": {
+    "zh": {
+      "name": "任务示例",
+      "description": "普通 stdio MCP 应用：共享任务列表、实时更新、同源 URL 界面。"
+    }
+  },
   "icon": "✅",
   "category": "tools",
   "channel": "dev",

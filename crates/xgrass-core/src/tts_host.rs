@@ -1,9 +1,9 @@
-//! Host mili-tts engine: download GGUF voices, synthesize WAV, and expose
-//! HTTP + host MCP for the built-in TTS app.
+//! Host mili-tts engine: load Local Models GGUF voices, synthesize WAV, and
+//! expose HTTP + host MCP for the built-in TTS app.
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -13,11 +13,15 @@ use serde_json::{json, Value};
 use xgrass_app::{codes, AppError, AppKey, AppTtsHost, LibraryHostRequest};
 use xgrass_harness::llm::ToolSchema;
 use xgrass_harness::tool::{DynamicTools, Tool, ToolContext, ToolOutcome};
-use xgrass_tts::{normalize_voice, Engine as TtsEngine, Speech};
+use xgrass_tts::{
+    normalize_voice, speech_from_pcm, Engine as TtsEngine, LoadPaths, PreparedUtterance, Speech,
+    VOICES,
+};
 
 use crate::db::Db;
 use crate::events::ChatEvent;
 use crate::settings::Settings;
+use crate::tts_playback::TtsPlayback;
 
 const MAX_CLIPS: usize = 16;
 const MAX_TEXT_CHARS: usize = 8_000;
@@ -29,10 +33,18 @@ struct Clip {
     created: Instant,
 }
 
-/// Shared host TTS engine used by `/api/tts`, Local Models Speech, and MCP.
+struct StreamJob {
+    utterance: PreparedUtterance,
+    parts: Vec<Option<Vec<u8>>>,
+    created: Instant,
+}
+
+/// Shared host TTS engine used by `/api/tts`, Local Models catalog start, and MCP.
 pub struct TtsHost {
     engine: tokio::sync::Mutex<TtsEngine>,
     clips: Mutex<HashMap<String, Clip>>,
+    streams: Mutex<HashMap<String, StreamJob>>,
+    playback: TtsPlayback,
     settings: Arc<std::sync::RwLock<Settings>>,
     db: Db,
     events: crate::events::ChatEventBus,
@@ -54,6 +66,8 @@ impl TtsHost {
         Self {
             engine: tokio::sync::Mutex::new(TtsEngine::new(cache_dir)),
             clips: Mutex::new(HashMap::new()),
+            streams: Mutex::new(HashMap::new()),
+            playback: TtsPlayback::new(),
             settings,
             db,
             events: events.into(),
@@ -69,6 +83,7 @@ impl TtsHost {
             "voice": voice,
             "ready": status.ready,
             "loaded": status.loaded,
+            "modelId": status.model_id,
             "voices": status.voices,
             "files": status.files,
         })
@@ -98,30 +113,59 @@ impl TtsHost {
     }
 
     pub async fn ensure(&self) -> Result<Value, AppError> {
-        let status = self
-            .engine
-            .lock()
-            .await
-            .ensure()
-            .await
-            .map_err(|error| AppError::new(codes::SERVICE_FAILED, error))?;
-        let voice = self.current_voice();
+        let status = self.status_value().await;
+        if status.get("loaded").and_then(Value::as_bool) == Some(true) {
+            return Ok(status);
+        }
+        Err(AppError::new(
+            codes::SERVICE_FAILED,
+            "Start mili-tts in Local Models first",
+        ))
+    }
+
+    pub async fn load(&self, data_dir: &Path, body: &Value) -> Result<Value, AppError> {
+        let paths = parse_load_paths(data_dir, body)?;
+        let model_id = paths.model_id.clone();
+        {
+            let mut engine = self.engine.lock().await;
+            tokio::task::block_in_place(|| engine.load_from(paths))
+                .map_err(|error| AppError::new(codes::SERVICE_FAILED, error))?;
+        }
         Ok(json!({
-            "engine": "mili-tts",
-            "voice": voice,
-            "ready": status.ready,
-            "loaded": status.loaded,
-            "voices": status.voices,
-            "files": status.files,
+            "modelId": model_id,
+            "loaded": true,
+        }))
+    }
+
+    pub async fn unload(&self, body: &Value) -> Result<Value, AppError> {
+        let model_id = body
+            .get("modelId")
+            .or_else(|| body.get("model_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let mut engine = self.engine.lock().await;
+        let current = engine.status().model_id;
+        let matches = match (model_id, current.as_deref()) {
+            (None, _) => true,
+            (Some(wanted), Some(loaded)) => wanted == loaded,
+            (Some(_), None) => false,
+        };
+        if matches {
+            engine.unload();
+        }
+        Ok(json!({
+            "modelId": model_id,
+            "unloaded": matches,
         }))
     }
 
     pub async fn speak(&self, text: &str, voice: Option<&str>) -> Result<Speech, String> {
         let fallback = self.current_voice();
         let chosen = normalize_voice(voice.or(Some(fallback.as_str()))).to_string();
-        let mut engine = self.engine.lock().await;
-        if !engine.status().ready {
-            return Err("tts models are not downloaded yet".into());
+        let engine = self.engine.lock().await;
+        if !engine.status().loaded {
+            return Err("Start mili-tts in Local Models first".into());
         }
         tokio::task::block_in_place(|| engine.speak(text, Some(&chosen)))
     }
@@ -165,6 +209,10 @@ impl TtsHost {
         });
     }
 
+    pub fn stop_playback(&self) {
+        self.playback.stop();
+    }
+
     async fn dispatch(
         &self,
         _app_key: &str,
@@ -193,6 +241,11 @@ impl TtsHost {
                 Ok(json!({ "voice": voice }))
             }
             ("POST", ["speak"]) => self.speak_json(request.body).await,
+            ("POST", ["speak", "next"]) => self.speak_next_json(request.body).await,
+            ("POST", ["stop"]) => {
+                self.stop_playback();
+                Ok(json!({ "stopped": true }))
+            }
             ("GET" | "HEAD", ["clips", id]) => {
                 let wav = self.clip_wav(id).ok_or_else(|| {
                     AppError::new(codes::NOT_FOUND, format!("tts clip not found: {id}"))
@@ -224,8 +277,18 @@ impl TtsHost {
             .get("play")
             .and_then(Value::as_bool)
             .unwrap_or(true);
-        if !self.engine.lock().await.status().ready {
-            self.ensure().await?;
+        let stream = body
+            .get("stream")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if !self.engine.lock().await.status().loaded {
+            return Err(AppError::new(
+                codes::SERVICE_FAILED,
+                "Start mili-tts in Local Models first",
+            ));
+        }
+        if stream && !play {
+            return self.speak_stream(text, voice.as_deref()).await;
         }
         let speech = self
             .speak(text, voice.as_deref())
@@ -233,16 +296,197 @@ impl TtsHost {
             .map_err(|error| AppError::new(codes::SERVICE_FAILED, error))?;
         let id = self.store_clip(&speech);
         if play {
+            self.playback
+                .play_wav(&speech.wav)
+                .map_err(|error| AppError::new(codes::SERVICE_FAILED, error))?;
             self.emit_play(&id, &speech);
         }
-        Ok(json!({
-            "id": id,
-            "voice": speech.voice,
-            "sampleRate": speech.sample_rate,
-            "durationMs": speech.duration_ms,
-            "wavBase64": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &speech.wav),
-        }))
+        Ok(speech_json(&id, &speech, 0, 1, false))
     }
+
+    async fn speak_stream(&self, text: &str, voice: Option<&str>) -> Result<Value, AppError> {
+        let fallback = self.current_voice();
+        let chosen = normalize_voice(voice.or(Some(fallback.as_str()))).to_string();
+        let engine = self.engine.lock().await;
+        let (utterance, first) = tokio::task::block_in_place(|| -> Result<_, String> {
+            let utterance = engine.prepare(text, Some(&chosen))?;
+            let pcm = engine.synthesize_prepared(&utterance, 0)?;
+            let speech = speech_from_pcm(&pcm, utterance.sample_rate, utterance.voice.clone());
+            Ok((utterance, speech))
+        })
+        .map_err(|error| AppError::new(codes::SERVICE_FAILED, error))?;
+        drop(engine);
+        let parts = utterance.sentence_count();
+        let id = self.store_clip(&first);
+        self.store_stream(id.clone(), utterance, first.wav.clone());
+        Ok(speech_json(&id, &first, 0, parts, parts > 1))
+    }
+
+    pub(crate) async fn speak_next_json(&self, body: Value) -> Result<Value, AppError> {
+        let id = body
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| AppError::new(codes::INVALID_ARGUMENTS, "id is required"))?;
+        let (index, utterance) = {
+            let streams = self.streams.lock().expect("tts streams lock");
+            let job = streams.get(id).ok_or_else(|| {
+                AppError::new(codes::NOT_FOUND, format!("tts stream not found: {id}"))
+            })?;
+            let Some(index) = job.parts.iter().position(|part| part.is_none()) else {
+                return Ok(json!({
+                    "id": id,
+                    "done": true,
+                    "hasMore": false,
+                }));
+            };
+            (index, job.utterance.clone())
+        };
+        let engine = self.engine.lock().await;
+        let speech = tokio::task::block_in_place(|| -> Result<Speech, String> {
+            let pcm = engine.synthesize_prepared(&utterance, index)?;
+            Ok(speech_from_pcm(&pcm, utterance.sample_rate, utterance.voice.clone()))
+        })
+        .map_err(|error| AppError::new(codes::SERVICE_FAILED, error))?;
+        drop(engine);
+        {
+            let mut streams = self.streams.lock().expect("tts streams lock");
+            if let Some(job) = streams.get_mut(id) {
+                if index < job.parts.len() {
+                    job.parts[index] = Some(speech.wav.clone());
+                }
+            }
+        }
+        let parts = utterance.sentence_count();
+        Ok(speech_json(id, &speech, index, parts, index + 1 < parts))
+    }
+
+    fn store_stream(&self, id: String, utterance: PreparedUtterance, first_wav: Vec<u8>) {
+        let mut parts = vec![None; utterance.sentence_count().max(1)];
+        if let Some(slot) = parts.get_mut(0) {
+            *slot = Some(first_wav);
+        }
+        let mut streams = self.streams.lock().expect("tts streams lock");
+        evict_oldest(&mut streams, MAX_CLIPS);
+        streams.insert(
+            id,
+            StreamJob {
+                utterance,
+                parts,
+                created: Instant::now(),
+            },
+        );
+    }
+}
+
+fn speech_json(id: &str, speech: &Speech, index: usize, parts: usize, has_more: bool) -> Value {
+    json!({
+        "id": id,
+        "voice": speech.voice,
+        "sampleRate": speech.sample_rate,
+        "durationMs": speech.duration_ms,
+        "index": index,
+        "parts": parts,
+        "hasMore": has_more,
+        "wavBase64": base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            &speech.wav,
+        ),
+    })
+}
+
+fn evict_oldest<T>(map: &mut HashMap<String, T>, max: usize)
+where
+    T: StreamAge,
+{
+    while map.len() >= max {
+        let oldest = map
+            .iter()
+            .min_by_key(|(_, item)| item.created())
+            .map(|(key, _)| key.clone());
+        if let Some(key) = oldest {
+            map.remove(&key);
+        } else {
+            break;
+        }
+    }
+}
+
+trait StreamAge {
+    fn created(&self) -> Instant;
+}
+
+impl StreamAge for StreamJob {
+    fn created(&self) -> Instant {
+        self.created
+    }
+}
+
+fn parse_load_paths(data_dir: &Path, body: &Value) -> Result<LoadPaths, AppError> {
+    let model_id = body
+        .get("modelId")
+        .or_else(|| body.get("model_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| AppError::new(codes::INVALID_ARGUMENTS, "modelId is required"))?;
+    let files = body
+        .get("files")
+        .and_then(Value::as_object)
+        .ok_or_else(|| AppError::new(codes::INVALID_ARGUMENTS, "files is required"))?;
+    let required = |key: &str| -> Result<PathBuf, AppError> {
+        let raw = files
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                AppError::new(codes::INVALID_ARGUMENTS, format!("files.{key} is required"))
+            })?;
+        resolve_under(data_dir, raw)
+    };
+    let mut voices = HashMap::new();
+    for voice in VOICES {
+        voices.insert(voice.id.to_string(), required(voice.id)?);
+    }
+    Ok(LoadPaths {
+        model_id: model_id.to_string(),
+        trunk: required("trunk")?,
+        yomi: required("yomi")?,
+        voices,
+    })
+}
+
+fn resolve_under(root: &Path, raw: &str) -> Result<PathBuf, AppError> {
+    let candidate = PathBuf::from(raw);
+    if raw.split(['/', '\\']).any(|part| part == "..") {
+        return Err(AppError::new(
+            codes::PATH_ESCAPE,
+            "model file path is outside the Local Models data directory",
+        ));
+    }
+    let root = root.canonicalize().map_err(|error| {
+        AppError::new(
+            codes::NOT_FOUND,
+            format!("Local Models data directory is unavailable: {error}"),
+        )
+    })?;
+    let joined = if candidate.is_absolute() {
+        candidate
+    } else {
+        root.join(candidate)
+    };
+    let canonical = joined.canonicalize().map_err(|error| {
+        AppError::new(codes::NOT_FOUND, format!("model file is missing: {error}"))
+    })?;
+    if !canonical.starts_with(&root) {
+        return Err(AppError::new(
+            codes::PATH_ESCAPE,
+            "model file path is outside the Local Models data directory",
+        ));
+    }
+    Ok(canonical)
 }
 
 impl AppTtsHost for TtsHost {
@@ -309,7 +553,7 @@ impl Tool for TtsVoicesTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema::new(
             format!("mcp__{}__voices", self.server),
-            "List on-device mili-tts voices and whether the GGUF models are downloaded.",
+            "List on-device mili-tts voices and whether the catalog model is loaded in the host.",
             json!({ "type": "object", "properties": {}, "additionalProperties": false }),
         )
     }
@@ -331,7 +575,7 @@ impl Tool for TtsEnsureTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema::new(
             format!("mcp__{}__ensure", self.server),
-            "Download the on-device mili-tts GGUF trunk, yomi model, and voice adapters if they are missing.",
+            "Return host mili-tts status. Does not download weights. Download kevinzhow/mili-tts in Local Models and start it with the built-in runtime first.",
             json!({ "type": "object", "properties": {}, "additionalProperties": false }),
         )
     }
@@ -397,7 +641,7 @@ impl Tool for TtsFocusTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema::new(
             format!("mcp__{}__focus", self.server),
-            "Show the Local Models speech page (voices, download, test). Display only.",
+            "Show Local Models so the user can download and start mili-tts like other models. Display only.",
             json!({ "type": "object", "properties": {}, "additionalProperties": false }),
         )
     }
@@ -410,7 +654,7 @@ impl Tool for TtsFocusTool {
             &self.app_key,
             Some("worker"),
         ) {
-            Ok(_) => ToolOutcome::success("Local Models speech page opened"),
+            Ok(_) => ToolOutcome::success("Local Models opened"),
             Err(error) => ToolOutcome::failure(&name, error.code, error.message),
         }
     }
@@ -432,5 +676,32 @@ mod tests {
         assert_eq!(status["engine"], "mili-tts");
         assert_eq!(status["ready"], false);
         assert_eq!(status["voice"], xgrass_tts::DEFAULT_VOICE);
+    }
+
+    #[test]
+    fn set_voice_persists_normalized_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("xgrass.db")).unwrap();
+        let settings = Arc::new(std::sync::RwLock::new(Settings::default()));
+        let (events, _) = crate::events::ChatEventBus::channel(8);
+        let host = TtsHost::new(dir.path().join("tts"), settings, db, events);
+        assert_eq!(host.set_voice("linxi").unwrap(), "linxi");
+        assert_eq!(host.current_voice(), "linxi");
+        assert_eq!(host.set_voice("nope").unwrap(), xgrass_tts::DEFAULT_VOICE);
+        assert_eq!(host.current_voice(), xgrass_tts::DEFAULT_VOICE);
+    }
+
+    #[tokio::test]
+    async fn speak_next_without_a_stream_is_not_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("xgrass.db")).unwrap();
+        let settings = Arc::new(std::sync::RwLock::new(Settings::default()));
+        let (events, _) = crate::events::ChatEventBus::channel(8);
+        let host = TtsHost::new(dir.path().join("tts"), settings, db, events);
+        let error = host
+            .speak_next_json(json!({ "id": "missing" }))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, codes::NOT_FOUND);
     }
 }

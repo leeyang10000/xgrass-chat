@@ -1781,6 +1781,24 @@ test("a compact checkpoint becomes a folded transcript entry", () => {
   assert.equal(entries[2]?.kind, "assistant");
 });
 
+test("a compact checkpoint stored after the round sits above the reply", () => {
+  const { entries } = historyToEntries(
+    payload([
+      { role: "user", text: "你好", timestamp: 1 },
+      assistant({ text: "有事随时说", timestamp: 2 }),
+      { role: "compact", timestamp: 3, count: 48, summary: "earlier work" },
+    ]),
+  );
+  assert.deepEqual(
+    entries.map((entry) => entry.kind),
+    ["user", "compact", "assistant"],
+  );
+  const compact = entries[1];
+  assert.equal(compact?.kind, "compact");
+  if (compact?.kind !== "compact") throw new Error("not compact");
+  assert.equal(compact.count, 48);
+});
+
 test("duplicate compact checkpoints on the same fold collapse to one row", () => {
   const { entries } = historyToEntries(
     payload([

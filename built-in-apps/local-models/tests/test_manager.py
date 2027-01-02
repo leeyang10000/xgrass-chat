@@ -122,15 +122,25 @@ class ManagerTests(unittest.TestCase):
             self.assertEqual(env.host.identity_calls, 1)
             self.assertEqual(state["generation"], 1)
             self.assertEqual(state["models"], [])
-            self.assertEqual(len(state["runtimes"]), 1)
-            self.assertEqual(state["runtimes"][0]["id"], "host-onnxruntime")
-            self.assertEqual(state["runtimes"][0]["engine"], "onnxruntime")
+            self.assertEqual([item["id"] for item in state["catalog"]], ["mili-tts", "sensevoice-small"])
+            by_id = {item["id"]: item for item in state["catalog"]}
+            self.assertEqual([item["id"] for item in by_id["sensevoice-small"]["runtimes"]], ["host-onnxruntime"])
+            self.assertEqual(by_id["sensevoice-small"]["runtime"]["id"], "host-onnxruntime")
+            self.assertEqual(by_id["sensevoice-small"]["start"]["endpoint"], "/api/asr")
+            self.assertTrue(by_id["sensevoice-small"]["files"][0]["url"].startswith("https://modelscope.cn/"))
+            self.assertEqual([item["id"] for item in by_id["mili-tts"]["runtimes"]], ["host-mili-tts"])
+            self.assertEqual(by_id["mili-tts"]["runtime"]["id"], "host-mili-tts")
+            self.assertEqual(len(state["runtimes"]), 2)
+            self.assertEqual([item["id"] for item in state["runtimes"]], ["host-mili-tts", "host-onnxruntime"])
+            self.assertEqual(state["runtimes"][0]["engine"], "mili-tts")
             self.assertEqual(state["runtimes"][0]["status"], "ready")
+            self.assertEqual(state["runtimes"][1]["engine"], "onnxruntime")
+            self.assertEqual(state["runtimes"][1]["status"], "ready")
             self.assertEqual(state["downloads"], [])
             self.assertEqual(state["instances"], [])
             self.assertEqual(state["operations"], [])
             listed = env.manager.runtime_list({})["runtimes"]
-            self.assertEqual([item["id"] for item in listed], ["host-onnxruntime"])
+            self.assertEqual([item["id"] for item in listed], ["host-mili-tts", "host-onnxruntime"])
             self.assertEqual(env.manager.model_list({})["models"], [])
             # No absolute paths in the snapshot.
             self.assertNotIn(str(self.root), json.dumps(state))
@@ -139,6 +149,39 @@ class ManagerTests(unittest.TestCase):
             with self.assertRaises(ApiError) as ctx:
                 env.manager.state()
             self.assertEqual(ctx.exception.code, "SERVICE_FAILED")
+        finally:
+            env.close()
+
+    def test_model_reveal_opens_files_dir_without_leaking_path(self):
+        env = ManagerEnv(self.root)
+        opened = []
+        env.manager.open_path = opened.append
+        try:
+            model_id = "model-ready-1234567890"
+            env.store.write_model_manifest(
+                model_id,
+                {
+                    "name": "Ready",
+                    "engine": "llama.cpp",
+                    "mode": "chat",
+                    "files": [{"role": "main", "path": "a.gguf", "size": 3}],
+                },
+            )
+            files_dir = env.store.model_files_dir(model_id)
+            files_dir.mkdir(parents=True, exist_ok=True)
+            (files_dir / "a.gguf").write_bytes(b"abc")
+            calls_before = len(env.host.approval_calls)
+            result = env.manager.execute_action("model_reveal", {"model_id": model_id})
+            self.assertEqual(result, {"ok": True})
+            self.assertEqual(opened, [files_dir.resolve()])
+            self.assertNotIn(str(self.root), json.dumps(result))
+            self.assertEqual(len(env.host.approval_calls), calls_before)
+            with self.assertRaises(ApiError) as missing:
+                env.manager.execute_action("model_reveal", {"model_id": "missing-model-0000000000"})
+            self.assertEqual(missing.exception.code, "NOT_FOUND")
+            with self.assertRaises(ApiError) as extra:
+                env.manager.execute_action("model_reveal", {"model_id": model_id, "path": "/tmp"})
+            self.assertEqual(extra.exception.code, "INVALID_ARGUMENTS")
         finally:
             env.close()
 
@@ -247,11 +290,15 @@ class ManagerTests(unittest.TestCase):
             self.assertEqual(done["status"], "completed", done)
             env.downloads.wait_for(done["download_id"], timeout=5)
 
-            # Start engine.
+            # UI Start skips chat approval.
+            calls_before = len(env.host.approval_calls)
             op = env.manager.execute_action(
                 "engine_start", {"runtime_id": runtime_id, "model_ids": [model_id], "request_id": "start-1"}
             )
-            self.assertTrue(op["pending_approval"])
+            self.assertFalse(op["pending_approval"])
+            self.assertEqual(op["approval_state"], "not_required")
+            self.assertNotEqual(op["status"], "pending_approval")
+            self.assertEqual(len(env.host.approval_calls), calls_before)
             done = self.wait_op(env.manager, op["operation_id"])
             self.assertEqual(done["status"], "completed", done)
             instance_id = done["result"]["instance_id"]
@@ -305,7 +352,7 @@ class ManagerTests(unittest.TestCase):
             done = self.wait_op(env.manager, op["operation_id"])
             self.assertEqual(done["status"], "completed", done)
             leftover = env.manager.runtime_list({})["runtimes"]
-            self.assertEqual([item["id"] for item in leftover], ["host-onnxruntime"])
+            self.assertEqual([item["id"] for item in leftover], ["host-mili-tts", "host-onnxruntime"])
             self.assertFalse(env.store.runtime_dir_for(runtime_id).exists())
         finally:
             env.close()
@@ -495,6 +542,7 @@ class ManagerTests(unittest.TestCase):
                 "runtime_releases",
                 "runtime_list",
                 "model_files",
+                "model_catalog",
                 "model_list",
                 "operation_status",
                 "download_status",
@@ -515,6 +563,7 @@ class ManagerTests(unittest.TestCase):
                     "runtime_releases",
                     "runtime_list",
                     "model_files",
+                    "model_catalog",
                     "model_list",
                     "operation_status",
                     "download_status",
@@ -531,13 +580,30 @@ class ManagerTests(unittest.TestCase):
             status, payload = mcp.handle_message({"jsonrpc": "2.0", "id": 2, "method": "ping"})
             self.assertEqual(payload["result"], {})
             status, payload = mcp.handle_message({"jsonrpc": "2.0", "id": 3, "method": "tools/list"})
-            self.assertEqual(len(payload["result"]["tools"]), 14)
+            self.assertEqual(len(payload["result"]["tools"]), 15)
             status, payload = mcp.handle_message(
                 {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "model_list", "arguments": {}}}
             )
             self.assertFalse(payload["result"]["isError"])
             content = json.loads(payload["result"]["content"][0]["text"])
             self.assertEqual(content["models"], [])
+            status, payload = mcp.handle_message(
+                {"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "model_catalog", "arguments": {}}}
+            )
+            self.assertFalse(payload["result"]["isError"])
+            catalog = json.loads(payload["result"]["content"][0]["text"])
+            self.assertEqual([item["id"] for item in catalog["models"]], ["mili-tts", "sensevoice-small"])
+            self.assertEqual(catalog["models"][1]["start"]["endpoint"], "/api/asr")
+            status, payload = mcp.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 9,
+                    "method": "tools/call",
+                    "params": {"name": "model_download", "arguments": {"catalog_id": "missing-preset"}},
+                }
+            )
+            self.assertTrue(payload["result"]["isError"])
+            self.assertIn("NOT_FOUND", payload["result"]["content"][0]["text"])
             status, payload = mcp.handle_message(
                 {
                     "jsonrpc": "2.0",
@@ -616,6 +682,189 @@ class ManagerTests(unittest.TestCase):
             done = self.wait_op(env.manager, op["operation_id"])
             self.assertEqual(done["status"], "completed", done)
             self.assertNotIn("sv-small", env.host.loaded_onnx)
+        finally:
+            env.close()
+
+    def test_builtin_mili_tts_start_stop_uses_host_api(self):
+        env = ManagerEnv(self.root)
+        try:
+            with self.assertRaises(ApiError) as denied:
+                env.manager.execute_action("runtime_delete", {"runtime_id": "host-mili-tts"})
+            self.assertEqual(denied.exception.code, "INVALID_ARGUMENTS")
+            files = [
+                {"role": "main", "path": "mili-tts-zh-en-v0.3.0-trunk-pn1p0-q8_0.gguf"},
+                {"role": "yomi", "path": "mili-yomi-zh-q8_0.gguf"},
+                {"role": "voice", "path": "mili-tts-zh-en-v0.3.0-suqing-pn1p0-q8_0.film.gguf"},
+                {"role": "voice", "path": "mili-tts-zh-en-v0.3.0-linxi-pn1p0-q8_0.film.gguf"},
+                {"role": "voice", "path": "mili-tts-zh-en-v0.3.0-luchuan-pn1p0-q8_0.film.gguf"},
+            ]
+            env.store.write_model_manifest(
+                "mili-small",
+                {
+                    "name": "mili-tts",
+                    "engine": "mili-tts",
+                    "mode": "tts",
+                    "family": "mili",
+                    "source": "huggingface",
+                    "repo": "kevinzhow/mili-tts",
+                    "revision": "main",
+                    "identity_hash": "y" * 64,
+                    "total_bytes": 15,
+                    "files": [
+                        {
+                            "role": item["role"],
+                            "path": item["path"],
+                            "size": 3,
+                            "sha256": "a" * 64,
+                            "verification": "sha256",
+                            "source": "huggingface",
+                            "repo": "kevinzhow/mili-tts",
+                            "revision": "main",
+                            "remote_path": item["path"],
+                        }
+                        for item in files
+                    ],
+                },
+            )
+            for item in files:
+                target = env.store.model_files_dir("mili-small") / item["path"]
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(b"w" * 3)
+            # MCP engine_start still requests chat approval.
+            mcp_op = env.manager.engine_start(
+                {"runtime_id": "host-mili-tts", "model_ids": ["mili-small"], "request_id": "tts-mcp"}
+            )
+            self.assertTrue(mcp_op["pending_approval"])
+            done = self.wait_op(env.manager, mcp_op["operation_id"])
+            self.assertEqual(done["status"], "completed", done)
+            self.assertEqual(env.host.approval_calls[-1]["action"], "engine_start")
+            instance_id = done["result"]["instance_id"]
+            snap = env.manager.engine_status({"instance_id": instance_id})["instance"]
+            self.assertEqual(snap["status"], "ready")
+            self.assertEqual(snap["addresses"]["tts"], "http://127.0.0.1:9/api/tts")
+            self.assertIn("mili-small", env.host.loaded_tts)
+            stop = env.manager.execute_action("engine_stop", {"instance_id": instance_id, "request_id": "tts-mcp-stop"})
+            self.assertFalse(stop["pending_approval"])
+            done = self.wait_op(env.manager, stop["operation_id"])
+            self.assertEqual(done["status"], "completed", done)
+            self.assertNotIn("mili-small", env.host.loaded_tts)
+            # App UI start/stop skip approval.request.
+            calls_before = len(env.host.approval_calls)
+            op = env.manager.execute_action(
+                "engine_start",
+                {"runtime_id": "host-mili-tts", "model_ids": ["mili-small"], "request_id": "tts-start"},
+            )
+            self.assertFalse(op["pending_approval"])
+            self.assertEqual(op["approval_state"], "not_required")
+            self.assertEqual(len(env.host.approval_calls), calls_before)
+            done = self.wait_op(env.manager, op["operation_id"])
+            self.assertEqual(done["status"], "completed", done)
+            instance_id = done["result"]["instance_id"]
+            snap = env.manager.engine_status({"instance_id": instance_id})["instance"]
+            self.assertEqual(snap["status"], "ready")
+            self.assertIn("mili-small", env.host.loaded_tts)
+            op = env.manager.execute_action("engine_stop", {"instance_id": instance_id, "request_id": "tts-stop"})
+            self.assertFalse(op["pending_approval"])
+            self.assertEqual(len(env.host.approval_calls), calls_before)
+            done = self.wait_op(env.manager, op["operation_id"])
+            self.assertEqual(done["status"], "completed", done)
+            self.assertNotIn("mili-small", env.host.loaded_tts)
+        finally:
+            env.close()
+
+    def test_tts_status_and_set_voice_skip_approval(self):
+        env = ManagerEnv(self.root)
+        try:
+            status = env.manager.execute_action("tts_status", {})
+            self.assertEqual(status["voice"], "suqing")
+            self.assertEqual(status["engine"], "mili-tts")
+            self.assertEqual(len(status["voices"]), 3)
+            result = env.manager.execute_action("tts_set_voice", {"voice": "linxi", "model_id": "mili-small"})
+            self.assertEqual(result["voice"], "linxi")
+            self.assertEqual(env.host.tts_voice, "linxi")
+            self.assertEqual(env.manager.execute_action("tts_status", {})["voice"], "linxi")
+            snap = env.manager.state()
+            self.assertEqual(snap["tts_voice"], "linxi")
+            self.assertEqual(snap["tts_voices"]["mili-small"], "linxi")
+            self.assertEqual(len(env.host.approval_calls), 0)
+            with self.assertRaises(ApiError) as missing:
+                env.manager.execute_action("tts_set_voice", {})
+            self.assertEqual(missing.exception.code, "INVALID_ARGUMENTS")
+            with self.assertRaises(ApiError) as extra:
+                env.manager.execute_action("tts_status", {"voice": "linxi"})
+            self.assertEqual(extra.exception.code, "INVALID_ARGUMENTS")
+        finally:
+            env.close()
+
+    def test_mili_tts_start_reuses_last_selected_voice(self):
+        env = ManagerEnv(self.root)
+        try:
+            files = [
+                {"role": "main", "path": "mili-tts-zh-en-v0.3.0-trunk-pn1p0-q8_0.gguf"},
+                {"role": "yomi", "path": "mili-yomi-zh-q8_0.gguf"},
+                {"role": "voice", "path": "mili-tts-zh-en-v0.3.0-suqing-pn1p0-q8_0.film.gguf"},
+                {"role": "voice", "path": "mili-tts-zh-en-v0.3.0-linxi-pn1p0-q8_0.film.gguf"},
+                {"role": "voice", "path": "mili-tts-zh-en-v0.3.0-luchuan-pn1p0-q8_0.film.gguf"},
+            ]
+            env.store.write_model_manifest(
+                "mili-small",
+                {
+                    "name": "mili-tts",
+                    "engine": "mili-tts",
+                    "mode": "tts",
+                    "family": "mili",
+                    "source": "huggingface",
+                    "repo": "kevinzhow/mili-tts",
+                    "revision": "main",
+                    "identity_hash": "y" * 64,
+                    "total_bytes": 15,
+                    "files": [
+                        {
+                            "role": item["role"],
+                            "path": item["path"],
+                            "size": 3,
+                            "sha256": "a" * 64,
+                            "verification": "sha256",
+                            "source": "huggingface",
+                            "repo": "kevinzhow/mili-tts",
+                            "revision": "main",
+                            "remote_path": item["path"],
+                        }
+                        for item in files
+                    ],
+                },
+            )
+            for item in files:
+                target = env.store.model_files_dir("mili-small") / item["path"]
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(b"w" * 3)
+            env.manager.execute_action("tts_set_voice", {"voice": "luchuan", "model_id": "mili-small"})
+            self.assertEqual(env.host.tts_voice, "luchuan")
+            env.host.tts_voice = "suqing"
+            op = env.manager.execute_action(
+                "engine_start",
+                {"runtime_id": "host-mili-tts", "model_ids": ["mili-small"], "request_id": "tts-reuse"},
+            )
+            done = self.wait_op(env.manager, op["operation_id"])
+            self.assertEqual(done["status"], "completed", done)
+            self.assertEqual(env.host.tts_voice, "luchuan")
+            instance_id = done["result"]["instance_id"]
+            stop = env.manager.execute_action("engine_stop", {"instance_id": instance_id, "request_id": "tts-reuse-stop"})
+            done = self.wait_op(env.manager, stop["operation_id"])
+            self.assertEqual(done["status"], "completed", done)
+            op = env.manager.execute_action(
+                "engine_start",
+                {
+                    "runtime_id": "host-mili-tts",
+                    "model_ids": ["mili-small"],
+                    "voice": "linxi",
+                    "request_id": "tts-explicit",
+                },
+            )
+            done = self.wait_op(env.manager, op["operation_id"])
+            self.assertEqual(done["status"], "completed", done)
+            self.assertEqual(env.host.tts_voice, "linxi")
+            self.assertEqual(env.manager.state()["tts_voices"]["mili-small"], "linxi")
         finally:
             env.close()
 

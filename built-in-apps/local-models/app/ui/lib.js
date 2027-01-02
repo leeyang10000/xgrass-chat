@@ -11,7 +11,7 @@
   var ACTIVE = { starting: true, ready: true, stopping: true };
   var ACTIVE_DOWNLOAD = { queued: true, downloading: true, verifying: true, installing: true };
 
-  var DOWNLOAD_ENGINES = ["llama.cpp", "audio.cpp", "stable-diffusion.cpp", "onnxruntime"];
+  var DOWNLOAD_ENGINES = ["llama.cpp", "audio.cpp", "stable-diffusion.cpp", "onnxruntime", "mili-tts"];
   var SENSEVOICE_RECIPE = {
     source: "modelscope",
     repo: "iic/SenseVoiceSmall-onnx",
@@ -28,10 +28,29 @@
       "chn_jpn_yue_eng_ko_spectok.bpe.model": "other",
     },
   };
+  var MILI_TTS_RECIPE = {
+    source: "huggingface",
+    repo: "kevinzhow/mili-tts",
+    revision: "main",
+    engine: "mili-tts",
+    mode: "tts",
+    family: "mili",
+    name: "mili-tts",
+    files: {
+      "mili-tts-zh-en-v0.3.0-trunk-pn1p0-q8_0.gguf": "main",
+      "mili-yomi-zh-q8_0.gguf": "yomi",
+      "mili-tts-zh-en-v0.3.0-suqing-pn1p0-q8_0.film.gguf": "voice",
+      "mili-tts-zh-en-v0.3.0-linxi-pn1p0-q8_0.film.gguf": "voice",
+      "mili-tts-zh-en-v0.3.0-luchuan-pn1p0-q8_0.film.gguf": "voice",
+    },
+  };
 
   function categoryOf(model) {
     var engine = model && model.engine;
     var mode = model && (model.task || model.mode);
+    if (engine === "mili-tts") {
+      return { group: "audio", sub: "tts" };
+    }
     if (engine === "onnxruntime") {
       return { group: "audio", sub: mode || "asr" };
     }
@@ -66,6 +85,7 @@
       model.task,
       model.family,
       model.description,
+      model.catalog_id,
     ];
     (model.files || []).forEach(function (file) {
       if (file && file.path) parts.push(file.path);
@@ -119,6 +139,12 @@
       var item = list[i];
       if (item.kind === "model" && item.target_id === model.id) return item;
       if (model.download_id && item.id === model.download_id) return item;
+      var request = item.request || {};
+      if (item.kind === "model" && model.catalog_id && request.engine === model.engine && request.mode === model.mode) {
+        var files = request.files || [];
+        var repo = files.length ? files[0].repo : "";
+        if (repo && repo === model.repo) return item;
+      }
     }
     return null;
   }
@@ -134,6 +160,35 @@
     return Boolean(model.download_phase && ACTIVE_DOWNLOAD[model.download_phase]);
   }
 
+  function modelLifecycle(model, ctx) {
+    if (!model) return "not_downloaded";
+    ctx = ctx || {};
+    var instances = ctx.instances || [];
+    var downloads = ctx.downloads || [];
+    var operations = ctx.operations || [];
+    var active = activeInstancesForModel(instances, model && model.id);
+    if (active.some(function (item) {
+      return item.status === "starting";
+    })) {
+      return "starting";
+    }
+    if (active.some(function (item) {
+      return item.status === "ready" || item.status === "stopping";
+    })) {
+      return "running";
+    }
+    var pending = pendingOperationFor(model, { instances: instances, downloads: downloads, operations: operations });
+    var pendingKind = pending && pending.kind;
+    if (pendingKind === "engine_start") return "starting";
+    if (modelDownloading(model, downloads) || pendingKind === "model_download" || pendingKind === "download_cancel") {
+      return "downloading";
+    }
+    if (model && (model.status === "ready" || model.status === "partial" || model.status === "broken")) {
+      return "downloaded";
+    }
+    return "not_downloaded";
+  }
+
   function pendingOperationFor(model, ctx) {
     var ops = (ctx && ctx.operations) || [];
     var instances = (ctx && ctx.instances) || [];
@@ -147,6 +202,7 @@
         if (!op || op.status !== "pending_approval") return false;
         var ids = op.resource_ids || {};
         if (ids.model_id === model.id) return true;
+        if (model.catalog_id && ids.catalog_id === model.catalog_id) return true;
         if (Array.isArray(ids.model_ids) && ids.model_ids.indexOf(model.id) !== -1) return true;
         if (ids.download_id && latest && ids.download_id === latest.id) return true;
         if (latest && ids.download_id === latest.id) return true;
@@ -156,10 +212,57 @@
     );
   }
 
+  function catalogRuntimeList(model) {
+    if (!model) return [];
+    var catalog = model.catalog || null;
+    if (catalog && catalog.runtimes && catalog.runtimes.length) return catalog.runtimes;
+    if (model.runtimes && model.runtimes.length) return model.runtimes;
+    if (catalog && catalog.runtime) return [catalog.runtime];
+    if (model.runtime) return [model.runtime];
+    return [];
+  }
+
+  function runtimeMatchesSpec(runtime, spec) {
+    if (!runtime || !spec) return false;
+    if (spec.id) return runtime.id === spec.id;
+    if (spec.engine && runtime.engine !== spec.engine) return false;
+    if (spec.backend && runtime.backend !== spec.backend) return false;
+    if (spec.variant && runtime.variant !== spec.variant) return false;
+    return Boolean(spec.engine);
+  }
+
+  function preferredStartRuntimeId(model, runtimes) {
+    var candidates = compatibleRuntimes(model, runtimes);
+    if (!candidates.length) return "";
+    var catalogStart = model && model.catalog && model.catalog.start;
+    var wanted = (catalogStart && catalogStart.runtime_id) || (model && model.runtime && model.runtime.id);
+    if (!wanted) {
+      var specs = catalogRuntimeList(model);
+      var withId = specs.find(function (spec) {
+        return spec && spec.id;
+      });
+      if (withId) wanted = withId.id;
+    }
+    if (wanted) {
+      var match = candidates.find(function (runtime) {
+        return runtime.id === wanted;
+      });
+      if (match) return match.id;
+    }
+    return candidates[0].id;
+  }
+
   function compatibleRuntimes(model, runtimes) {
+    var specs = catalogRuntimeList(model);
     return (runtimes || [])
       .filter(function (runtime) {
-        return runtime && runtime.status === "ready" && runtime.engine === model.engine;
+        if (!runtime || runtime.status !== "ready") return false;
+        if (specs.length) {
+          return specs.some(function (spec) {
+            return runtimeMatchesSpec(runtime, spec);
+          });
+        }
+        return runtime.engine === model.engine;
       })
       .sort(function (a, b) {
         var av = String(a.variant || "");
@@ -169,11 +272,67 @@
       });
   }
 
+  function supportedRuntimes(model, runtimes) {
+    var specs = catalogRuntimeList(model);
+    var installed = runtimes || [];
+    var out = [];
+    var seen = {};
+    function push(item) {
+      var key = item.id ? "id:" + item.id : "spec:" + [item.engine, item.kind, item.backend, item.variant].join(":");
+      if (!item || seen[key]) return;
+      seen[key] = true;
+      out.push(item);
+    }
+    function fromInstalled(runtime, spec, prescribed) {
+      push({
+        id: runtime.id,
+        engine: runtime.engine || (spec && spec.engine),
+        kind: (spec && spec.kind) || (runtime.builtin ? "builtin" : "installed"),
+        prescribed: Boolean(prescribed),
+        builtin: Boolean(runtime.builtin || (spec && spec.kind === "builtin")),
+        status: runtime.status || "unknown",
+        tag: runtime.tag,
+        backend: runtime.backend || (spec && spec.backend),
+        variant: runtime.variant || (spec && spec.variant),
+      });
+    }
+    if (specs.length) {
+      specs.forEach(function (spec) {
+        var matches = installed.filter(function (runtime) {
+          return runtime && runtime.id && runtimeMatchesSpec(runtime, spec);
+        });
+        if (matches.length) {
+          matches.forEach(function (runtime) {
+            fromInstalled(runtime, spec, true);
+          });
+          return;
+        }
+        push({
+          id: spec.id || "",
+          engine: spec.engine,
+          kind: spec.kind,
+          prescribed: true,
+          builtin: spec.kind === "builtin",
+          status: "missing",
+          backend: spec.backend,
+          variant: spec.variant,
+        });
+      });
+      return out;
+    }
+    installed.forEach(function (runtime) {
+      if (runtime && runtime.id && runtime.engine === (model && model.engine)) fromInstalled(runtime, null, false);
+    });
+    return out;
+  }
+
   function primaryAction(model, ctx) {
     ctx = ctx || {};
     var active = activeInstancesForModel(ctx.instances, model.id);
     var pending = pendingOperationFor(model, ctx);
-    if (pending) return { key: "waiting_approval", kind: "waiting", disabled: true };
+    if (pending && pending.kind !== "engine_start" && pending.kind !== "engine_stop") {
+      return { key: "waiting_approval", kind: "waiting", disabled: true };
+    }
     var starting = active.find(function (item) {
       return item.status === "starting";
     });
@@ -229,6 +388,9 @@
       if (model.status === "ready") {
         return { key: "start", kind: "start", disabled: false };
       }
+    }
+    if (model.status === "available") {
+      return { key: "download", kind: "catalog_download", catalogId: model.catalog_id, disabled: false };
     }
     if (model.status === "ready") {
       if (compatibleRuntimes(model, ctx.runtimes).length === 0) {
@@ -457,6 +619,131 @@
     return { selected: selected, roles: roles };
   }
 
+  function miliTtsRoleForPath(path) {
+    var name = String(path || "").replace(/\\/g, "/").split("/").pop().toLowerCase();
+    if (MILI_TTS_RECIPE.files[name]) return MILI_TTS_RECIPE.files[name];
+    if (name.indexOf("yomi") !== -1) return "yomi";
+    if (name.indexOf("suqing") !== -1 || name.indexOf("linxi") !== -1 || name.indexOf("luchuan") !== -1 || name.indexOf("film") !== -1) {
+      return "voice";
+    }
+    if (name.endsWith(".gguf")) return "main";
+    return "voice";
+  }
+
+  function applyMiliTtsRecipe(files) {
+    var selected = {};
+    var roles = {};
+    (files || []).forEach(function (file) {
+      var name = String(file.path || "").replace(/\\/g, "/").split("/").pop();
+      if (MILI_TTS_RECIPE.files[name]) {
+        selected[file.path] = true;
+        roles[file.path] = MILI_TTS_RECIPE.files[name];
+      }
+    });
+    return { selected: selected, roles: roles };
+  }
+
+  function catalogMatches(entry, model) {
+    if (!entry || !model) return false;
+    if (model.catalog_id && model.catalog_id === entry.id) return true;
+    if (model.engine !== entry.engine) return false;
+    if ((entry.family || "") && (model.family || "") !== entry.family) return false;
+    if ((entry.repo || "") && (model.repo || "") !== entry.repo) return false;
+    return Boolean(entry.engine);
+  }
+
+  function catalogLabel(entry, lang) {
+    if (!entry) return "";
+    if (lang === "zh" && entry.name_zh) return entry.name_zh;
+    return entry.name || entry.id || "";
+  }
+
+  function catalogDescription(entry, lang) {
+    if (!entry) return "";
+    if (lang === "zh" && entry.description_zh) return entry.description_zh;
+    return entry.description || "";
+  }
+
+  function catalogAsModel(entry, lang) {
+    var files = (entry.files || []).map(function (file) {
+      return {
+        role: file.role,
+        path: file.path,
+        remote_path: file.path,
+        source: file.source || entry.source,
+        repo: file.repo || entry.repo,
+        revision: file.revision || entry.revision,
+        url: file.url,
+        size: file.size || 0,
+      };
+    });
+    return {
+      id: "catalog:" + entry.id,
+      catalog_id: entry.id,
+      catalog: entry,
+      catalog_only: true,
+      status: "available",
+      name: catalogLabel(entry, lang),
+      description: catalogDescription(entry, lang),
+      engine: entry.engine,
+      mode: entry.mode,
+      family: entry.family,
+      task: entry.task,
+      source: entry.source,
+      repo: entry.repo,
+      revision: entry.revision,
+      size_bytes: 0,
+      files: files,
+      runtime: entry.runtime,
+      runtimes: entry.runtimes || (entry.runtime ? [entry.runtime] : []),
+      start: entry.start,
+    };
+  }
+
+  function mergeCatalogModels(installed, catalog, lang) {
+    var remaining = (installed || []).slice();
+    var out = [];
+    (catalog || []).forEach(function (entry) {
+      var index = remaining.findIndex(function (model) {
+        return catalogMatches(entry, model);
+      });
+      if (index !== -1) {
+        var model = {};
+        Object.keys(remaining[index]).forEach(function (key) {
+          model[key] = remaining[index][key];
+        });
+        remaining.splice(index, 1);
+        model.catalog_id = entry.id;
+        model.catalog = entry;
+        var label = catalogLabel(entry, lang);
+        if (label) model.name = label;
+        var description = catalogDescription(entry, lang);
+        if (description) model.description = description;
+        if (entry.files && model.files) {
+          model.files = model.files.map(function (file) {
+            var match = entry.files.find(function (item) {
+              return item.path === file.remote_path || item.path === file.path;
+            });
+            if (!match || !match.url) return file;
+            var copy = {};
+            Object.keys(file).forEach(function (key) {
+              copy[key] = file[key];
+            });
+            copy.url = match.url;
+            return copy;
+          });
+        }
+        out.push(model);
+      } else {
+        out.push(catalogAsModel(entry, lang));
+      }
+    });
+    remaining.forEach(function (model) {
+      out.push(model);
+    });
+    return out;
+  }
+
   function wavFromBase64(raw) {
     var text = String(raw || "");
     var binary = typeof atob === "function" ? atob(text) : Buffer.from(text, "base64").toString("binary");
@@ -475,8 +762,13 @@
     latestDownloadForModel: latestDownloadForModel,
     isDownloadActive: isDownloadActive,
     modelDownloading: modelDownloading,
+    modelLifecycle: modelLifecycle,
     pendingOperationFor: pendingOperationFor,
+    catalogRuntimeList: catalogRuntimeList,
+    runtimeMatchesSpec: runtimeMatchesSpec,
     compatibleRuntimes: compatibleRuntimes,
+    preferredStartRuntimeId: preferredStartRuntimeId,
+    supportedRuntimes: supportedRuntimes,
     primaryAction: primaryAction,
     statusCounts: statusCounts,
     applyStatusFilter: applyStatusFilter,
@@ -496,8 +788,15 @@
     wavFromBase64: wavFromBase64,
     DOWNLOAD_ENGINES: DOWNLOAD_ENGINES,
     SENSEVOICE_RECIPE: SENSEVOICE_RECIPE,
+    MILI_TTS_RECIPE: MILI_TTS_RECIPE,
     sensevoiceRoleForPath: sensevoiceRoleForPath,
     applySenseVoiceRecipe: applySenseVoiceRecipe,
+    miliTtsRoleForPath: miliTtsRoleForPath,
+    applyMiliTtsRecipe: applyMiliTtsRecipe,
+    catalogMatches: catalogMatches,
+    catalogLabel: catalogLabel,
+    catalogAsModel: catalogAsModel,
+    mergeCatalogModels: mergeCatalogModels,
     ACTIVE: ACTIVE,
     ACTIVE_DOWNLOAD: ACTIVE_DOWNLOAD,
   };

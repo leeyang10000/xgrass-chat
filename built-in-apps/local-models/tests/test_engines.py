@@ -495,6 +495,35 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(stopped["status"], "stopped")
         self.assertNotIn("sv-small", host.loaded_onnx)
 
+    def test_mili_tts_start_loads_host_session_without_child(self):
+        host = helpers.FakeHostApi()
+        make_model(
+            self.store,
+            "mili-small",
+            engine="mili-tts",
+            mode="tts",
+            family="mili",
+            files=[
+                {"role": "main", "path": "mili-tts-zh-en-v0.3.0-trunk-pn1p0-q8_0.gguf"},
+                {"role": "yomi", "path": "mili-yomi-zh-q8_0.gguf"},
+                {"role": "voice", "path": "mili-tts-zh-en-v0.3.0-suqing-pn1p0-q8_0.film.gguf"},
+                {"role": "voice", "path": "mili-tts-zh-en-v0.3.0-linxi-pn1p0-q8_0.film.gguf"},
+                {"role": "voice", "path": "mili-tts-zh-en-v0.3.0-luchuan-pn1p0-q8_0.film.gguf"},
+            ],
+        )
+        helpers.FakeProcess.instances = []
+        sup = EngineSupervisor(self.store, helpers.FakeProcess, host_api=host, start_timeout=2.0)
+        snap = sup.start_instance("host-mili-tts", ["mili-small"])
+        self.assertEqual(snap["status"], "ready")
+        self.assertEqual(snap["engine"], "mili-tts")
+        self.assertEqual(snap["addresses"]["tts"], "http://127.0.0.1:9/api/tts")
+        self.assertTrue(host.loaded_tts["mili-small"]["files"]["trunk"].endswith("mili-tts-zh-en-v0.3.0-trunk-pn1p0-q8_0.gguf"))
+        self.assertTrue(host.loaded_tts["mili-small"]["files"]["suqing"].endswith("suqing-pn1p0-q8_0.film.gguf"))
+        self.assertEqual(helpers.FakeProcess.instances, [])
+        stopped = sup.stop_instance(snap["id"])
+        self.assertEqual(stopped["status"], "stopped")
+        self.assertNotIn("mili-small", host.loaded_tts)
+
 
 if __name__ == "__main__":
     unittest.main()

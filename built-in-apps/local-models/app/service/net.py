@@ -253,11 +253,26 @@ class HostApi:
     def asr_url(self) -> str:
         return f"http://{self.host}:{self.port}/api/asr"
 
+    def tts_url(self) -> str:
+        return f"http://{self.host}:{self.port}/api/tts"
+
     def onnx_load(self, payload: dict):
         return self.request("onnx.load", "POST", payload, timeout=135.0)
 
     def onnx_unload(self, payload: dict):
         return self.request("onnx.unload", "POST", payload, timeout=10.0)
+
+    def tts_load(self, payload: dict):
+        return self.request("tts.load", "POST", payload, timeout=135.0)
+
+    def tts_unload(self, payload: dict):
+        return self.request("tts.unload", "POST", payload, timeout=10.0)
+
+    def tts_status(self):
+        return self.request("tts.voice", "GET", None, timeout=10.0)
+
+    def tts_set_voice(self, payload: dict):
+        return self.request("tts.voice", "POST", payload, timeout=10.0)
 
 
 def fetch_json(url: str, allowed_hosts):

@@ -165,7 +165,7 @@ class ServerTests(unittest.TestCase):
             body={"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
             headers=headers,
         )
-        self.assertEqual(len(json.loads(body)["result"]["tools"]), 14)
+        self.assertEqual(len(json.loads(body)["result"]["tools"]), 15)
         status, _, body = self.request(
             "POST",
             "/mcp",

@@ -1,0 +1,27 @@
+{
+  "id": "mili-tts",
+  "name": "mili-tts",
+  "name_zh": "mili-tts",
+  "description": "On-device Chinese and English speech. Voices: Suqing, Linxi, Luchuan. Built-in host runtime.",
+  "description_zh": "端侧中英朗读。音色：苏晴、林溪、陆川。内置宿主运行时。",
+  "engine": "mili-tts",
+  "mode": "tts",
+  "family": "mili",
+  "source": "huggingface",
+  "repo": "kevinzhow/mili-tts",
+  "revision": "main",
+  "runtimes": [
+    { "id": "host-mili-tts", "kind": "builtin", "engine": "mili-tts" }
+  ],
+  "start": {
+    "runtime_id": "host-mili-tts",
+    "endpoint": "/api/tts"
+  },
+  "files": [
+    { "path": "mili-tts-zh-en/mili-tts-zh-en-v0.3.0-trunk-pn1p0-q8_0.gguf", "role": "main" },
+    { "path": "mili-yomi-zh/mili-yomi-zh-q8_0.gguf", "role": "yomi" },
+    { "path": "mili-tts-zh-en/mili-tts-zh-en-v0.3.0-suqing-pn1p0-q8_0.film.gguf", "role": "voice" },
+    { "path": "mili-tts-zh-en/mili-tts-zh-en-v0.3.0-linxi-pn1p0-q8_0.film.gguf", "role": "voice" },
+    { "path": "mili-tts-zh-en/mili-tts-zh-en-v0.3.0-luchuan-pn1p0-q8_0.film.gguf", "role": "voice" }
+  ]
+}

@@ -252,6 +252,36 @@ export async function dictationCancel(): Promise<void> {
   }
 }
 
+/** Play a mili-tts WAV clip through the OS output device in the GUI process. */
+export async function ttsPlayWav(bytes: Uint8Array): Promise<void> {
+  requireTauri();
+  await invoke("tts_play", { data: u8ToBase64(bytes) });
+}
+
+/** Append a later sentence onto the clip already playing. */
+export async function ttsEnqueueWav(bytes: Uint8Array): Promise<void> {
+  requireTauri();
+  await invoke("tts_enqueue", { data: u8ToBase64(bytes) });
+}
+
+export async function ttsFinish(): Promise<void> {
+  if (!isTauri) return;
+  try {
+    await invoke("tts_finish");
+  } catch {
+    // no session
+  }
+}
+
+export async function ttsStop(): Promise<void> {
+  if (!isTauri) return;
+  try {
+    await invoke("tts_stop");
+  } catch {
+    // no session
+  }
+}
+
 export async function windowChrome(): Promise<{
   radius: number;
   squareWhenMaximized: boolean;

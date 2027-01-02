@@ -211,10 +211,10 @@ fn read_optional_profile(
                 if require_non_negative && v < 0.0 {
                     return Err(format!("{val_key}[{i}] must be >= 0, got {v}"));
                 }
-                if let Some(limit) = max_abs_val
-                    && v.abs() > limit
-                {
-                    return Err(format!("{val_key}[{i}] magnitude {v} exceeds +/-{limit}"));
+                if let Some(limit) = max_abs_val {
+                    if v.abs() > limit {
+                        return Err(format!("{val_key}[{i}] magnitude {v} exceeds +/-{limit}"));
+                    }
                 }
             }
             Ok(Some((hz, vals)))

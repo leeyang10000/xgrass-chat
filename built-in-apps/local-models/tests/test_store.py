@@ -129,6 +129,9 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(scanned["host-onnxruntime"]["status"], "ready")
         self.assertEqual(scanned["host-onnxruntime"]["manifest"]["engine"], "onnxruntime")
         self.assertEqual(self.store.read_runtime_manifest("host-onnxruntime")["backend"], "cpu")
+        self.assertEqual(scanned["host-mili-tts"]["status"], "ready")
+        self.assertEqual(scanned["host-mili-tts"]["manifest"]["engine"], "mili-tts")
+        self.assertEqual(self.store.read_runtime_manifest("host-mili-tts")["backend"], "cpu")
 
 
 if __name__ == "__main__":

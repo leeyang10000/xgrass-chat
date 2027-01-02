@@ -129,6 +129,7 @@ import {
   applyCompactJob,
   compactCommandError,
   compactJobErrorMessage,
+  normalizeCompactRows,
 } from "./lib/compactJob";
 import { CompactRow, ReminderRow, UserRow } from "./components/UserRow";
 import { TaskSidebar } from "./components/TaskSidebar";
@@ -1585,7 +1586,7 @@ export default function App() {
   const handleEvent = useCallback(
     (event: ChatEvent) => {
       if (event.type === "tts-play") {
-        void playTtsClip(event.id);
+        void playTtsClip(event.id, `clip:${event.id}`, event.duration_ms);
         return;
       }
       if (event.type === "composer-draft") {
@@ -2943,7 +2944,9 @@ export default function App() {
           height: node?.scrollHeight ?? 0,
           top: node?.scrollTop ?? 0,
         };
-        setEntries((previous) => [...converted.entries, ...previous]);
+        setEntries((previous) =>
+          normalizeCompactRows([...converted.entries, ...previous]),
+        );
       }
       hasOlderRef.current = Boolean(page.hasMore && page.beforeSeq != null);
       olderBeforeSeqRef.current = page.beforeSeq ?? null;

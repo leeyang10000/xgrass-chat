@@ -10,6 +10,7 @@ import {
   Gauge,
   History,
   List,
+  Loader2,
   Pencil,
   Settings,
   Square,
@@ -34,6 +35,7 @@ export type IconName =
   | "copy"
   | "speak"
   | "stopSpeak"
+  | "loader"
   | "alert"
   | "settings"
   | "help"
@@ -54,6 +56,7 @@ const ICONS: Record<IconName, LucideIcon> = {
   copy: Copy,
   speak: Volume2,
   stopSpeak: Square,
+  loader: Loader2,
   alert: TriangleAlert,
   settings: Settings,
   help: CircleHelp,

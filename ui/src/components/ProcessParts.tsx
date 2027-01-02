@@ -824,12 +824,17 @@ export function MessageActions({
             aria-label={speakLabel}
             title={speakLabel}
             aria-pressed={speaking}
+            aria-busy={speaking && speakingBusy}
             onClick={() => {
-              if (speaking && !speakingBusy) stopTts();
+              if (speaking) stopTts();
               else void speakText(text, speakKey);
             }}
           >
-            <Icon name={speaking && !speakingBusy ? "stopSpeak" : "speak"} size={16} />
+            <Icon
+              name={speakingBusy ? "loader" : speaking ? "stopSpeak" : "speak"}
+              size={16}
+              className={speakingBusy ? "spin" : undefined}
+            />
           </button>
         </>
       ) : null}

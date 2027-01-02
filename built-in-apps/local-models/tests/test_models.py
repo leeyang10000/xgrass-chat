@@ -497,6 +497,53 @@ class ModelPlanTests(unittest.TestCase):
             )
         self.assertEqual(ctx2.exception.code, "INVALID_ARGUMENTS")
 
+    def test_mili_tts_file_plan(self):
+        spec = validate_model_spec(
+            {
+                "name": "mili-tts",
+                "engine": "mili-tts",
+                "mode": "tts",
+                "family": "mili",
+                "files": [
+                    {"source": "huggingface", "repo": "kevinzhow/mili-tts", "path": "mili-tts-zh-en/mili-tts-zh-en-v0.3.0-trunk-pn1p0-q8_0.gguf", "role": "main"},
+                    {"source": "huggingface", "repo": "kevinzhow/mili-tts", "path": "mili-yomi-zh/mili-yomi-zh-q8_0.gguf", "role": "yomi"},
+                    {"source": "huggingface", "repo": "kevinzhow/mili-tts", "path": "mili-tts-zh-en/mili-tts-zh-en-v0.3.0-suqing-pn1p0-q8_0.film.gguf", "role": "voice"},
+                    {"source": "huggingface", "repo": "kevinzhow/mili-tts", "path": "mili-tts-zh-en/mili-tts-zh-en-v0.3.0-linxi-pn1p0-q8_0.film.gguf", "role": "voice"},
+                    {"source": "huggingface", "repo": "kevinzhow/mili-tts", "path": "mili-tts-zh-en/mili-tts-zh-en-v0.3.0-luchuan-pn1p0-q8_0.film.gguf", "role": "voice"},
+                ],
+            }
+        )
+        self.assertEqual(spec["family"], "mili")
+        self.assertEqual(spec["mode"], "tts")
+        with self.assertRaises(StoreError) as ctx:
+            validate_model_spec(
+                {
+                    "name": "mili-tts",
+                    "engine": "mili-tts",
+                    "mode": "tts",
+                    "family": "kokoro",
+                    "files": [
+                        {"source": "huggingface", "repo": "kevinzhow/mili-tts", "path": "mili-tts-zh-en-v0.3.0-trunk-pn1p0-q8_0.gguf", "role": "main"},
+                        {"source": "huggingface", "repo": "kevinzhow/mili-tts", "path": "mili-yomi-zh-q8_0.gguf", "role": "yomi"},
+                    ],
+                }
+            )
+        self.assertEqual(ctx.exception.code, "INVALID_ARGUMENTS")
+        with self.assertRaises(StoreError) as ctx2:
+            validate_model_spec(
+                {
+                    "name": "mili-tts",
+                    "engine": "mili-tts",
+                    "mode": "tts",
+                    "family": "mili",
+                    "files": [
+                        {"source": "huggingface", "repo": "kevinzhow/mili-tts", "path": "mili-tts-zh-en-v0.3.0-trunk-pn1p0-q8_0.gguf", "role": "main"},
+                        {"source": "huggingface", "repo": "kevinzhow/mili-tts", "path": "mili-yomi-zh-q8_0.gguf", "role": "yomi"},
+                    ],
+                }
+            )
+        self.assertEqual(ctx2.exception.code, "INVALID_ARGUMENTS")
+
 
 if __name__ == "__main__":
     unittest.main()

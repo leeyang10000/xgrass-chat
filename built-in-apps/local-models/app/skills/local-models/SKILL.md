@@ -1,19 +1,20 @@
 ---
 name: local-models
-description: Use when the user asks about local models managed by the built-in Local Models app (release:local-models) on every desktop host: on-device mili-tts voices, built-in ONNX Runtime SenseVoice ASR (ModelScope iic/SenseVoiceSmall-onnx), llama.cpp / audio.cpp / stable-diffusion.cpp runtimes, Hugging Face / ModelScope weights, or starting loopback inference. Prefer mcp__app-local-models-tts__speak over inventing a TTS pipeline. Do not transcribe audio yourself; start SenseVoice then the chat mic uses host /api/asr. Do not use for cloud model APIs or remote inference.
+description: Use when the user asks about local models managed by the built-in Local Models app (release:local-models) on every desktop host: mili-tts (Hugging Face kevinzhow/mili-tts, builtin runtime host-mili-tts), SenseVoice ASR (ModelScope iic/SenseVoiceSmall-onnx, host-onnxruntime), llama.cpp / audio.cpp / stable-diffusion.cpp runtimes, Hugging Face / ModelScope weights, or starting loopback inference. Prefer mcp__app-local-models-tts__speak over inventing a TTS pipeline after mili-tts is started. Do not transcribe audio yourself; start SenseVoice then the chat mic uses host /api/asr. Do not use for cloud model APIs or remote inference.
 ---
 
 # Local Models app (release:local-models)
 
 This skill drives the built-in **Local Models** app through its Host MCP servers.
-The app manages on-device mili-tts voices (host process), a built-in ONNX
-Runtime (host process, no ZIP), official Windows x64 llama.cpp / audio.cpp /
+The app manages on-device mili-tts and SenseVoice as catalog models (host
+process, no ZIP), official Windows x64 llama.cpp / audio.cpp /
 stable-diffusion.cpp packages, model files and local engine processes under
 `$XGRASS_APP_DATA/models/<model-id>/` and `$XGRASS_APP_DATA/runtime/<runtime-id>/`.
 It never transcribes or runs llama/audio/sd inference for the user and never
 changes chat models. Host TTS tools appear only while Local Models is running;
-chat Speak uses `/api/tts` without this app. Chat microphone uses host
-`GET/POST /api/asr` when a SenseVoice session is loaded.
+chat Speak uses `/api/tts` only after mili-tts is started with
+`host-mili-tts`. Chat microphone uses host `GET/POST /api/asr` when a
+SenseVoice session is loaded.
 
 ## 1. Before calling tools
 
@@ -45,11 +46,18 @@ Read-only tools are safe to call immediately:
 - `runtime_releases(engine, backend?, tag?)` — list official Windows x64
   packages, variants, dependencies, sizes and checksum availability. `latest`
   is resolved to an exact tag before any approval request. Does **not** apply
-  to `onnxruntime` (built-in host runtime `host-onnxruntime`, always ready).
+  to `onnxruntime` (`host-onnxruntime`) or `mili-tts` (`host-mili-tts`); both
+  built-in host runtimes are always ready.
 - `runtime_list(runtime_id?)` — installed runtimes, status and occupying
-  instances; works offline. Always includes `host-onnxruntime`.
+  instances; works offline. Always includes `host-onnxruntime` and
+  `host-mili-tts`.
 - `model_list(model_id?, engine?)` — locally managed models, components,
   modes, status and occupying instances.
+- `model_catalog(catalog_id?)` — bundled Model Center presets with download
+  file URLs, supported `runtimes[]` (a model may list more than one), default
+  `runtime` / `start.runtime_id`, and start endpoint/command. Works offline.
+  Use these ids with `model_download({catalog_id})` instead of inventing file
+  lists. Pick a ready runtime from that list when calling `engine_start`.
 - `model_files(source, repo, revision?, prefix?, cursor?, limit?)` — list files
   in a public Hugging Face (`huggingface`) or ModelScope (`modelscope`)
   repository. Default page size is 50, max 200; follow `next_cursor`.
@@ -96,23 +104,29 @@ All write tools return immediately after preflight with `operation_id` and
    instance has an address. Starting can take up to 300 seconds on large
    models; loading / lazy-registered states are not ready.
 6. **Deliver the address.** Report the returned loopback address such as
-   `http://127.0.0.1:<port>/v1` (llama/audio/sd) or host `/api/asr` for
-   onnxruntime, and remind the user that it is **only reachable on the machine
-   running the harness**. State which engine, backend, model and instance id
-   are running. Do not call the inference API yourself and do not claim that
-   inference was tested or works on the GPU; only the engine's readiness probe
-   was verified. For SenseVoice, tell the user the chat microphone will use
-   host ASR while that session is loaded.
+   `http://127.0.0.1:<port>/v1` (llama/audio/sd), host `/api/asr` for
+   onnxruntime, or host `/api/tts` for mili-tts, and remind the user that it is
+   **only reachable on the machine running the harness**. State which engine,
+   backend, model and instance id are running. Do not call the inference API
+   yourself and do not claim that inference was tested or works on the GPU;
+   only the engine's readiness probe was verified. For SenseVoice, tell the
+   user the chat microphone will use host ASR while that session is loaded.
+   For mili-tts, tell the user chat Speak uses host `/api/tts` while that
+   session is loaded.
 7. **Stop / delete and verify.** `engine_stop(instance_id)` stops only that
    instance's process tree; multiple instances of the same model are separate
    and must be stopped by their own `instance_id`. After approval, re-read
-   `engine_status(instance_id)` to confirm `stopped`. `model_delete` /
-   `runtime_delete` fail with `RESOURCE_BUSY` while an instance or download
-   uses them; stop/delete in the right order and re-read the lists to confirm.
+   `engine_status(instance_id)` to confirm `stopped`. `model_delete` permanently
+   removes `$XGRASS_APP_DATA/models/<model-id>/` (manifest, `files/` and work
+   dirs) after chat approval. `runtime_delete` removes the managed runtime
+   directory. Both fail with `RESOURCE_BUSY` while an instance or download uses
+   them; stop/delete in the right order and re-read the lists to confirm. The
+   Model Center ⋯ menu and details dialog can open the local files folder in
+   the system file manager; that is a UI-only action and is not an MCP tool.
 
 ## 4. Tool arguments and examples
 
-### Four engine starters
+### Five engine starters
 
 - **llama.cpp** — one main GGUF (or a complete shard set), optional mmproj for
   vision. Modes: `chat`, `vision`, `embedding`, `rerank`.
@@ -169,32 +183,31 @@ All write tools return immediately after preflight with `operation_id` and
   ```
 
 - **onnxruntime** — built-in host ONNX Runtime (CPU) on Windows, macOS and
-  Linux, including Apple Silicon. Do **not** call `runtime_install`. Download
-  FunASR SenseVoice Small ONNX from ModelScope, then start with
-  `runtime_id: "host-onnxruntime"`. One ASR model per instance. Start asks the
-  host to `onnx.load` those files; the instance address is this harness
-  `http://127.0.0.1:<host-port>/api/asr`. Chat microphone uses that endpoint
-  while the session is loaded. MCP still does not transcribe.
+  Linux, including Apple Silicon. Do **not** call `runtime_install`. Read
+  `model_catalog` for `sensevoice-small` (files, `host-onnxruntime`, start
+  `/api/asr`), then download with `catalog_id`. One ASR model per instance.
+  Start asks the host to `onnx.load` those files; the instance address is this
+  harness `http://127.0.0.1:<host-port>/api/asr`. Chat microphone uses that
+  endpoint while the session is loaded. MCP still does not transcribe.
   ```json
-  model_download({
-    "name": "SenseVoice Small",
-    "engine": "onnxruntime",
-    "mode": "asr",
-    "family": "sensevoice",
-    "files": [
-      { "source": "modelscope", "repo": "iic/SenseVoiceSmall-onnx", "revision": "master",
-        "path": "model_quant.onnx", "role": "main" },
-      { "source": "modelscope", "repo": "iic/SenseVoiceSmall-onnx", "revision": "master",
-        "path": "tokens.json", "role": "tokenizer" },
-      { "source": "modelscope", "repo": "iic/SenseVoiceSmall-onnx", "revision": "master",
-        "path": "config.yaml", "role": "config" },
-      { "source": "modelscope", "repo": "iic/SenseVoiceSmall-onnx", "revision": "master",
-        "path": "am.mvn", "role": "other" },
-      { "source": "modelscope", "repo": "iic/SenseVoiceSmall-onnx", "revision": "master",
-        "path": "chn_jpn_yue_eng_ko_spectok.bpe.model", "role": "other" }
-    ]
-  })
+  model_catalog({ "catalog_id": "sensevoice-small" })
+  model_download({ "catalog_id": "sensevoice-small" })
   engine_start({ "runtime_id": "host-onnxruntime", "model_ids": ["sensevoice-small-..."] })
+  ```
+
+- **mili-tts** — built-in host mili-tts on Windows, macOS and Linux, including
+  Apple Silicon. Do **not** call `runtime_install`. Read `model_catalog` for
+  `mili-tts` (Hugging Face `kevinzhow/mili-tts` trunk + yomi +
+  suqing/linxi/luchuan FiLM adapters, `host-mili-tts`, start `/api/tts`), then
+  download with `catalog_id`. One TTS model per instance. Start asks the host
+  to `tts.load` those files; the instance address is this harness
+  `http://127.0.0.1:<host-port>/api/tts`. Chat Speak uses that endpoint while
+  the session is loaded. Weights live under the app model directory like every
+  other catalog download, not `$XGRASS_HOME/tts/`.
+  ```json
+  model_catalog({ "catalog_id": "mili-tts" })
+  model_download({ "catalog_id": "mili-tts" })
+  engine_start({ "runtime_id": "host-mili-tts", "model_ids": ["mili-tts-..."] })
   ```
 
 ### Runtime install
@@ -246,24 +259,29 @@ arbitrary source.
   models/runtimes remain, interrupted downloads do not auto-resume, and old
   running instances never come back automatically.
 
-## 6. Host mili-tts (Speech page)
+## 6. Host mili-tts (catalog model)
 
-The Speech page lives inside Local Models. Synthesis runs in the host with
-[mili-tts](https://github.com/kevinzhow/mili-tts): bilingual (zh/en) GGUF trunk,
-`mili-yomi-zh`, and FiLM voice adapters. Audio is 24 kHz WAV. Weights cache
-under `$XGRASS_HOME` `tts/`, not the app's model directory.
+Synthesis runs in the host with [mili-tts](https://github.com/kevinzhow/mili-tts):
+bilingual (zh/en) GGUF trunk, `mili-yomi-zh`, and FiLM voice adapters. Audio is
+24 kHz WAV. Download and start it like SenseVoice: `model_download` into the
+app model directory, then `engine_start` with `runtime_id: "host-mili-tts"`.
+Do not download into `$XGRASS_HOME/tts/`. Chat Speak stays on `/api/tts` and is
+ready only after that catalog model is loaded.
 
 The manifest also declares `mcp: [{ "name": "tts", "command": "host" }]`,
 exposed as `app-local-models-tts` while the app is running:
 
-- `mcp__app-local-models-tts__voices` — list voices and whether models are on disk.
-- `mcp__app-local-models-tts__ensure` — download missing GGUF files into the host
-  TTS cache. Do this once before the first speak if `ready` is false.
+- `mcp__app-local-models-tts__voices` — list voices and whether the catalog
+  model is loaded in the host.
+- `mcp__app-local-models-tts__ensure` — return status only. It does **not**
+  download weights. If `ready` is false, download `kevinzhow/mili-tts` in
+  Local Models and start it with `host-mili-tts`.
 - `mcp__app-local-models-tts__speak` `{ "text": string, "voice"?: "suqing"|"linxi"|"luchuan" }`
   — synthesize and play on the host. Keep `text` under 8000 characters.
   Returns `id`, `voice`, `durationMs`. It does not return WAV bytes.
-- `mcp__app-local-models-tts__focus` — show Local Models on the Speech page
-  (voices, download, test). Display only.
+  Fails until mili-tts is started in Local Models.
+- `mcp__app-local-models-tts__focus` — show Local Models so the user can
+  download and start mili-tts like other models. Display only.
 
 Voices:
 
@@ -271,14 +289,15 @@ Voices:
 - `linxi` (林溪) — female
 - `luchuan` (陆川) — male
 
-The selected voice is a host setting shared with the chat Speak button.
+The selected voice is a host setting (`ttsVoice`) shared with the chat Speak
+button.
 
 Use `speak` when the user asks to hear a reply, read a paragraph aloud, or
-preview a voice. Do not speak every assistant turn. Do not claim the models
-are ready until `voices` or `ensure` says `ready: true`. There is no cloud TTS
-and no extra API key. Weights come from Hugging Face `kevinzhow/mili-tts`
-(override the hub with `HF_ENDPOINT` if needed). Chat Speak uses `/api/tts` on
-the host and does not need this MCP.
+preview a voice. Do not speak every assistant turn. Do not claim the engine is
+ready until `voices` says `ready: true`. There is no cloud TTS and no extra
+API key. Weights come from Hugging Face `kevinzhow/mili-tts` (override the hub
+with `HF_ENDPOINT` if needed). Chat Speak uses `/api/tts` on the host and does
+not need this MCP, but it still needs the catalog model loaded.
 
 `app open` only displays the UI. Host TTS tools are available on the **next**
 worker turn after Local Models is running. The iframe uses `#ttsAccess` /
@@ -303,5 +322,6 @@ app inbox token. The Python `/v1` proxy stays on
   performance. Only report what the tools return: readiness, load mode,
   backend, loopback address and sanitized errors.
 - Never transcribe audio yourself, never call `/api/asr/transcribe`, and never
-  delete `host-onnxruntime`. Start SenseVoice through `engine_start`; the chat
-  microphone uses host ASR while that session is loaded.
+  delete `host-onnxruntime` or `host-mili-tts`. Start SenseVoice and mili-tts
+  through `engine_start`; the chat microphone uses host ASR and chat Speak uses
+  host TTS while those sessions are loaded.

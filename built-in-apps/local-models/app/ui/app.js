@@ -5,8 +5,6 @@
   var Theme = window.XgrassTheme || null;
   var base = window.location.pathname.split("/ui/")[0];
   var API = base + "/local-models/v1";
-  var ttsAccess = Lib.parseAccessHash(window.location.hash, "ttsAccess");
-  var ttsApi = Lib.hostCapabilityBase(window.location.pathname, "tts");
 
   // ---------------------------------------------------------------------------
   // Icons (inline SVG, currentColor)
@@ -22,7 +20,7 @@
     filter: '<path d="M4 6h16M7 12h10M10 18h4"/>',
     plus: '<path d="M12 5v14M5 12h14"/>',
     chevron: '<path d="m7 10 5 5 5-5"/>',
-    more: '<circle cx="6" cy="12" r="1.4"/><circle cx="12" cy="12" r="1.4"/><circle cx="18" cy="12" r="1.4"/>',
+    more: '<circle cx="6" cy="12" r="1.7" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.7" fill="currentColor" stroke="none"/><circle cx="18" cy="12" r="1.7" fill="currentColor" stroke="none"/>',
     copy: '<rect x="8" y="8" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/>',
     play: '<path d="M8 5.5v13l10-6.5z"/>',
     stop: '<rect x="7" y="7" width="10" height="10" rx="1.5"/>',
@@ -34,7 +32,7 @@
     arrowUp: '<path d="M12 19V5M6.5 10.5 12 5l5.5 5.5"/>',
     arrowDown: '<path d="M12 5v14M6.5 13.5 12 19l5.5-5.5"/>',
     folder: '<path d="M4 7a2 2 0 0 1 2-2h4l2 2h6a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z"/>',
-    speaker: '<path d="M11 5 6 9H3v6h3l5 4z"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/>',
+    sliders: '<path d="M4 8h10M18 8h2M14 6v4M4 16h4M10 16h10M8 14v4"/>',
   };
 
   function iconSvg(name, size) {
@@ -66,7 +64,6 @@
     en: {
       "brand": "Local Models",
       "nav.models": "Models",
-      "nav.speech": "Speech",
       "nav.runtimes": "Runtimes",
       "nav.instances": "Services",
       "nav.downloads": "Downloads",
@@ -103,7 +100,7 @@
       "sub.rerank": "Rerank",
       "sub.image": "Image",
       "tabs.all": "All",
-      "tabs.installed": "Installed",
+      "tabs.installed": "Downloaded",
       "tabs.running": "Running",
       "tabs.downloading": "Downloading",
       "status.ready": "Ready",
@@ -123,6 +120,10 @@
       "status.cancelled": "Cancelled",
       "status.denied": "Denied",
       "status.expired": "Expired",
+      "status.not_downloaded": "Not downloaded",
+      "status.downloaded": "Downloaded",
+      "status.available": "Available",
+      "status.missing": "Not installed",
       "status.loading": "Loading…",
       "status.canceling": "Cancelling…",
       "mode.chat": "Chat",
@@ -132,6 +133,7 @@
       "mode.tts": "Text to speech",
       "mode.asr": "Speech recognition",
       "mode.image": "Image generation",
+      "action.download": "Download",
       "action.downloadModel": "Download model",
       "action.installRuntime": "Install runtime",
       "action.start": "Start",
@@ -148,6 +150,8 @@
       "action.copyName": "Copy name",
       "action.more": "More actions",
       "action.details": "Details",
+      "action.manage": "Manage",
+      "action.openFolder": "Open folder",
       "action.startSettings": "Start settings",
       "action.relatedServices": "Related services",
       "action.delete": "Delete",
@@ -162,7 +166,7 @@
       "action.clearFilters": "Clear filters",
       "action.refresh": "Refresh",
       "empty.models.title": "No local models yet",
-      "empty.models.hint": "Download a model from Hugging Face or ModelScope to get started. Approval happens in the chat card.",
+      "empty.models.hint": "Choose a preset below or download from Hugging Face or ModelScope. Approval happens in the chat card.",
       "empty.filtered.title": "No models match this view",
       "empty.filtered.hint": "Try a different search, category, status or filter.",
       "empty.status.title": "No models in this status",
@@ -200,6 +204,32 @@
       "detail.verification.local_only": "local_only (sha256 computed locally)",
       "detail.verification.sha256": "SHA-256 (repository metadata)",
       "detail.verification.sha256_declared": "SHA-256 (declared)",
+      "detail.runtime": "Runtime",
+      "detail.runtimes": "Supported runtimes",
+      "detail.runtimeBuiltin": "built-in",
+      "detail.runtimeMissing": "No compatible {engine} runtime is installed.",
+      "detail.start": "Start",
+      "detail.startHost": "Loads into the host at {endpoint}. No child port.",
+      "detail.startPort": "Start with runtime {runtime}. Loopback port is assigned automatically unless you set one.",
+      "detail.fileLink": "Open file URL",
+      "detail.catalog": "Preset",
+      "detail.about": "About",
+      "detail.noDescription": "No description for this model.",
+      "detail.filesDir": "Local files",
+      "detail.deleteHint": "Delete permanently removes the managed model directory and its files.",
+      "manage.title": "Manage",
+      "manage.voice": "Voice",
+      "manage.voiceHint": "Pick a voice, then Start. Starting later from the card reuses this voice.",
+      "manage.voiceSaved": "Voice set to {voice}.",
+      "manage.noVoiceAsr": "This is a speech-recognition model. It has no speaking voice to switch.",
+      "manage.noVoiceFixed": "This model has no switchable voice. Voice, if any, is fixed when the model starts.",
+      "manage.loaded": "mili-tts is running. Changing the voice applies to the next Speak.",
+      "manage.notLoaded": "Start uses the voice selected here. Later card Start uses the same voice.",
+      "manage.gender.female": "Female",
+      "manage.gender.male": "Male",
+      "voice.suqing": "Suqing",
+      "voice.linxi": "Linxi",
+      "voice.luchuan": "Luchuan",
       "detail.occupied": "In use by {ids}. Stop those services before deleting.",
       "detail.pending": "Waiting for approval in chat.",
       "detail.copy": "Copy name",
@@ -227,10 +257,16 @@
       "download.needName": "A display name is required.",
       "download.needFamily": "Audio models require a family.",
       "download.sensevoice": "Prefill SenseVoice Small (ModelScope)",
-      "download.sensevoiceHint": "Host ONNX Runtime. Download iic/SenseVoiceSmall-onnx, then start it with the built-in runtime.",
-      "runtimes.builtin": "Built-in ONNX Runtime (CPU). No ZIP install. Start a SenseVoice model to load it in the host.",
-      "runtimes.builtinName": "Built-in ONNX Runtime",
+      "download.militts": "Prefill mili-tts (Hugging Face)",
+      "download.hostRecipesHint": "Host engines need no ZIP. Prefill SenseVoice or mili-tts, then start with the matching built-in runtime.",
+      "download.catalogs": "Supported presets",
+      "download.catalogsHint": "Files, runtime and start command are defined in the model catalog. Approval happens in the chat card.",
+      "download.catalogAction": "Download {name}",
+      "runtimes.builtin": "Built-in host runtimes: ONNX Runtime for SenseVoice ASR and mili-tts for speech. No ZIP install.",
+      "runtimes.builtinNameOnnx": "Built-in ONNX Runtime",
+      "runtimes.builtinNameMili": "Built-in mili-tts",
       "start.hostAsr": "This engine loads into the host. Chat microphone uses GET/POST /api/asr on this harness (no child port).",
+      "start.hostTts": "This engine loads into the host. Chat Speak uses GET/POST /api/tts on this harness (no child port).",
       "download.role": "Role",
       "download.verification": "Verification: {v}",
       "download.waiting": "Waiting for approval in the chat card.",
@@ -314,6 +350,8 @@
       "toast.offline": "Connection lost. Retrying…",
       "toast.reset": "Filters and sort reset.",
       "toast.deleteBusy": "Cannot delete: {reason}",
+      "toast.folderOpened": "Opened the model folder.",
+      "toast.folderMissing": "This model has no local folder yet.",
       "toast.waiting": "Waiting for the chat approval card.",
       "toast.installedPreselect": "Engine {engine} selected. List versions and install a runtime; your model selection is kept.",
       "copy.addressHint": "Copy the ready loopback API address. Only available on the machine running the harness.",
@@ -325,37 +363,13 @@
       "reason.occupied": "in use by {ids}",
       "reason.pending": "waiting for approval",
       "reason.downloading": "download in progress",
+      "reason.notInstalled": "download the model first — there is no local folder yet",
       "action.retryDownload": "Retry download",
       "action.copyAddressShort": "Copy address",
-      "speech.voiceTitle": "Voice",
-      "speech.hint": "On-device mili-tts. Chinese and English share the same three voices.",
-      "speech.suqing": "Suqing",
-      "speech.linxi": "Linxi",
-      "speech.luchuan": "Luchuan",
-      "speech.female": "Female",
-      "speech.male": "Male",
-      "speech.modelsTitle": "Voice models",
-      "speech.ready": "Voices are downloaded and ready.",
-      "speech.missing": "Download the GGUF trunk, yomi model, and voice adapters to speak on this device.",
-      "speech.downloading": "Downloading models…",
-      "speech.download": "Download models",
-      "speech.tryTitle": "Try it",
-      "speech.tryLabel": "Text to speak",
-      "speech.placeholder": "Hello. 你好，这是端侧语音。",
-      "speech.speak": "Speak",
-      "speech.speaking": "Speaking…",
-      "speech.stop": "Stop",
-      "speech.needModels": "Download the models first.",
-      "speech.authMissing": "This page needs a host access token. Open Local Models from the apps list.",
-      "speech.authInvalid": "Host access expired. Close Local Models and open it again.",
-      "speech.fileTrunk": "Trunk",
-      "speech.fileYomi": "Yomi",
-      "speech.fileVoice": "Voice",
     },
     zh: {
       "brand": "本地模型",
       "nav.models": "模型中心",
-      "nav.speech": "语音",
       "nav.runtimes": "运行时",
       "nav.instances": "服务",
       "nav.downloads": "下载",
@@ -392,7 +406,7 @@
       "sub.rerank": "重排",
       "sub.image": "图像",
       "tabs.all": "全部",
-      "tabs.installed": "已安装",
+      "tabs.installed": "已下载",
       "tabs.running": "运行中",
       "tabs.downloading": "下载中",
       "status.ready": "已就绪",
@@ -412,6 +426,10 @@
       "status.cancelled": "已取消",
       "status.denied": "已拒绝",
       "status.expired": "已过期",
+      "status.not_downloaded": "未下载",
+      "status.downloaded": "已下载",
+      "status.available": "可下载",
+      "status.missing": "未安装",
       "status.loading": "加载中…",
       "status.canceling": "正在取消…",
       "mode.chat": "对话",
@@ -421,6 +439,7 @@
       "mode.tts": "语音合成",
       "mode.asr": "语音识别",
       "mode.image": "图像生成",
+      "action.download": "下载",
       "action.downloadModel": "下载模型",
       "action.installRuntime": "安装运行时",
       "action.start": "启动",
@@ -437,6 +456,8 @@
       "action.copyName": "复制名称",
       "action.more": "更多操作",
       "action.details": "详情",
+      "action.manage": "管理",
+      "action.openFolder": "打开目录",
       "action.startSettings": "启动设置",
       "action.relatedServices": "查看关联服务",
       "action.delete": "删除",
@@ -451,7 +472,7 @@
       "action.clearFilters": "清除筛选",
       "action.refresh": "刷新",
       "empty.models.title": "还没有本地模型",
-      "empty.models.hint": "从 Hugging Face 或 ModelScope 下载模型开始使用，提交后请在聊天审批卡片中确认。",
+      "empty.models.hint": "从下方预设选择，或从 Hugging Face / ModelScope 自行下载。提交后请在聊天审批卡片中确认。",
       "empty.filtered.title": "没有符合当前条件的模型",
       "empty.filtered.hint": "尝试修改搜索、分类、状态或筛选条件。",
       "empty.status.title": "该状态下没有模型",
@@ -489,6 +510,32 @@
       "detail.verification.local_only": "local_only（本地计算 SHA-256）",
       "detail.verification.sha256": "SHA-256（仓库元数据）",
       "detail.verification.sha256_declared": "SHA-256（提交声明）",
+      "detail.runtime": "运行时",
+      "detail.runtimes": "支持的运行时",
+      "detail.runtimeBuiltin": "内置",
+      "detail.runtimeMissing": "尚未安装兼容 {engine} 的运行时。",
+      "detail.start": "启动",
+      "detail.startHost": "加载到宿主 {endpoint}，无子进程端口。",
+      "detail.startPort": "使用运行时 {runtime} 启动。除非指定端口，否则自动分配本机回环端口。",
+      "detail.fileLink": "打开文件链接",
+      "detail.catalog": "预设",
+      "detail.about": "介绍",
+      "detail.noDescription": "这个模型还没有详细介绍。",
+      "detail.filesDir": "本地文件",
+      "detail.deleteHint": "删除会永久移除模型目录及其文件。",
+      "manage.title": "管理",
+      "manage.voice": "音色",
+      "manage.voiceHint": "选择音色后点启动。之后在卡片上启动时会沿用这次选择。",
+      "manage.voiceSaved": "已将音色设为{voice}。",
+      "manage.noVoiceAsr": "这是语音识别模型，没有可切换的朗读音色。",
+      "manage.noVoiceFixed": "这个模型没有可切换的音色。如有声音，在启动时即由权重决定。",
+      "manage.loaded": "mili-tts 正在运行。更换音色会用于下一次朗读。",
+      "manage.notLoaded": "启动使用这里选择的音色。之后在卡片上启动也会用同一音色。",
+      "manage.gender.female": "女声",
+      "manage.gender.male": "男声",
+      "voice.suqing": "苏晴",
+      "voice.linxi": "林溪",
+      "voice.luchuan": "陆川",
       "detail.occupied": "正在被 {ids} 占用，请先停止对应服务再删除。",
       "detail.pending": "等待聊天确认。",
       "download.title": "下载模型",
@@ -515,10 +562,16 @@
       "download.needName": "请输入展示名称。",
       "download.needFamily": "音频模型必须填写家族。",
       "download.sensevoice": "预填 SenseVoice Small（ModelScope）",
-      "download.sensevoiceHint": "使用宿主 ONNX Runtime。下载 iic/SenseVoiceSmall-onnx 后，用内置运行时启动即可。",
-      "runtimes.builtin": "内置 ONNX Runtime（CPU）。无需安装 ZIP。启动 SenseVoice 模型会加载到宿主进程。",
-      "runtimes.builtinName": "内置 ONNX Runtime",
+      "download.militts": "预填 mili-tts（Hugging Face）",
+      "download.hostRecipesHint": "宿主引擎无需安装 ZIP。预填 SenseVoice 或 mili-tts 后，用对应内置运行时启动即可。",
+      "download.catalogs": "支持的预设",
+      "download.catalogsHint": "文件链接、运行时和启动命令已写在模型目录中。提交后请在聊天审批卡片中确认。",
+      "download.catalogAction": "下载 {name}",
+      "runtimes.builtin": "内置宿主运行时：ONNX Runtime 用于 SenseVoice 语音识别，mili-tts 用于朗读。无需安装 ZIP。",
+      "runtimes.builtinNameOnnx": "内置 ONNX Runtime",
+      "runtimes.builtinNameMili": "内置 mili-tts",
       "start.hostAsr": "该引擎加载到宿主。聊天麦克风使用本机 GET/POST /api/asr（无子进程端口）。",
+      "start.hostTts": "该引擎加载到宿主。聊天朗读使用本机 GET/POST /api/tts（无子进程端口）。",
       "download.role": "角色",
       "download.verification": "校验：{v}",
       "download.waiting": "等待聊天审批卡片确认。",
@@ -602,6 +655,8 @@
       "toast.offline": "连接已断开，正在重试…",
       "toast.reset": "已重置筛选与排序。",
       "toast.deleteBusy": "无法删除：{reason}",
+      "toast.folderOpened": "已打开模型目录。",
+      "toast.folderMissing": "这个模型还没有本地目录。",
       "toast.waiting": "正在等待聊天审批卡片。",
       "toast.installedPreselect": "已预选引擎 {engine}，请查询版本并安装运行时；已选模型会保留。",
       "copy.addressHint": "复制本机回环 API 地址，仅在运行 harness 的机器上可用。",
@@ -613,32 +668,9 @@
       "reason.occupied": "正被 {ids} 占用",
       "reason.pending": "等待审批",
       "reason.downloading": "正在下载",
+      "reason.notInstalled": "尚未下载，没有本地目录",
       "action.retryDownload": "重试下载",
       "action.copyAddressShort": "复制地址",
-      "speech.voiceTitle": "音色",
-      "speech.hint": "端侧 mili-tts。中英共用苏晴、林溪、陆川三个音色。",
-      "speech.suqing": "苏晴",
-      "speech.linxi": "林溪",
-      "speech.luchuan": "陆川",
-      "speech.female": "女声",
-      "speech.male": "男声",
-      "speech.modelsTitle": "语音模型",
-      "speech.ready": "音色已下载，可以朗读。",
-      "speech.missing": "请先下载 GGUF 主干、读音模型和音色适配器。",
-      "speech.downloading": "正在下载模型…",
-      "speech.download": "下载模型",
-      "speech.tryTitle": "试听",
-      "speech.tryLabel": "朗读文本",
-      "speech.placeholder": "你好，这是端侧语音。Hello.",
-      "speech.speak": "朗读",
-      "speech.speaking": "正在朗读…",
-      "speech.stop": "停止",
-      "speech.needModels": "请先下载模型。",
-      "speech.authMissing": "当前页面缺少宿主访问令牌。请从应用列表重新打开本地模型。",
-      "speech.authInvalid": "宿主访问已过期。请关闭本地模型后重新打开。",
-      "speech.fileTrunk": "主干",
-      "speech.fileYomi": "读音",
-      "speech.fileVoice": "音色",
     },
   };
 
@@ -753,23 +785,10 @@
     dataError: "",
     runtimeForm: { engine: "llama.cpp", backend: "cuda", tag: "latest", variant: "", builds: null, loading: false, error: "" },
     runtimeSeq: 0,
-    startDraft: null,
     highlightInstance: null,
     gridSignature: "",
     focusInstance: null,
-    speech: {
-      status: null,
-      loading: true,
-      downloading: false,
-      speaking: false,
-      error: "",
-      authInvalid: !ttsAccess,
-      audio: null,
-    },
   };
-  if (Lib.parseAccessHash(window.location.hash, "view") === "speech") {
-    state.view = "speech";
-  }
   var dialogEl = byId("dialog");
   var dialogKeyHandler = null;
 
@@ -780,6 +799,17 @@
 
   function isBusy(key) {
     return Boolean(state.busy[key]);
+  }
+
+  function primaryBusyKey(action, model) {
+    if (!action || !model) return "";
+    if (action.key === "stop" || action.key === "cancel_start") return "stop:" + action.instanceId;
+    if (action.key === "cancel_download") return "cancel:" + (action.downloadId || model.download_id || model.id);
+    if (action.kind === "start") return "start:" + model.id;
+    if (action.kind === "catalog_download" || action.kind === "model_download" || action.kind === "model_download_manifest") {
+      return "primary:" + model.id;
+    }
+    return "primary:" + model.id;
   }
 
   function toast(message, isError) {
@@ -1026,11 +1056,6 @@
     search.setAttribute("aria-label", tr("search.placeholder"));
     byId("search-clear").setAttribute("aria-label", tr("search.clear"));
     byId("filter-close").setAttribute("aria-label", tr("action.close"));
-    var speechText = byId("speech-text");
-    if (speechText) {
-      speechText.setAttribute("placeholder", tr("speech.placeholder"));
-      if (!speechText.value) speechText.value = tr("speech.placeholder");
-    }
   }
 
   function renderNav() {
@@ -1092,7 +1117,7 @@
     var data = state.data;
     byId("summary-counts").textContent = data
       ? tr("summary", {
-          models: (data.models || []).length,
+          models: viewModels().length,
           instances: (data.instances || []).filter(function (item) {
             return item.status === "ready";
           }).length,
@@ -1182,6 +1207,11 @@
     };
   }
 
+  function viewModels() {
+    var data = state.data || {};
+    return Lib.mergeCatalogModels(data.models || [], data.catalog || [], lang);
+  }
+
   function statusLabel(status) {
     var key = "status." + status;
     var text = tr(key);
@@ -1211,23 +1241,13 @@
       return tr("action.manageInstances", { n: count });
     }
     if (action.key === "details") return tr("action.details");
+    if (action.key === "download") return tr("action.download");
     return tr("action.start");
   }
 
   function cardDisplayStatus(model, ctx) {
-    if (Lib.pendingOperationFor(model, ctx)) return { text: tr("status.pending"), cls: "lm-status-pending" };
-    var active = Lib.activeInstancesForModel(ctx.instances, model.id);
-    if (active.some(function (item) {
-      return item.status === "starting";
-    })) return { text: tr("status.starting"), cls: "lm-status-starting" };
-    if (active.some(function (item) {
-      return item.status === "stopping";
-    })) return { text: tr("status.stopping"), cls: "lm-status-pending" };
-    if (active.length) return { text: tr("status.running"), cls: "lm-status-running" };
-    if (Lib.modelDownloading(model, ctx.downloads)) return { text: tr("status.downloading"), cls: "lm-status-downloading" };
-    var latest = Lib.latestDownloadForModel(ctx.downloads, model);
-    if (latest && latest.phase === "failed") return { text: tr("status.failed"), cls: "lm-status-failed" };
-    return { text: statusLabel(model.status), cls: "lm-status-" + (model.status || "partial") };
+    var key = Lib.modelLifecycle(model, ctx);
+    return { text: tr("status." + key), cls: "lm-status-" + key };
   }
 
   function latestDownload(model, ctx) {
@@ -1273,7 +1293,14 @@
     var display = cardDisplayStatus(model, ctx);
     var meta = [];
     meta.push(modeLabel(model));
-    if (model.engine) meta.push(model.engine);
+    var catalog = model.catalog || null;
+    var runtimeSpecs = Lib.catalogRuntimeList(model);
+    if (runtimeSpecs.length) {
+      runtimeSpecs.forEach(function (spec) {
+        var label = spec.id || [spec.engine, spec.backend, spec.variant].filter(Boolean).join(" ");
+        if (label) meta.push(label);
+      });
+    } else if (model.engine) meta.push(model.engine);
     var quant = Lib.inferQuantization(model.files || []);
     if (quant) meta.push(tr("card.meta.quant") + " " + quant);
     if (model.source) meta.push(model.source === "huggingface" ? "Hugging Face" : model.source === "modelscope" ? "ModelScope" : model.source);
@@ -1311,6 +1338,10 @@
     var metaRow = el("div", { class: "lm-card-meta" }, meta.map(function (item) {
       return el("span", { text: item });
     }));
+    var description = model.description || "";
+    var descRow = el("div", { class: "lm-card-body" }, [
+      el("p", { class: "lm-card-desc", text: description, title: description || null }),
+    ]);
 
     var latest = latestDownload(model, ctx);
     var progress = buildProgress(model, latest);
@@ -1332,8 +1363,7 @@
       footLeft.appendChild(el("span", { class: "lm-progress-label", text: errorText, title: errorText }));
     }
 
-    var primaryKey = (action.kind === "start" || action.kind === "install_runtime" ? "act-inline:" : "act-inline:") + model.id + ":" + action.key;
-    var busyKey = action.key === "stop" || action.key === "cancel_start" ? "stop:" + action.instanceId : action.key === "cancel_download" ? "cancel:" + (action.downloadId || model.download_id || model.id) : "primary:" + model.id;
+    var busyKey = primaryBusyKey(action, model);
     var primaryDisabled = Boolean(action.disabled) || isBusy(busyKey);
     var primary = el(
       "button",
@@ -1343,9 +1373,9 @@
         "data-act": "primary",
         "data-model-id": model.id,
         "data-focus-key": "primary:" + model.id,
-        disabled: primaryDisabled,
+        disabled: isBusy(busyKey) ? true : null,
         "aria-disabled": primaryDisabled ? "true" : null,
-        title: primaryDisabled && action.key === "waiting_approval" ? tr("status.pending") : null,
+        title: action.key === "waiting_approval" ? tr("status.pending") : null,
       },
       [isBusy(busyKey) ? el("span", { class: "lm-spinner", "aria-hidden": "true" }) : null, primaryLabel(action, model, ctx)]
     );
@@ -1367,47 +1397,33 @@
       },
       iconSpan("more", 15)
     );
-    var actions = el("div", { class: "lm-card-actions" }, [primary, menuBtn]);
+    var moreWrap = el("div", { class: "lm-card-more", "data-menu-root": model.id }, [menuBtn]);
     if (state.menuFor === model.id) {
-      var active = Lib.activeInstancesForModel(ctx.instances, model.id);
-      var allInstances = (ctx.instances || []).filter(function (instance) {
-        return (instance.model_ids || []).indexOf(model.id) !== -1;
-      });
-      var occupied = (model.occupied_by || []).length > 0;
-      var pending = Lib.pendingOperationFor(model, ctx);
-      var deleteDisabled = occupied || Boolean(pending);
-      var deleteReason = occupied
-        ? tr("reason.occupied", { ids: (model.occupied_by || []).join(", ") })
-        : pending
-        ? tr("reason.pending")
-        : "";
-      var menu = el("div", { class: "lm-card-menu", role: "menu", "aria-label": tr("action.more") }, [
-        el("button", { type: "button", class: "lm-menu-item", role: "menuitem", "data-act": "open-detail", "data-model-id": model.id }, [iconSpan("info", 14), tr("action.details")]),
-        model.status === "ready"
-          ? el("button", { type: "button", class: "lm-menu-item", role: "menuitem", "data-act": "open-start", "data-model-id": model.id }, [iconSpan("play", 14), tr("action.startSettings")])
-          : null,
-        allInstances.length
-          ? el("button", { type: "button", class: "lm-menu-item", role: "menuitem", "data-act": "view-services", "data-model-id": model.id }, [iconSpan("server", 14), tr("action.relatedServices")])
-          : null,
-        el(
-          "button",
-          {
-            type: "button",
-            class: "lm-menu-item lm-danger",
-            role: "menuitem",
-            "data-act": "delete-model",
-            "data-model-id": model.id,
-            "aria-disabled": deleteDisabled ? "true" : null,
-            "data-reason": deleteReason || null,
-            title: deleteReason || tr("action.delete"),
-          },
-          [iconSpan("trash", 14), tr("action.delete")]
-        ),
-      ]);
-      actions.appendChild(menu);
+      var deleteBlock = deleteActionState(model, ctx);
+      moreWrap.appendChild(
+        el("div", { class: "lm-card-menu", role: "menu", "aria-label": tr("action.more") }, [
+          el("button", { type: "button", class: "lm-menu-item", role: "menuitem", "data-act": "open-detail", "data-model-id": model.id }, [iconSpan("info", 14), tr("action.details")]),
+          el("button", { type: "button", class: "lm-menu-item", role: "menuitem", "data-act": "open-manage", "data-model-id": model.id }, [iconSpan("sliders", 14), tr("action.manage")]),
+          el(
+            "button",
+            {
+              type: "button",
+              class: "lm-menu-item lm-danger",
+              role: "menuitem",
+              "data-act": "delete-model",
+              "data-model-id": model.id,
+              "aria-disabled": deleteBlock.disabled ? "true" : null,
+              "data-reason": deleteBlock.reason || null,
+              title: deleteBlock.reason || tr("detail.deleteHint"),
+            },
+            [iconSpan("trash", 14), tr("action.delete")]
+          ),
+        ])
+      );
     }
+    var actions = el("div", { class: "lm-card-actions" }, [primary, moreWrap]);
     var foot = el("div", { class: "lm-card-foot" }, [footLeft, actions]);
-    return el("article", { class: "lm-card", role: "listitem", "data-model-id": model.id }, [head, metaRow, foot]);
+    return el("article", { class: "lm-card" + (state.menuFor === model.id ? " is-menu-open" : ""), role: "listitem", "data-model-id": model.id }, [head, metaRow, descRow, foot]);
   }
 
   function computeGridSignature(models, ctx) {
@@ -1430,6 +1446,8 @@
           latest ? latest.phase : "",
           latest && latest.error ? latest.error.code + latest.error.message : "",
           (model.files || []).length,
+          state.menuFor === model.id ? "menu" : "",
+          isBusy(primaryBusyKey(action, model)) ? "busy" : "",
         ];
       })
     );
@@ -1552,7 +1570,7 @@
   function renderModelsView() {
     var data = state.data;
     var ctx = viewContext();
-    var models = (data && data.models) || [];
+    var models = viewModels();
     var filtered = Lib.filteredModels(models, state);
     var banner = byId("banner");
     var grid = byId("models-grid");
@@ -1612,6 +1630,7 @@
     sorted.forEach(function (model) {
       grid.appendChild(buildCard(model, ctx));
     });
+    positionOpenMenu();
   }
 
   function renderEmptyStateIfNeeded(models, filtered, sorted, empty, grid) {
@@ -1836,7 +1855,7 @@
           el("article", { class: "lm-row-card" }, [
             el("div", { class: "lm-row-top" }, [
               el("div", { class: "lm-row-main" }, [
-                el("span", { class: "lm-row-title", text: runtime.builtin ? tr("runtimes.builtinName") : (runtime.engine || "runtime") + " · " + (runtime.tag || "") + " · " + (runtime.variant || "") }),
+                el("span", { class: "lm-row-title", text: runtime.builtin ? builtinRuntimeLabel(runtime) : (runtime.engine || "runtime") + " · " + (runtime.tag || "") + " · " + (runtime.variant || "") }),
                 el("span", { class: "lm-row-sub", text: runtime.id }),
                 el("div", { class: "lm-kv" }, [
                   el("span", { text: statusText, class: runtime.status === "ready" ? "lm-status-ready" : runtime.status === "broken" ? "lm-status-broken" : "lm-status-pending" }),
@@ -2198,287 +2217,10 @@
   }
 
   // ---------------------------------------------------------------------------
-  // Speech (host mili-tts)
-  // ---------------------------------------------------------------------------
-  function speechApi(path, method, body) {
-    var url = ttsApi + (path ? "/" + path : "");
-    var headers = {
-      "x-tts-access": ttsAccess,
-      "Cache-Control": "no-store",
-    };
-    if (body !== undefined) headers["content-type"] = "application/json";
-    return fetch(url, {
-      method: method || "GET",
-      headers: headers,
-      cache: "no-store",
-      body: body === undefined ? undefined : JSON.stringify(body),
-    }).then(function (resp) {
-      if (resp.status === 401 || resp.status === 403) {
-        var authError = new Error("auth");
-        authError.authInvalid = true;
-        throw authError;
-      }
-      if (!resp.ok) {
-        return resp.text().then(function (text) {
-          var data = null;
-          try {
-            data = text ? JSON.parse(text) : null;
-          } catch (error) {
-            data = null;
-          }
-          var err = (data && data.error) || data || {};
-          throw {
-            status: resp.status,
-            code: err.code || "HTTP_" + resp.status,
-            message: err.message || resp.statusText || "Request failed",
-          };
-        });
-      }
-      if (resp.status === 204) return null;
-      return resp.json();
-    });
-  }
-
-  function stopSpeechAudio() {
-    if (state.speech.audio) {
-      state.speech.audio.pause();
-      state.speech.audio.src = "";
-      state.speech.audio = null;
-    }
-    state.speech.speaking = false;
-  }
-
-  function playSpeechWav(raw) {
-    stopSpeechAudio();
-    var blob = Lib.wavFromBase64(raw);
-    var url = URL.createObjectURL(blob);
-    var audio = new Audio(url);
-    state.speech.audio = audio;
-    state.speech.speaking = true;
-    audio.onended = function () {
-      URL.revokeObjectURL(url);
-      if (state.speech.audio === audio) {
-        state.speech.audio = null;
-        state.speech.speaking = false;
-        renderSpeechActions();
-      }
-    };
-    audio.onerror = function () {
-      URL.revokeObjectURL(url);
-      if (state.speech.audio === audio) {
-        state.speech.audio = null;
-        state.speech.speaking = false;
-        renderSpeechActions();
-      }
-    };
-    return audio.play();
-  }
-
-  function speechVoiceLabel(voice) {
-    var id = voice && voice.id;
-    if (id === "linxi") return tr("speech.linxi");
-    if (id === "luchuan") return tr("speech.luchuan");
-    return tr("speech.suqing");
-  }
-
-  function speechGenderLabel(voice) {
-    return voice && voice.gender === "male" ? tr("speech.male") : tr("speech.female");
-  }
-
-  function speechFileKindLabel(kind) {
-    if (kind === "yomi") return tr("speech.fileYomi");
-    if (kind === "voice") return tr("speech.fileVoice");
-    return tr("speech.fileTrunk");
-  }
-
-  function renderSpeechVoices() {
-    var group = byId("speech-voices");
-    if (!group) return;
-    group.setAttribute("aria-label", tr("speech.voiceTitle"));
-    group.replaceChildren();
-    var voices = (state.speech.status && state.speech.status.voices) || [
-      { id: "suqing", gender: "female" },
-      { id: "linxi", gender: "female" },
-      { id: "luchuan", gender: "male" },
-    ];
-    var selected = (state.speech.status && state.speech.status.voice) || "suqing";
-    voices.forEach(function (voice) {
-      group.appendChild(
-        el("button", {
-          type: "button",
-          class: "lm-voice",
-          role: "radio",
-          "aria-checked": voice.id === selected ? "true" : "false",
-          dataset: { act: "speech-voice", voice: voice.id },
-        }, [
-          el("span", { class: "lm-voice-name", text: speechVoiceLabel(voice) }),
-          el("span", { class: "lm-voice-meta", text: speechGenderLabel(voice) }),
-        ])
-      );
-    });
-  }
-
-  function renderSpeechFiles() {
-    var list = byId("speech-files");
-    if (!list) return;
-    list.replaceChildren();
-    var files = (state.speech.status && state.speech.status.files) || [];
-    files.forEach(function (file) {
-      var ready = Boolean(file.present);
-      list.appendChild(
-        el("li", {
-          class: "lm-speech-file",
-          dataset: { ready: ready ? "true" : "false" },
-        }, [
-          el("span", { text: speechFileKindLabel(file.kind) + " · " + file.id }),
-          el("span", {
-            class: "lm-speech-file-state",
-            text: ready ? Lib.formatBytes(file.bytes) : "—",
-          }),
-        ])
-      );
-    });
-    var ready = Boolean(state.speech.status && state.speech.status.ready);
-    byId("speech-models-status").textContent = state.speech.downloading
-      ? tr("speech.downloading")
-      : ready
-        ? tr("speech.ready")
-        : tr("speech.missing");
-    var download = byId("speech-download");
-    download.hidden = ready || state.speech.authInvalid;
-    download.disabled = state.speech.downloading;
-    download.replaceChildren(iconSpan("download"), document.createTextNode(tr("speech.download")));
-  }
-
-  function renderSpeechBanner() {
-    var banner = byId("speech-banner");
-    if (!banner) return;
-    if (state.speech.authInvalid) {
-      banner.hidden = false;
-      banner.className = "lm-banner is-error";
-      banner.textContent = ttsAccess ? tr("speech.authInvalid") : tr("speech.authMissing");
-      return;
-    }
-    if (state.speech.error) {
-      banner.hidden = false;
-      banner.className = "lm-banner is-error";
-      banner.textContent = state.speech.error;
-      return;
-    }
-    banner.hidden = true;
-    banner.className = "lm-banner";
-    banner.textContent = "";
-  }
-
-  function renderSpeechActions() {
-    var speak = byId("speech-speak");
-    var stop = byId("speech-stop");
-    if (!speak || !stop) return;
-    var ready = Boolean(state.speech.status && state.speech.status.ready);
-    speak.disabled = state.speech.speaking || state.speech.downloading || state.speech.authInvalid || !ready;
-    speak.replaceChildren(
-      iconSpan(state.speech.speaking ? "speaker" : "play"),
-      document.createTextNode(state.speech.speaking ? tr("speech.speaking") : tr("speech.speak"))
-    );
-    stop.hidden = !state.speech.speaking;
-    stop.textContent = tr("speech.stop");
-  }
-
-  function renderSpeechView() {
-    renderSpeechVoices();
-    renderSpeechFiles();
-    renderSpeechBanner();
-    renderSpeechActions();
-  }
-
-  function loadSpeechStatus() {
-    if (state.speech.authInvalid) {
-      renderSpeechView();
-      return Promise.resolve();
-    }
-    return speechApi("", "GET").then(function (data) {
-      state.speech.status = data;
-      state.speech.loading = false;
-      state.speech.error = "";
-      renderSpeechView();
-    }).catch(function (error) {
-      if (error && error.authInvalid) {
-        state.speech.authInvalid = true;
-        renderSpeechView();
-        return;
-      }
-      state.speech.loading = false;
-      state.speech.error = Lib.errorMessage(error);
-      renderSpeechView();
-    });
-  }
-
-  function setSpeechVoice(id) {
-    if (!id || state.speech.authInvalid) return;
-    speechApi("voice", "POST", { voice: id }).then(function (data) {
-      if (!state.speech.status) state.speech.status = {};
-      state.speech.status.voice = data.voice || id;
-      state.speech.error = "";
-      renderSpeechVoices();
-      renderSpeechBanner();
-    }).catch(function (error) {
-      if (error && error.authInvalid) state.speech.authInvalid = true;
-      state.speech.error = Lib.errorMessage(error);
-      renderSpeechBanner();
-    });
-  }
-
-  function downloadSpeechModels() {
-    if (state.speech.downloading || state.speech.authInvalid) return;
-    state.speech.downloading = true;
-    state.speech.error = "";
-    renderSpeechView();
-    speechApi("ensure", "POST", {}).then(function (data) {
-      state.speech.status = data;
-      state.speech.downloading = false;
-      renderSpeechView();
-    }).catch(function (error) {
-      state.speech.downloading = false;
-      if (error && error.authInvalid) state.speech.authInvalid = true;
-      state.speech.error = Lib.errorMessage(error);
-      renderSpeechView();
-    });
-  }
-
-  function speakSpeech() {
-    if (state.speech.speaking || state.speech.authInvalid) return;
-    if (!state.speech.status || !state.speech.status.ready) {
-      state.speech.error = tr("speech.needModels");
-      renderSpeechBanner();
-      return;
-    }
-    var text = (byId("speech-text").value || "").trim();
-    if (!text) return;
-    state.speech.speaking = true;
-    state.speech.error = "";
-    renderSpeechActions();
-    renderSpeechBanner();
-    speechApi("speak", "POST", { text: text, play: false }).then(function (data) {
-      if (!data || !data.wavBase64) {
-        state.speech.speaking = false;
-        renderSpeechActions();
-        return;
-      }
-      return playSpeechWav(data.wavBase64).then(renderSpeechActions);
-    }).catch(function (error) {
-      stopSpeechAudio();
-      if (error && error.authInvalid) state.speech.authInvalid = true;
-      state.speech.error = Lib.errorMessage(error);
-      renderSpeechView();
-    });
-  }
-
-  // ---------------------------------------------------------------------------
   // Global render
   // ---------------------------------------------------------------------------
   function renderCurrentViewOnly() {
     if (state.view === "models") renderModelsView();
-    else if (state.view === "speech") renderSpeechView();
     else if (state.view === "runtimes") renderRuntimesView();
     else if (state.view === "instances") renderInstancesView();
     else if (state.view === "downloads") renderDownloadsView();
@@ -2501,7 +2243,6 @@
     state.activeViewRendered = state.view;
     try {
       if (state.view === "models") renderModelsView();
-      else if (state.view === "speech") renderSpeechView();
       else if (state.view === "runtimes") renderRuntimesView();
       else if (state.view === "instances") renderInstancesView();
       else if (state.view === "downloads") renderDownloadsView();
@@ -2625,9 +2366,55 @@
   }
 
   function findModel(id) {
-    return ((state.data && state.data.models) || []).find(function (item) {
+    return viewModels().find(function (item) {
       return item.id === id;
     });
+  }
+
+  function formatSupportedRuntime(item) {
+    var parts = [];
+    if (item.id) parts.push(item.id);
+    if (item.builtin || item.kind === "builtin") parts.push(tr("detail.runtimeBuiltin"));
+    if (item.engine && item.engine !== item.id) parts.push(item.engine);
+    if (item.backend) parts.push(item.backend);
+    if (item.variant) parts.push(item.variant);
+    if (item.tag) parts.push(item.tag);
+    parts.push(statusLabel(item.status || "missing"));
+    return parts.join(" · ");
+  }
+
+  function folderActionState(model) {
+    if (!model || model.catalog_only) {
+      return { disabled: true, reason: tr("reason.notInstalled") };
+    }
+    return { disabled: false, reason: "" };
+  }
+
+  function deleteActionState(model, ctx) {
+    if (!model || model.catalog_only) {
+      return { disabled: true, reason: tr("reason.notInstalled") };
+    }
+    var occupied = (model.occupied_by || []).length > 0;
+    var pending = Lib.pendingOperationFor(model, ctx);
+    if (occupied) return { disabled: true, reason: tr("reason.occupied", { ids: (model.occupied_by || []).join(", ") }) };
+    if (pending) return { disabled: true, reason: tr("reason.pending") };
+    return { disabled: false, reason: "" };
+  }
+
+  function revealModelFolder(modelId) {
+    var model = findModel(modelId);
+    var block = folderActionState(model);
+    if (block.disabled) {
+      toast(tr("toast.folderMissing"), true);
+      return;
+    }
+    callAction("model_reveal", { model_id: model.id })
+      .then(function () {
+        toast(tr("toast.folderOpened"), false);
+      })
+      .catch(function (error) {
+        toast(tr("toast.failed", { code: error.code || "SERVICE_FAILED", message: error.message || "" }), true);
+      });
   }
 
   function openDetailDialog(modelId, opener) {
@@ -2637,17 +2424,13 @@
     var instances = (ctx.instances || []).filter(function (instance) {
       return (instance.model_ids || []).indexOf(model.id) !== -1;
     });
-    var occupied = (model.occupied_by || []).length > 0;
     var pending = Lib.pendingOperationFor(model, ctx);
-    var deleteDisabled = occupied || Boolean(pending);
-    var deleteReason = occupied
-      ? tr("reason.occupied", { ids: (model.occupied_by || []).join(", ") })
-      : pending
-      ? tr("reason.pending")
-      : "";
+    var catalogOnly = Boolean(model.catalog_only);
+    var folderBlock = folderActionState(model);
+    var deleteBlock = deleteActionState(model, ctx);
     var body = [];
     var nameRow = el("div", { class: "lm-detail-group" }, [
-      el("h3", { text: statusLabel(model.status) }),
+      el("h3", { text: cardDisplayStatus(model, ctx).text }),
       el("div", { class: "lm-address" }, [
         el("strong", { text: model.name || model.id }),
         el(
@@ -2664,19 +2447,43 @@
       ]),
     ]);
     body.push(nameRow);
+    body.push(
+      el("div", { class: "lm-detail-group" }, [
+        el("h3", { text: tr("detail.about") }),
+        el("p", { class: "lm-detail-intro", text: model.description || tr("detail.noDescription") }),
+      ])
+    );
+    var catalog = model.catalog || null;
+    var runtimeSpecs = Lib.catalogRuntimeList(model);
+    var runtime = runtimeSpecs[0] || (catalog && catalog.runtime) || model.runtime || null;
+    var start = (catalog && catalog.start) || model.start || null;
+    var runtimeId = (start && start.runtime_id) || (runtime && runtime.id) || "";
+    var supported = Lib.supportedRuntimes(model, ctx.runtimes);
+    var runtimeLines = supported.length
+      ? supported.map(formatSupportedRuntime)
+      : [tr("detail.runtimeMissing", { engine: model.engine || "—" })];
+    var startLines = [];
+    if (start && start.endpoint) startLines.push(tr("detail.startHost", { endpoint: start.endpoint }));
+    else if (runtimeId) startLines.push(tr("detail.startPort", { runtime: runtimeId }));
     var groups = [
+      catalog ? [tr("detail.catalog"), [catalog.id]] : null,
       [tr("detail.source"), [model.source || "—", model.repo || "", model.revision || ""]],
       [tr("detail.engine"), [model.engine || "—", modeLabel(model), model.family ? (lang === "zh" ? "家族 " : "family ") + model.family : ""]],
-      [tr("detail.size"), [Lib.formatBytes(Number(model.size_bytes) || Number(model.total_bytes) || 0), (model.id || "")]],
-      [
-        tr("detail.instances"),
-        instances.length
-          ? instances.map(function (instance) {
-              return instance.id + " · " + statusLabel(instance.status) + " · " + tr("instances.port") + " " + instance.port;
-            })
-          : [tr("detail.noInstances")],
-      ],
-    ];
+      [tr("detail.runtimes"), runtimeLines],
+      startLines.length ? [tr("detail.start"), startLines] : null,
+      [tr("detail.size"), [Lib.formatBytes(Number(model.size_bytes) || Number(model.total_bytes) || 0), catalogOnly ? "" : model.id || ""]],
+      catalogOnly ? null : [tr("detail.filesDir"), ["models/" + model.id + "/files"]],
+      catalogOnly
+        ? null
+        : [
+            tr("detail.instances"),
+            instances.length
+              ? instances.map(function (instance) {
+                  return instance.id + " · " + statusLabel(instance.status) + " · " + tr("instances.port") + " " + instance.port;
+                })
+              : [tr("detail.noInstances")],
+          ],
+    ].filter(Boolean);
     groups.forEach(function (group) {
       body.push(
         el("div", { class: "lm-detail-group" }, [
@@ -2693,55 +2500,332 @@
         "ul",
         { class: "lm-code-list" },
         (model.files || []).map(function (file) {
-          var verification = file.verification || (file.sha256 ? "sha256" : "local_only");
-          var verifyText = tr("detail.verification." + verification);
+          var verification = file.verification || (file.sha256 ? "sha256" : file.url ? "" : "local_only");
+          var verifyText = verification ? tr("detail.verification." + verification) : "";
           if (verifyText.indexOf("detail.verification") === 0) verifyText = verification;
           var sha = file.sha256 ? " · " + file.sha256.slice(0, 16) + "…" : "";
+          var sizeText = file.size ? " · " + Lib.formatBytes(file.size) : "";
+          var link = file.url
+            ? el("a", {
+                class: "lm-file-link",
+                href: file.url,
+                target: "_blank",
+                rel: "noreferrer noopener",
+                text: tr("detail.fileLink"),
+              })
+            : null;
           return el(
             "li",
-            { title: file.sha256 ? tr("detail.fullSha", { sha: file.sha256 }) : "" },
-            [el("strong", { text: file.role || "file" }), " · ", file.path || "", " · ", Lib.formatBytes(file.size), sha, " · ", verifyText]
+            { title: file.sha256 ? tr("detail.fullSha", { sha: file.sha256 }) : file.url || "" },
+            [el("strong", { text: file.role || "file" }), " · ", file.path || "", sizeText, sha, verifyText ? " · " + verifyText : "", link ? [" · ", link] : null]
           );
         })
       ),
     ]);
     body.push(compGroup);
-    if (deleteDisabled) {
-      body.unshift(el("div", { class: "lm-dialog-note is-warning", text: deleteReason }));
+    if (deleteBlock.disabled && deleteBlock.reason) {
+      body.unshift(el("div", { class: "lm-dialog-note is-warning", text: deleteBlock.reason }));
+    } else if (!catalogOnly) {
+      body.push(el("p", { class: "lm-hint", text: tr("detail.deleteHint") }));
     }
     var footer = [
-      el("button", {
-        type: "button",
-        class: "lm-btn lm-btn-danger",
-        "data-act": "delete-model-dialog",
-        "data-model-id": model.id,
-        "aria-disabled": deleteDisabled ? "true" : null,
-        "data-reason": deleteReason || null,
-        title: deleteReason || tr("action.delete"),
-        disabled: isBusy("delete-model:" + model.id),
-        text: deleteDisabled ? tr("action.delete") + " (" + deleteReason + ")" : tr("action.delete"),
-      }),
+      el(
+        "button",
+        {
+          type: "button",
+          class: "lm-btn lm-btn-sm",
+          "data-act": "open-folder",
+          "data-model-id": model.id,
+          "aria-disabled": folderBlock.disabled ? "true" : null,
+          title: folderBlock.reason || tr("action.openFolder"),
+          disabled: folderBlock.disabled,
+        },
+        [iconSpan("folder", 14), tr("action.openFolder")]
+      ),
+      catalogOnly
+        ? el("button", {
+            type: "button",
+            class: "lm-btn lm-btn-primary",
+            "data-act": "catalog-download-dialog",
+            "data-model-id": model.id,
+            disabled: isBusy("primary:" + model.id) || Boolean(pending),
+            text: tr("action.download"),
+          })
+        : el("button", {
+            type: "button",
+            class: "lm-btn lm-btn-danger",
+            "data-act": "delete-model-dialog",
+            "data-model-id": model.id,
+            "aria-disabled": deleteBlock.disabled ? "true" : null,
+            "data-reason": deleteBlock.reason || null,
+            title: deleteBlock.reason || tr("detail.deleteHint"),
+            disabled: isBusy("delete-model:" + model.id),
+            text: deleteBlock.disabled ? tr("action.delete") + " (" + deleteBlock.reason + ")" : tr("action.delete"),
+          }),
       el("button", { type: "button", class: "lm-btn", "data-dlg-close": "1", text: tr("action.close") }),
     ];
     var content = dialogShell(tr("detail.title"), tr("brand"), body, footer);
     bindDialogClose(content);
-    content.querySelector('[data-act="delete-model-dialog"]').addEventListener("click", function (event) {
-      var btn = event.currentTarget;
-      if (btn.getAttribute("aria-disabled") === "true") {
-        toast(tr("toast.deleteBusy", { reason: btn.dataset.reason || "" }), true);
-        return;
-      }
-      closeDialog();
-      submitWrite("model_delete", { model_id: model.id }, "delete-model:" + model.id);
-    });
+    var deleteBtn = content.querySelector('[data-act="delete-model-dialog"]');
+    if (deleteBtn) {
+      deleteBtn.addEventListener("click", function (event) {
+        var btn = event.currentTarget;
+        if (btn.getAttribute("aria-disabled") === "true") {
+          toast(tr("toast.deleteBusy", { reason: btn.dataset.reason || "" }), true);
+          return;
+        }
+        closeDialog();
+        submitWrite("model_delete", { model_id: model.id }, "delete-model:" + model.id);
+      });
+    }
+    var catalogBtn = content.querySelector('[data-act="catalog-download-dialog"]');
+    if (catalogBtn) {
+      catalogBtn.addEventListener("click", function () {
+        closeDialog();
+        handlePrimary(model.id);
+      });
+    }
     openDialogNode(content, opener);
   }
 
+  function isMiliTtsModel(model) {
+    return Boolean(model && model.engine === "mili-tts");
+  }
+
+  function isAsrModel(model) {
+    return Boolean(model && (model.task || model.mode) === "asr");
+  }
+
+  function fallbackTtsVoices() {
+    return [
+      { id: "suqing", nameZh: "苏晴", nameEn: "Suqing", gender: "female" },
+      { id: "linxi", nameZh: "林溪", nameEn: "Linxi", gender: "female" },
+      { id: "luchuan", nameZh: "陆川", nameEn: "Luchuan", gender: "male" },
+    ];
+  }
+
+  function rememberedTtsVoice(modelId) {
+    var data = state.data || {};
+    var byModel = data.tts_voices || {};
+    if (modelId && byModel[modelId]) return String(byModel[modelId]);
+    if (data.tts_voice) return String(data.tts_voice);
+    return "";
+  }
+
+  function cacheTtsVoice(voice, modelId) {
+    if (!voice) return;
+    state.data = state.data || {};
+    state.data.tts_voice = voice;
+    state.data.tts_voices = state.data.tts_voices || {};
+    if (modelId) state.data.tts_voices[modelId] = voice;
+  }
+
+  function persistTtsVoice(voice, modelId) {
+    if (!voice) return Promise.resolve(voice);
+    return callAction("tts_set_voice", modelId ? { voice: voice, model_id: modelId } : { voice: voice }).then(function (result) {
+      var saved = (result && result.voice) || voice;
+      cacheTtsVoice(saved, modelId);
+      return saved;
+    });
+  }
+
+  function ttsVoiceName(voice) {
+    if (!voice) return "";
+    if (typeof voice === "string") {
+      var key = "voice." + voice;
+      var named = tr(key);
+      return named === key ? voice : named;
+    }
+    var localized = lang === "zh" ? voice.nameZh || voice.name_zh : voice.nameEn || voice.name_en;
+    if (localized) return localized;
+    return ttsVoiceName(voice.id);
+  }
+
+  function manageModelFacts(model, ctx) {
+    var display = cardDisplayStatus(model, ctx);
+    return el("div", { class: "lm-detail-group" }, [
+      el("h3", { text: tr("detail.engine") }),
+      el("div", { class: "lm-detail-value" }, [
+        el("div", { text: (model.engine || "—") + (modeLabel(model) ? " · " + modeLabel(model) : "") }),
+        model.family ? el("div", { text: (lang === "zh" ? "家族 " : "family ") + model.family }) : null,
+        el("div", { text: display.text }),
+      ]),
+    ]);
+  }
+
+  function openManageDialog(modelId, opener) {
+    var model = findModel(modelId);
+    if (!model) return;
+    if (isMiliTtsModel(model)) {
+      var remembered = rememberedTtsVoice(model.id) || "suqing";
+      callAction("tts_status", {})
+        .then(function (status) {
+          status = status || {};
+          if (remembered) status.voice = remembered;
+          showManageDialog(model, opener, status);
+        })
+        .catch(function () {
+          showManageDialog(model, opener, { voice: remembered, voices: fallbackTtsVoices(), loaded: false });
+        });
+      return;
+    }
+    showManageDialog(model, opener, null);
+  }
+
+  function manageActionFooter(model, ctx) {
+    var action = Lib.primaryAction(model, ctx);
+    var footer = [el("button", { type: "button", class: "lm-btn", "data-dlg-close": "1", text: tr("action.close") })];
+    if (action.kind === "start") {
+      footer.push(
+        el("button", {
+          type: "button",
+          class: "lm-btn lm-btn-primary",
+          "data-act": "manage-start",
+          "data-model-id": model.id,
+          disabled: isBusy("start:" + model.id) ? true : null,
+          text: tr("action.start"),
+        })
+      );
+    } else if (action.kind === "engine_stop" && action.key === "stop") {
+      footer.push(
+        el("button", {
+          type: "button",
+          class: "lm-btn lm-btn-primary",
+          "data-act": "manage-stop",
+          "data-instance-id": action.instanceId,
+          disabled: isBusy("stop:" + action.instanceId) ? true : null,
+          text: tr("action.stop"),
+        })
+      );
+    }
+    return footer;
+  }
+
+  function showManageDialog(model, opener, ttsStatus) {
+    var ctx = viewContext();
+    var body = [];
+    var footer = manageActionFooter(model, ctx);
+    var current = "";
+    if (ttsStatus) {
+      var voices = Array.isArray(ttsStatus.voices) && ttsStatus.voices.length ? ttsStatus.voices : fallbackTtsVoices();
+      current = String(ttsStatus.voice || rememberedTtsVoice(model.id) || "suqing");
+      var list = el(
+        "div",
+        { class: "lm-voice-list", role: "radiogroup", "aria-labelledby": "lm-voice-label" },
+        voices.map(function (voice) {
+          var id = voice.id || voice;
+          var checked = id === current;
+          var genderKey = voice.gender ? "manage.gender." + voice.gender : "";
+          var genderText = genderKey ? tr(genderKey) : "";
+          return el("label", { class: "lm-choice" + (checked ? " is-selected" : "") }, [
+            el("input", {
+              type: "radio",
+              name: "lm-tts-voice",
+              value: id,
+              checked: checked,
+              "data-autofocus": checked ? "1" : null,
+            }),
+            el("span", { text: ttsVoiceName(voice) }),
+            genderText && genderText !== genderKey ? el("span", { class: "lm-voice-meta", text: genderText }) : null,
+          ]);
+        })
+      );
+      body.push(
+        el("div", { class: "lm-detail-group" }, [
+          el("h3", { id: "lm-voice-label", text: tr("manage.voice") }),
+          el("p", { class: "lm-hint", text: tr("manage.voiceHint") }),
+          list,
+          el("p", { class: "lm-hint", text: ttsStatus.loaded ? tr("manage.loaded") : tr("manage.notLoaded") }),
+        ])
+      );
+      body.push(manageModelFacts(model, ctx));
+      var content = dialogShell(tr("manage.title"), model.name || model.id, body, footer);
+      bindDialogClose(content);
+      list.addEventListener("change", function (event) {
+        var input = event.target;
+        if (!input || input.name !== "lm-tts-voice") return;
+        var next = input.value;
+        if (next === current) return;
+        var previous = current;
+        current = next;
+        list.querySelectorAll(".lm-choice").forEach(function (label) {
+          var radio = label.querySelector("input");
+          label.classList.toggle("is-selected", Boolean(radio && radio.checked));
+        });
+        persistTtsVoice(next, model.id)
+          .then(function (saved) {
+            current = saved || next;
+            toast(tr("manage.voiceSaved", { voice: ttsVoiceName(current) }), false);
+          })
+          .catch(function (error) {
+            current = previous;
+            list.querySelectorAll('input[name="lm-tts-voice"]').forEach(function (radio) {
+              radio.checked = radio.value === previous;
+              if (radio.parentElement) radio.parentElement.classList.toggle("is-selected", radio.checked);
+            });
+            toast(tr("toast.failed", { code: error.code || "SERVICE_FAILED", message: error.message || "" }), true);
+          });
+      });
+      bindManageActions(content, model, function () {
+        return current;
+      });
+      openDialogNode(content, opener);
+      return;
+    }
+    body.push(el("p", { class: "lm-detail-intro", text: isAsrModel(model) ? tr("manage.noVoiceAsr") : tr("manage.noVoiceFixed") }));
+    body.push(manageModelFacts(model, ctx));
+    var info = dialogShell(tr("manage.title"), model.name || model.id, body, footer);
+    bindDialogClose(info);
+    bindManageActions(info, model, null);
+    openDialogNode(info, opener);
+  }
+
+  function bindManageActions(root, model, currentVoice) {
+    var startBtn = root.querySelector('[data-act="manage-start"]');
+    if (startBtn) {
+      startBtn.addEventListener("click", function () {
+        if (startBtn.disabled) return;
+        var voice = currentVoice ? currentVoice() : "";
+        function go() {
+          closeDialog();
+          startModelsNow([model.id]);
+        }
+        if (isMiliTtsModel(model) && voice) {
+          persistTtsVoice(voice, model.id)
+            .then(go)
+            .catch(function (error) {
+              toast(tr("toast.failed", { code: error.code || "SERVICE_FAILED", message: error.message || "" }), true);
+            });
+          return;
+        }
+        go();
+      });
+    }
+    var stopBtn = root.querySelector('[data-act="manage-stop"]');
+    if (stopBtn) {
+      stopBtn.addEventListener("click", function () {
+        if (stopBtn.disabled) return;
+        closeDialog();
+        submitWrite("engine_stop", { instance_id: stopBtn.dataset.instanceId }, "stop:" + stopBtn.dataset.instanceId);
+      });
+    }
+  }
+
   // --- Download model dialog --------------------------------------------------
+  function isHostEngine(engine) {
+    return engine === "onnxruntime" || engine === "mili-tts";
+  }
+
+  function builtinRuntimeLabel(runtime) {
+    if (runtime && runtime.engine === "mili-tts") return tr("runtimes.builtinNameMili");
+    return tr("runtimes.builtinNameOnnx");
+  }
+
   function engineRoles(engine) {
     if (engine === "llama.cpp") return ["main", "mmproj", "tokenizer", "config", "other"];
     if (engine === "audio.cpp") return ["main", "tokenizer", "vocoder", "encoder", "decoder", "config", "other"];
     if (engine === "onnxruntime") return ["main", "tokenizer", "config", "other"];
+    if (engine === "mili-tts") return ["main", "yomi", "voice"];
     return ["checkpoint", "diffusion_model", "vae", "llm", "clip", "text_encoder", "other"];
   }
 
@@ -2749,6 +2833,7 @@
     if (engine === "llama.cpp") return ["chat", "vision", "embedding", "rerank"];
     if (engine === "audio.cpp") return ["tts", "asr"];
     if (engine === "onnxruntime") return ["asr"];
+    if (engine === "mili-tts") return ["tts"];
     return ["image"];
   }
 
@@ -2768,11 +2853,20 @@
     if (engine === "onnxruntime") {
       return Lib.sensevoiceRoleForPath(path);
     }
+    if (engine === "mili-tts") {
+      return Lib.miliTtsRoleForPath(path);
+    }
     if (lower.indexOf("vae") !== -1) return "vae";
     if (lower.indexOf("clip") !== -1 || lower.indexOf("text_encoder") !== -1) return "clip";
     if (lower.indexOf("llm") !== -1 || lower.indexOf("t5") !== -1) return "llm";
     if (lower.indexOf("diffusion") !== -1) return "diffusion_model";
     return "checkpoint";
+  }
+
+  function applyEngineRecipe(dl, files) {
+    if (dl.engine === "onnxruntime") return Lib.applySenseVoiceRecipe(files);
+    if (dl.engine === "mili-tts") return Lib.applyMiliTtsRecipe(files);
+    return { selected: {}, roles: {} };
   }
 
   function openDownloadDialog(opener) {
@@ -2870,7 +2964,20 @@
     );
     var taskField = el("div", { class: "lm-field" }, [el("label", { for: "dlg-task", text: tr("download.task") }), taskSelect]);
     var errorNote = el("div", { class: "lm-dialog-note is-error", role: "alert", hidden: true, id: "dlg-error" });
-    var prefillBtn = el("button", { type: "button", class: "lm-btn lm-btn-sm", id: "dlg-sensevoice" }, [tr("download.sensevoice")]);
+    var prefillSensevoice = el("button", { type: "button", class: "lm-btn lm-btn-sm", id: "dlg-sensevoice" }, [tr("download.sensevoice")]);
+    var prefillMilitts = el("button", { type: "button", class: "lm-btn lm-btn-sm", id: "dlg-militts" }, [tr("download.militts")]);
+    var catalogEntries = ((state.data && state.data.catalog) || []).slice();
+    var catalogButtons = catalogEntries.map(function (entry) {
+      return el(
+        "button",
+        {
+          type: "button",
+          class: "lm-btn lm-btn-sm",
+          "data-catalog-id": entry.id,
+        },
+        [tr("download.catalogAction", { name: Lib.catalogLabel(entry, lang) })]
+      );
+    });
 
     function setError(message) {
       var note = byId("dlg-error");
@@ -2893,13 +3000,18 @@
       }
       var isAudio = dl.engine === "audio.cpp";
       var isOnnx = dl.engine === "onnxruntime";
-      familyField.hidden = !(isAudio || isOnnx);
+      var isMili = dl.engine === "mili-tts";
+      familyField.hidden = !(isAudio || isOnnx || isMili);
       taskField.hidden = !isAudio;
       if (isAudio) taskSelect.value = dl.mode;
+      var familyInput = familyField.querySelector("input");
       if (isOnnx && !dl.family) {
         dl.family = "sensevoice";
-        var familyInput = familyField.querySelector("input");
         if (familyInput) familyInput.value = "sensevoice";
+      }
+      if (isMili && !dl.family) {
+        dl.family = "mili";
+        if (familyInput) familyInput.value = "mili";
       }
       refreshFiles();
     }
@@ -3008,8 +3120,8 @@
             dl.selected = {};
             dl.roles = {};
             dl.cursor = result.next_cursor || null;
-            if (dl.engine === "onnxruntime") {
-              var applied = Lib.applySenseVoiceRecipe(dl.files);
+            if (isHostEngine(dl.engine)) {
+              var applied = applyEngineRecipe(dl, dl.files);
               dl.selected = applied.selected;
               dl.roles = applied.roles;
             }
@@ -3027,28 +3139,31 @@
     listBtn.addEventListener("click", function () {
       fetchFiles(false);
     });
-    if (prefillBtn) {
-      prefillBtn.addEventListener("click", function () {
-        var recipe = Lib.SENSEVOICE_RECIPE;
-        dl.source = recipe.source;
-        dl.repo = recipe.repo;
-        dl.revision = recipe.revision;
-        dl.engine = recipe.engine;
-        dl.mode = recipe.mode;
-        dl.family = recipe.family;
-        dl.name = recipe.name;
-        dl.nameTouched = true;
-        sourceSelect.value = recipe.source;
-        repoInput.value = recipe.repo;
-        revisionInput.value = recipe.revision;
-        engineSelect.value = recipe.engine;
-        nameInput.value = recipe.name;
-        var familyInput = familyField.querySelector("input");
-        if (familyInput) familyInput.value = recipe.family;
-        refreshModeOptions();
-        fetchFiles(false);
-      });
+    function applyPrefill(recipe) {
+      dl.source = recipe.source;
+      dl.repo = recipe.repo;
+      dl.revision = recipe.revision;
+      dl.engine = recipe.engine;
+      dl.mode = recipe.mode;
+      dl.family = recipe.family;
+      dl.name = recipe.name;
+      dl.nameTouched = true;
+      sourceSelect.value = recipe.source;
+      repoInput.value = recipe.repo;
+      revisionInput.value = recipe.revision;
+      engineSelect.value = recipe.engine;
+      nameInput.value = recipe.name;
+      var familyInput = familyField.querySelector("input");
+      if (familyInput) familyInput.value = recipe.family;
+      refreshModeOptions();
+      fetchFiles(false);
     }
+    prefillSensevoice.addEventListener("click", function () {
+      applyPrefill(Lib.SENSEVOICE_RECIPE);
+    });
+    prefillMilitts.addEventListener("click", function () {
+      applyPrefill(Lib.MILI_TTS_RECIPE);
+    });
     loadMoreBtn.id = "dlg-load-more";
     loadMoreBtn.addEventListener("click", function () {
       fetchFiles(true);
@@ -3096,6 +3211,13 @@
     });
 
     var body = [
+      catalogButtons.length
+        ? el("div", { class: "lm-detail-group" }, [
+            el("h3", { text: tr("download.catalogs") }),
+            el("span", { class: "lm-hint", text: tr("download.catalogsHint") }),
+            el("div", { class: "lm-catalog-actions" }, catalogButtons),
+          ])
+        : null,
       el("div", { class: "lm-form-grid" }, [
         el("div", { class: "lm-field" }, [el("label", { for: "dlg-source", text: tr("download.source") }), sourceSelect]),
         el("div", { class: "lm-field" }, [
@@ -3106,8 +3228,9 @@
         el("div", { class: "lm-field" }, [el("label", { for: "dlg-prefix", text: tr("download.prefix") }), prefixInput]),
       ]),
       el("div", { class: "lm-dialog-note" }, [
-        el("span", { text: tr("download.sensevoiceHint") }),
-        prefillBtn,
+        el("span", { text: tr("download.hostRecipesHint") }),
+        prefillSensevoice,
+        prefillMilitts,
       ]),
       el("div", { class: "lm-detail-group" }, [
         el("h3", { text: tr("download.files") }),
@@ -3128,6 +3251,14 @@
     var footer = [el("button", { type: "button", class: "lm-btn", "data-dlg-close": "1", text: tr("action.close") }), submitBtn];
     var content = dialogShell(tr("download.title"), tr("brand"), body, footer);
     bindDialogClose(content);
+    content.querySelectorAll("[data-catalog-id]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        var catalogId = btn.getAttribute("data-catalog-id");
+        if (!catalogId) return;
+        closeDialog();
+        submitWrite("model_download", { catalog_id: catalogId }, "primary:catalog:" + catalogId);
+      });
+    });
     submitBtn.addEventListener("click", function () {
       if (dl.submitting) return;
       var repo = repoInput.value.trim();
@@ -3147,7 +3278,7 @@
         setError(tr("download.needName"));
         return;
       }
-      if ((dl.engine === "audio.cpp" || dl.engine === "onnxruntime") && !(dl.family || "").trim()) {
+      if ((dl.engine === "audio.cpp" || isHostEngine(dl.engine)) && !(dl.family || "").trim()) {
         setError(tr("download.needFamily"));
         return;
       }
@@ -3171,7 +3302,7 @@
         spec.family = (dl.family || "").trim().toLowerCase();
         spec.task = dl.mode;
       }
-      if (dl.engine === "onnxruntime") {
+      if (isHostEngine(dl.engine)) {
         spec.family = (dl.family || "").trim().toLowerCase();
       }
       dl.submitting = true;
@@ -3192,305 +3323,6 @@
     });
     openDialogNode(content, opener);
     refreshModeOptions();
-  }
-
-  // --- Start service dialog ---------------------------------------------------
-  function openStartDialog(presetModelId, opener, presetRuntimeId, presetModelIds) {
-    var models = ((state.data && state.data.models) || []).filter(function (model) {
-      return model.status === "ready";
-    });
-    var initialIds = [];
-    if (presetModelIds && presetModelIds.length) {
-      initialIds = presetModelIds.filter(function (id) {
-        return models.some(function (model) {
-          return model.id === id;
-        });
-      });
-    } else if (presetModelId && models.some(function (model) {
-      return model.id === presetModelId;
-    })) {
-      initialIds = [presetModelId];
-    } else if (state.startDraft && state.startDraft.length) {
-      initialIds = state.startDraft.filter(function (id) {
-        return models.some(function (model) {
-          return model.id === id;
-        });
-      });
-    }
-    var dialogState = {
-      selected: {},
-      engine: null,
-      runtimeId: presetRuntimeId || "",
-      port: "",
-      error: "",
-      submitting: false,
-      requestId: requestId("ui-start"),
-    };
-    initialIds.forEach(function (id) {
-      dialogState.selected[id] = true;
-    });
-    function selectedModels() {
-      return models.filter(function (model) {
-        return dialogState.selected[model.id];
-      });
-    }
-    function currentEngine() {
-      var selected = selectedModels();
-      return selected.length ? selected[0].engine : dialogState.engine;
-    }
-    function enforceEngineConsistency(changedId) {
-      var selected = selectedModels();
-      var changed = models.find(function (model) {
-        return model.id === changedId;
-      });
-      if (!changed) return;
-      if (changed.engine !== "audio.cpp") {
-        selected.forEach(function (model) {
-          if (model.id !== changedId) delete dialogState.selected[model.id];
-        });
-      } else {
-        selected.forEach(function (model) {
-          if (model.id !== changedId && model.engine !== "audio.cpp") delete dialogState.selected[model.id];
-        });
-      }
-    }
-
-    var modelsBox = el("div", { class: "lm-inline-choices", role: "group", "aria-label": tr("start.models") });
-    var runtimeBox = el("div", { class: "lm-field" });
-    var depsBox = el("div", { class: "lm-dialog-note", id: "start-deps" });
-    var errorNote = el("div", { class: "lm-dialog-note is-error", role: "alert", hidden: true, id: "start-error" });
-    var portInput = el("input", {
-      class: "lm-input",
-      id: "start-port",
-      type: "number",
-      min: "1024",
-      max: "65535",
-      inputmode: "numeric",
-      placeholder: tr("start.portPlaceholder"),
-    });
-    var hostAsrHint = el("p", { class: "lm-hint", hidden: true, text: tr("start.hostAsr") });
-    var portField = el("div", { class: "lm-field" }, [
-      el("label", { for: "start-port", text: tr("start.port") }),
-      portInput,
-      el("span", { class: "lm-hint", text: tr("start.portHint") }),
-    ]);
-    var submitBtn = el("button", { type: "button", class: "lm-btn lm-btn-primary", "data-autofocus": "1" }, [tr("start.submit")]);
-
-    function setError(message) {
-      var note = byId("start-error");
-      if (!note) {
-        toast(message, true);
-        return;
-      }
-      note.textContent = message || "";
-      note.hidden = !message;
-    }
-
-    function dependenciesText(selected) {
-      if (!selected.length) return "";
-      var issues = [];
-      selected.forEach(function (model) {
-        var roles = (model.files || []).map(function (file) {
-          return file.role;
-        });
-        if (model.engine === "llama.cpp" && model.mode === "vision" && roles.indexOf("mmproj") === -1) {
-          issues.push(model.name + ": mmproj");
-        }
-        if (model.engine === "onnxruntime") {
-          if (roles.indexOf("main") === -1) issues.push(model.name + ": main");
-          if (roles.indexOf("tokenizer") === -1) issues.push(model.name + ": tokenizer");
-          var names = (model.files || []).map(function (file) {
-            return String(file.path || "").replace(/\\/g, "/").split("/").pop().toLowerCase();
-          });
-          if (names.indexOf("am.mvn") === -1) issues.push(model.name + ": am.mvn");
-        }
-        if (model.engine === "stable-diffusion.cpp" && roles.indexOf("checkpoint") === -1 && roles.indexOf("diffusion_model") === -1) {
-          issues.push(model.name + ": weights");
-        }
-        if (model.engine === "stable-diffusion.cpp" && roles.indexOf("diffusion_model") !== -1) {
-          if (roles.indexOf("vae") === -1) issues.push(model.name + ": vae");
-          if (roles.indexOf("llm") === -1 && roles.indexOf("clip") === -1 && roles.indexOf("text_encoder") === -1) issues.push(model.name + ": clip/llm");
-        }
-      });
-      var rolesUnion = [];
-      selected.forEach(function (model) {
-        (model.files || []).forEach(function (file) {
-          if (file.role && rolesUnion.indexOf(file.role) === -1) rolesUnion.push(file.role);
-        });
-      });
-      if (issues.length) return { ok: false, text: tr("start.deps.missing", { roles: issues.join(", ") }) };
-      return { ok: true, text: tr("start.deps.ok", { roles: rolesUnion.join(", ") || "—" }) };
-    }
-
-    function renderRuntimeSection() {
-      var selected = selectedModels();
-      var engine = selected.length ? selected[0].engine : null;
-      clear(runtimeBox);
-      if (!selected.length) {
-        runtimeBox.appendChild(el("label", { text: tr("start.runtime") }));
-        runtimeBox.appendChild(el("span", { class: "lm-hint", text: tr("start.needModel") }));
-      } else {
-        var candidates = Lib.compatibleRuntimes(selected[0], (state.data && state.data.runtimes) || []);
-        if (!candidates.length) {
-          runtimeBox.appendChild(el("label", { text: tr("start.runtime") }));
-          runtimeBox.appendChild(el("div", { class: "lm-dialog-note is-warning" }, [
-            tr("start.noRuntime", { engine: engine || "" }) + " " + tr("start.noRuntimeHint"),
-          ]));
-          runtimeBox.appendChild(
-            el("button", { type: "button", class: "lm-btn", "data-act": "go-install-runtime", "data-engine": engine || "" }, [iconSpan("cpu", 14), tr("action.goInstall")])
-          );
-          dialogState.runtimeId = "";
-        } else {
-          var select = el(
-            "select",
-            { class: "lm-select", id: "start-runtime", "aria-label": tr("start.runtime") },
-            candidates.map(function (runtime) {
-              return el("option", {
-                value: runtime.id,
-                text: runtime.builtin
-                  ? tr("runtimes.builtinName") + " · " + runtime.id
-                  : runtime.tag + " · " + runtime.variant + " · " + runtime.backend + " · " + runtime.id,
-                selected: (dialogState.runtimeId || candidates[0].id) === runtime.id,
-              });
-            })
-          );
-          if (!candidates.some(function (runtime) {
-            return runtime.id === dialogState.runtimeId;
-          })) {
-            dialogState.runtimeId = candidates[0].id;
-            select.value = dialogState.runtimeId;
-          }
-          select.addEventListener("change", function () {
-            dialogState.runtimeId = select.value;
-          });
-          runtimeBox.appendChild(el("label", { for: "start-runtime", text: tr("start.runtime") }));
-          runtimeBox.appendChild(select);
-        }
-        var deps = dependenciesText(selected);
-        depsBox.className = "lm-dialog-note" + (deps.ok ? "" : " is-warning");
-        depsBox.textContent = tr("start.deps") + ": " + deps.text;
-      }
-      var isOnnx = engine === "onnxruntime";
-      hostAsrHint.hidden = !isOnnx;
-      portField.hidden = Boolean(isOnnx);
-      if (isOnnx) dialogState.port = "";
-    }
-
-    function renderModelsBox() {
-      clear(modelsBox);
-      if (!models.length) {
-        modelsBox.appendChild(el("span", { class: "lm-hint", text: tr("start.noModels") }));
-        return;
-      }
-      models.forEach(function (model) {
-        var input = el("input", { type: "checkbox", checked: Boolean(dialogState.selected[model.id]) });
-        input.addEventListener("change", function () {
-          if (input.checked) {
-            dialogState.selected[model.id] = true;
-            enforceEngineConsistency(model.id);
-          } else {
-            delete dialogState.selected[model.id];
-          }
-          renderModelsBox();
-          renderRuntimeSection();
-          setError("");
-        });
-        modelsBox.appendChild(
-          el("label", { class: "lm-choice", title: model.name }, [
-            input,
-            el("span", { text: model.name }),
-            el("span", { class: "lm-hint", text: model.engine + " / " + modeLabel(model) }),
-          ])
-        );
-      });
-    }
-
-    renderModelsBox();
-    renderRuntimeSection();
-    var body = [
-      el("div", { class: "lm-detail-group" }, [
-        el("h3", { text: tr("start.models") }),
-        el("span", { class: "lm-hint", text: tr("start.audioHint") }),
-        modelsBox,
-      ]),
-      runtimeBox,
-      depsBox,
-      hostAsrHint,
-      portField,
-      errorNote,
-    ];
-    var footer = [el("button", { type: "button", class: "lm-btn", "data-dlg-close": "1", text: tr("action.close") }), submitBtn];
-    var content = dialogShell(tr("start.title"), tr("brand"), body, footer);
-    bindDialogClose(content);
-    content.addEventListener("click", function (event) {
-      var btn = event.target.closest('[data-act="go-install-runtime"]');
-      if (!btn) return;
-      var ids = selectedModels().map(function (model) {
-        return model.id;
-      });
-      state.startDraft = ids;
-      var engine = btn.dataset.engine;
-      closeDialog();
-      state.view = "runtimes";
-      if (engine) state.runtimeForm.engine = engine;
-      renderAll();
-      toast(tr("toast.installedPreselect", { engine: engine || "" }), false);
-    });
-    portInput.addEventListener("input", function () {
-      dialogState.port = portInput.value.trim();
-    });
-    submitBtn.addEventListener("click", function () {
-      if (dialogState.submitting) return;
-      var selected = selectedModels();
-      if (!selected.length) {
-        setError(tr("start.needModel"));
-        return;
-      }
-      if (!dialogState.runtimeId) {
-        setError(tr("start.needRuntime"));
-        return;
-      }
-      var portValue = null;
-      if (currentEngine() === "onnxruntime") {
-        dialogState.port = "";
-      }
-      if (dialogState.port !== "") {
-        if (!/^[0-9]+$/.test(dialogState.port)) {
-          setError(tr("start.needPort"));
-          return;
-        }
-        portValue = Number(dialogState.port);
-        if (portValue < 1024 || portValue > 65535) {
-          setError(tr("start.needPort"));
-          return;
-        }
-      }
-      var args = {
-        runtime_id: dialogState.runtimeId,
-        model_ids: selected.map(function (model) {
-          return model.id;
-        }),
-        request_id: dialogState.requestId,
-      };
-      if (portValue !== null) args.port = portValue;
-      dialogState.submitting = true;
-      submitBtn.disabled = true;
-      setError("");
-      callAction("engine_start", args)
-        .then(function (result) {
-          dialogState.submitting = false;
-          state.startDraft = null;
-          closeDialog();
-          toast(tr(result && result.pending_approval ? "toast.pending" : "toast.accepted"), false);
-          loadState();
-        })
-        .catch(function (error) {
-          dialogState.submitting = false;
-          submitBtn.disabled = false;
-          setError(tr("toast.failed", { code: error.code || "ERROR", message: error.message || "" }));
-        });
-    });
-    openDialogNode(content, opener);
   }
 
   // --- Instances selection dialog --------------------------------------------
@@ -3585,12 +3417,102 @@
     state.filterOpen = false;
     renderAll();
     byId("content").scrollTop = 0;
-    if (view === "speech") loadSpeechStatus();
+  }
+
+  function startModelsNow(modelIds, runtimeId) {
+    var ids = [];
+    (modelIds || []).forEach(function (id) {
+      if (id && ids.indexOf(id) === -1) ids.push(id);
+    });
+    if (!ids.length) return;
+    var first = findModel(ids[0]);
+    if (!first || first.status !== "ready" || first.catalog_only) {
+      toast(tr("start.needModel"), true);
+      return;
+    }
+    var runtime = runtimeId || Lib.preferredStartRuntimeId(first, (state.data && state.data.runtimes) || []);
+    if (!runtime) {
+      state.runtimeForm.engine = first.engine || "llama.cpp";
+      navigate("runtimes");
+      toast(tr("start.noRuntime", { engine: first.engine || "" }) + " " + tr("start.noRuntimeHint"), true);
+      return;
+    }
+    var payload = { runtime_id: runtime, model_ids: ids };
+    if (isMiliTtsModel(first)) {
+      var voice = rememberedTtsVoice(first.id);
+      if (voice) payload.voice = voice;
+    }
+    submitWrite("engine_start", payload, "start:" + ids.join(","));
+  }
+
+  var menuCloseTimer = null;
+  var menuOpenedByPointer = false;
+
+  function isCardMenuTarget(node) {
+    return Boolean(node && node.closest && node.closest("[data-menu-root], .lm-card-menu"));
+  }
+
+  function cancelCloseCardMenu() {
+    if (menuCloseTimer) {
+      clearTimeout(menuCloseTimer);
+      menuCloseTimer = null;
+    }
+  }
+
+  function closeCardMenuNow() {
+    cancelCloseCardMenu();
+    if (!state.menuFor) return;
+    state.menuFor = null;
+    menuOpenedByPointer = false;
+    renderCurrentViewOnly();
+  }
+
+  function closeCardMenuSoon() {
+    cancelCloseCardMenu();
+    if (!state.menuFor) return;
+    menuCloseTimer = setTimeout(function () {
+      menuCloseTimer = null;
+      closeCardMenuNow();
+    }, 160);
+  }
+
+  function openCardMenu(id, byPointer) {
+    if (!id) return;
+    cancelCloseCardMenu();
+    menuOpenedByPointer = Boolean(byPointer);
+    if (state.menuFor === id) {
+      positionOpenMenu();
+      return;
+    }
+    state.menuFor = id;
+    renderCurrentViewOnly();
+  }
+
+  function positionOpenMenu() {
+    var menu = document.querySelector(".lm-card-menu");
+    var btn = document.querySelector('.lm-card.is-menu-open [data-act="toggle-menu"]');
+    if (!menu || !btn) return;
+    var rect = btn.getBoundingClientRect();
+    var gap = 4;
+    menu.style.position = "fixed";
+    menu.style.left = "auto";
+    menu.style.right = Math.max(8, window.innerWidth - rect.right) + "px";
+    var height = menu.offsetHeight || 168;
+    if (rect.top - gap - height < 8) {
+      menu.style.top = Math.min(window.innerHeight - height - 8, rect.bottom + gap) + "px";
+      menu.style.bottom = "auto";
+    } else {
+      menu.style.top = "auto";
+      menu.style.bottom = Math.max(8, window.innerHeight - rect.top + gap) + "px";
+    }
   }
 
   function handlePrimary(modelId) {
     var model = findModel(modelId);
-    if (!model) return;
+    if (!model) {
+      toast(tr("toast.failed", { code: "NOT_FOUND", message: modelId || "" }), true);
+      return;
+    }
     var ctx = viewContext();
     var action = Lib.primaryAction(model, ctx);
     if (action.disabled) {
@@ -3601,6 +3523,12 @@
       submitWrite("engine_stop", { instance_id: action.instanceId }, "stop:" + action.instanceId);
     } else if (action.kind === "download_cancel") {
       submitWrite("download_cancel", { download_id: action.downloadId }, "cancel:" + action.downloadId);
+    } else if (action.kind === "catalog_download") {
+      if (!action.catalogId) {
+        toast(tr("download.needFiles"), true);
+        return;
+      }
+      submitWrite("model_download", { catalog_id: action.catalogId }, "primary:" + modelId);
     } else if (action.kind === "model_download") {
       submitWrite("model_download", action.request, "primary:" + modelId);
     } else if (action.kind === "model_download_manifest") {
@@ -3615,7 +3543,7 @@
       navigate("runtimes");
       toast(tr("toast.installedPreselect", { engine: state.runtimeForm.engine }), false);
     } else if (action.kind === "start") {
-      openStartDialog(modelId, document.activeElement);
+      startModelsNow([modelId]);
     } else if (action.kind === "open_instances") {
       openInstancesDialog(modelId, document.activeElement);
     } else if (action.kind === "details") {
@@ -3625,33 +3553,18 @@
 
   function handleActClick(event) {
     var target = event.target.closest("[data-act]");
+    if (state.menuFor && !isCardMenuTarget(event.target) && !(target && target.dataset.act === "toggle-menu")) {
+      closeCardMenuNow();
+    }
     if (!target) {
       if (event.target.closest(".lm-filter-wrap")) return;
       if (state.filterOpen) {
         state.filterOpen = false;
         renderToolbar();
       }
-      if (state.menuFor) {
-        state.menuFor = null;
-        renderCurrentViewOnly();
-      }
       return;
     }
     var act = target.dataset.act;
-    if (act === "speech-voice") {
-      setSpeechVoice(target.dataset.voice);
-      return;
-    } else if (act === "speech-download") {
-      downloadSpeechModels();
-      return;
-    } else if (act === "speech-speak") {
-      speakSpeech();
-      return;
-    } else if (act === "speech-stop") {
-      stopSpeechAudio();
-      renderSpeechActions();
-      return;
-    }
     if (act === "category") {
       state.category = target.dataset.category || "all";
       state.subcategory = "all";
@@ -3668,28 +3581,37 @@
     } else if (act === "open-detail") {
       state.menuFor = null;
       openDetailDialog(target.dataset.modelId, target);
+    } else if (act === "open-manage") {
+      state.menuFor = null;
+      openManageDialog(target.dataset.modelId, target);
+    } else if (act === "open-folder") {
+      state.menuFor = null;
+      if (target.getAttribute("aria-disabled") === "true" || target.disabled) {
+        toast(tr("toast.folderMissing"), true);
+        return;
+      }
+      revealModelFolder(target.dataset.modelId);
     } else if (act === "copy-name") {
       var model = findModel(target.dataset.modelId);
       copyText((model && (model.name || model.id)) || target.dataset.modelId || "");
     } else if (act === "copy-text") {
       copyText(target.dataset.copy || "");
     } else if (act === "toggle-menu") {
+      event.preventDefault();
       var id = target.dataset.modelId;
-      state.menuFor = state.menuFor === id ? null : id;
-      renderCurrentViewOnly();
+      cancelCloseCardMenu();
+      if (state.menuFor === id) {
+        if (menuOpenedByPointer) {
+          // Hover already opened it. Do not pin: leaving still dismisses.
+          return;
+        }
+        closeCardMenuNow();
+        return;
+      }
+      openCardMenu(id, false);
       var menuBtn = document.querySelector('[data-focus-key="more:' + cssEscape(id) + '"]');
       if (menuBtn) menuBtn.focus({ preventScroll: true });
-    } else if (act === "open-start") {
-      state.menuFor = null;
-      openStartDialog(target.dataset.modelId, target);
-    } else if (act === "view-services") {
-      state.menuFor = null;
-      var modelId = target.dataset.modelId;
-      state.view = "instances";
-      state.highlightInstance = null;
-      renderAll();
-      var firstCard = document.querySelector("[data-instance-card]");
-      if (firstCard) firstCard.focus && firstCard.focus({ preventScroll: true });
+      positionOpenMenu();
     } else if (act === "delete-model") {
       state.menuFor = null;
       var reason = target.dataset.reason;
@@ -3728,7 +3650,7 @@
       } catch (error) {
         ids = [];
       }
-      openStartDialog(null, target, target.dataset.runtimeId, ids);
+      startModelsNow(ids, target.dataset.runtimeId);
     } else if (act === "query-releases") {
       queryReleases();
     } else if (act === "install-build") {
@@ -3895,6 +3817,34 @@
       });
     });
     document.addEventListener("click", handleActClick);
+    document.addEventListener(
+      "pointerdown",
+      function (event) {
+        if (!state.menuFor) return;
+        if (!isCardMenuTarget(event.target)) closeCardMenuNow();
+      },
+      true
+    );
+    document.addEventListener("pointerover", function (event) {
+      if (event.pointerType && event.pointerType !== "mouse") return;
+      var root = event.target.closest && event.target.closest("[data-menu-root], .lm-card-menu");
+      if (!root) return;
+      var id = root.dataset.menuRoot || (root.closest("[data-menu-root]") && root.closest("[data-menu-root]").dataset.menuRoot);
+      if (id) openCardMenu(id, true);
+    });
+    document.addEventListener("pointerout", function (event) {
+      if (event.pointerType && event.pointerType !== "mouse") return;
+      var from = isCardMenuTarget(event.target);
+      var to = isCardMenuTarget(event.relatedTarget);
+      if (from && !to) closeCardMenuSoon();
+    });
+    document.documentElement.addEventListener("mouseleave", function () {
+      if (state.menuFor) closeCardMenuSoon();
+    });
+    window.addEventListener("resize", positionOpenMenu);
+    byId("content").addEventListener("scroll", function () {
+      if (state.menuFor) positionOpenMenu();
+    }, { passive: true });
     document.addEventListener("change", function (event) {
       var field = event.target.closest("[data-rform]");
       if (!field) return;
@@ -3919,8 +3869,7 @@
       if (event.key === "Escape") {
         if (state.menuFor) {
           var id = state.menuFor;
-          state.menuFor = null;
-          renderCurrentViewOnly();
+          closeCardMenuNow();
           var btn = document.querySelector('[data-focus-key="more:' + cssEscape(id) + '"]');
           if (btn) btn.focus({ preventScroll: true });
           event.preventDefault();
@@ -3987,7 +3936,6 @@
     connectHostActivity();
     loadState();
     startPolling();
-    if (state.view === "speech") loadSpeechStatus();
   }
 
   init();

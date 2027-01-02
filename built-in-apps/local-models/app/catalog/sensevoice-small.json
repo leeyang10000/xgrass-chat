@@ -1,0 +1,27 @@
+{
+  "id": "sensevoice-small",
+  "name": "SenseVoice Small",
+  "name_zh": "SenseVoice Small",
+  "description": "On-device speech recognition for the chat microphone. Built-in ONNX Runtime, no ZIP.",
+  "description_zh": "端侧语音识别，供聊天麦克风使用。内置 ONNX Runtime，无需安装 ZIP。",
+  "engine": "onnxruntime",
+  "mode": "asr",
+  "family": "sensevoice",
+  "source": "modelscope",
+  "repo": "iic/SenseVoiceSmall-onnx",
+  "revision": "master",
+  "runtimes": [
+    { "id": "host-onnxruntime", "kind": "builtin", "engine": "onnxruntime" }
+  ],
+  "start": {
+    "runtime_id": "host-onnxruntime",
+    "endpoint": "/api/asr"
+  },
+  "files": [
+    { "path": "model_quant.onnx", "role": "main" },
+    { "path": "tokens.json", "role": "tokenizer" },
+    { "path": "config.yaml", "role": "config" },
+    { "path": "am.mvn", "role": "other" },
+    { "path": "chn_jpn_yue_eng_ko_spectok.bpe.model", "role": "other" }
+  ]
+}

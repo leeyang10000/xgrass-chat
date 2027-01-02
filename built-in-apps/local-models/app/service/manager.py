@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import os
 import re
+import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -12,6 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from downloads import DownloadManager
 from engines import EngineSupervisor, check_port_available, validate_port
+from catalog import catalog_download_spec, load_catalog
 from models import (
     MODEL_MODES,
     SourceHttp,
@@ -40,7 +44,9 @@ ACTION_NAMES = (
     "runtime_releases",
     "runtime_list",
     "model_files",
+    "model_catalog",
     "model_list",
+    "model_reveal",
     "operation_status",
     "download_status",
     "engine_status",
@@ -51,6 +57,8 @@ ACTION_NAMES = (
     "download_cancel",
     "engine_start",
     "engine_stop",
+    "tts_status",
+    "tts_set_voice",
 )
 WRITE_ACTIONS = {
     "runtime_install",
@@ -61,6 +69,9 @@ WRITE_ACTIONS = {
     "engine_start",
     "engine_stop",
 }
+# App UI POST /v1/actions/{engine_start,engine_stop} already is an explicit
+# operator click; MCP tools still go through approval.request.
+UI_SKIP_APPROVAL = {"engine_start", "engine_stop"}
 
 
 class ApiError(Exception):
@@ -92,6 +103,29 @@ def _validate_request_id(value, *, optional=True) -> str | None:
     return value
 
 
+def _default_open_path(path: Path) -> None:
+    target = str(path)
+    try:
+        if sys.platform == "darwin":
+            subprocess.Popen(
+                ["open", target],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        elif sys.platform == "win32":
+            os.startfile(target)  # type: ignore[attr-defined]
+        else:
+            subprocess.Popen(
+                ["xdg-open", target],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+    except OSError as exc:
+        raise StoreError("SERVICE_FAILED", "could not open the model directory") from exc
+
+
 def _fmt_bytes(size: int | None) -> str:
     if size is None:
         return "unknown size"
@@ -113,9 +147,11 @@ class Manager:
         model_http: SourceHttp | None = None,
         download_manager: DownloadManager | None = None,
         supervisor: EngineSupervisor | None = None,
+        open_path=None,
     ):
         self.store = AppStore(data_root)
         self.host_api = host_api
+        self.open_path = open_path or _default_open_path
         self.release_fetcher = release_fetcher or ReleaseFetcher()
         self.model_http = model_http or SourceHttp()
         self.downloads = download_manager or DownloadManager(self.store)
@@ -420,15 +456,25 @@ class Manager:
         with self._lock:
             revision = self._revision
             operations = [self._operation_view(op) for op in list(self._operations.values())[-50:]]
+        prefs = self.store.read_prefs()
+        remembered = prefs.get("tts_voices") if isinstance(prefs.get("tts_voices"), dict) else {}
+        tts_voice = prefs.get("tts_voice") if isinstance(prefs.get("tts_voice"), str) else None
         return {
             "generation": generation,
             "revision": revision,
             "updated_at": now_iso(),
             "models": self._collect_models(),
+            "catalog": load_catalog(),
             "runtimes": self._collect_runtimes(),
             "downloads": self.downloads.snapshot(),
             "instances": self.supervisor.snapshot(),
             "operations": operations,
+            "tts_voice": tts_voice.strip() if tts_voice and tts_voice.strip() else None,
+            "tts_voices": {
+                key: value.strip()
+                for key, value in remembered.items()
+                if isinstance(key, str) and isinstance(value, str) and value.strip()
+            },
         }
 
     # Read API methods -----------------------------------------------------------
@@ -459,6 +505,21 @@ class Manager:
                 raise StoreError("NOT_FOUND", "runtime not found")
             return {"runtime": matches[0], "runtimes": matches}
         return {"runtimes": runtimes}
+
+    def model_catalog(self, args: dict) -> dict:
+        _check_fields(args, set(), {"catalog_id"}, "model_catalog")
+        catalog_id = args.get("catalog_id")
+        if catalog_id is not None and not isinstance(catalog_id, str):
+            raise StoreError("INVALID_ARGUMENTS", "catalog_id must be a string")
+        self.ensure_generation()
+        models = load_catalog()
+        if catalog_id:
+            wanted = catalog_id.strip()
+            matches = [item for item in models if item["id"] == wanted]
+            if not matches:
+                raise StoreError("NOT_FOUND", "catalog model not found")
+            return {"model": matches[0], "models": matches}
+        return {"models": models}
 
     def model_files(self, args: dict) -> dict:
         _check_fields(args, {"source", "repo"}, {"revision", "prefix", "cursor", "limit"}, "model_files")
@@ -557,6 +618,7 @@ class Manager:
         digest_payload,
         execute=None,
         completed_result: dict | None = None,
+        skip_approval: bool = False,
     ) -> dict:
         request_id = _validate_request_id(args.get("request_id"), optional=True)
         fingerprint = stable_hash(
@@ -583,13 +645,22 @@ class Manager:
             }
         )
         now = now_iso()
+        if completed_result is not None:
+            initial_status = "completed"
+            initial_approval = "not_required"
+        elif skip_approval:
+            initial_status = "running"
+            initial_approval = "not_required"
+        else:
+            initial_status = "pending_approval"
+            initial_approval = "pending"
         op = {
             "id": operation_id,
             "kind": kind,
             "request_id": request_id,
             "generation": generation,
-            "status": "completed" if completed_result is not None else "pending_approval",
-            "approval_state": "not_required" if completed_result is not None else "pending",
+            "status": initial_status,
+            "approval_state": initial_approval,
             "summary": summary,
             "details": details[:4096],
             "digest": operation_digest,
@@ -613,8 +684,11 @@ class Manager:
         self._bump()
         view = self._operation_view(op)
         if execute is not None:
-            approval_request_id = f"lm-{operation_id}"
-            self._executor.submit(self._approval_worker, operation_id, approval_request_id, execute)
+            if skip_approval:
+                self._executor.submit(self._execute_worker, operation_id, execute, "not_required")
+            else:
+                approval_request_id = f"lm-{operation_id}"
+                self._executor.submit(self._approval_worker, operation_id, approval_request_id, execute)
         return view
 
     def _op(self, operation_id: str) -> dict:
@@ -726,8 +800,15 @@ class Manager:
             current = self._operations.get(operation_id)
             if current is None or current["generation"] != current_generation:
                 return
+        self._execute_worker(operation_id, execute, "allowed")
+
+    def _execute_worker(self, operation_id: str, execute, approval_state: str) -> None:
+        with self._lock:
+            current = self._operations.get(operation_id)
+            if current is None:
+                return
             current["status"] = "running"
-            current["approval_state"] = "allowed"
+            current["approval_state"] = approval_state
             current["updated_at"] = now_iso()
         self._bump()
         try:
@@ -736,7 +817,7 @@ class Manager:
             self._finish_op(
                 operation_id,
                 "failed",
-                approval_state="allowed",
+                approval_state=approval_state,
                 error={"code": exc.code, "message": sanitize_error(exc.message, self.store.root)},
             )
             return
@@ -744,7 +825,7 @@ class Manager:
             self._finish_op(
                 operation_id,
                 "failed",
-                approval_state="allowed",
+                approval_state=approval_state,
                 error={"code": "SERVICE_FAILED", "message": sanitize_error(type(exc).__name__, self.store.root)},
             )
             return
@@ -753,9 +834,9 @@ class Manager:
         status = outcome.pop("_status", "completed")
         error = outcome.pop("_error", None)
         if status == "completed":
-            self._finish_op(operation_id, "completed", result=outcome, approval_state="allowed")
+            self._finish_op(operation_id, "completed", result=outcome, approval_state=approval_state)
         else:
-            self._finish_op(operation_id, status, error=error, approval_state="allowed", result=outcome)
+            self._finish_op(operation_id, status, error=error, approval_state=approval_state, result=outcome)
 
     def _details_from_lines(self, lines: list[str]) -> str:
         text = "\n".join(lines)
@@ -860,10 +941,10 @@ class Manager:
         _check_fields(args, {"runtime_id"}, {"request_id"}, "runtime_delete")
         runtime_id = validate_id(args.get("runtime_id"), "runtime_id")
         generation = self.ensure_generation()
-        from store import BUILTIN_ONNX_RUNTIME_ID
+        from store import BUILTIN_RUNTIME_IDS
 
-        if runtime_id == BUILTIN_ONNX_RUNTIME_ID:
-            raise StoreError("INVALID_ARGUMENTS", "the built-in ONNX Runtime cannot be deleted")
+        if runtime_id in BUILTIN_RUNTIME_IDS:
+            raise StoreError("INVALID_ARGUMENTS", "built-in host runtimes cannot be deleted")
         # Verify this is a managed, committed runtime manifest.
         self.store.read_runtime_manifest(runtime_id)
         self._check_resource_free(runtime_id, "runtime", runtime_id, "runtime")
@@ -909,12 +990,23 @@ class Manager:
 
     # Write API: model -----------------------------------------------------------
     def model_download(self, args: dict) -> dict:
-        allowed = {"name", "engine", "mode", "files", "family", "task", "request_id"}
-        _check_fields(args, {"name", "engine", "mode", "files"}, allowed - {"name", "engine", "mode", "files"}, "model_download")
+        catalog_id = args.get("catalog_id") if isinstance(args, dict) else None
+        if catalog_id:
+            _check_fields(args, {"catalog_id"}, {"request_id"}, "model_download")
+            if not isinstance(catalog_id, str) or not catalog_id.strip():
+                raise StoreError("INVALID_ARGUMENTS", "catalog_id is required")
+            spec = catalog_download_spec(catalog_id.strip())
+        else:
+            allowed = {"name", "engine", "mode", "files", "family", "task", "request_id"}
+            _check_fields(args, {"name", "engine", "mode", "files"}, allowed - {"name", "engine", "mode", "files"}, "model_download")
+            spec = {k: v for k, v in args.items() if k not in ("request_id", "catalog_id")}
         generation = self.ensure_generation()
-        spec = {k: v for k, v in args.items() if k != "request_id"}
         plan = plan_model_download(self.model_http, spec)
         model_id = plan["model_id"]
+        catalog_ref = catalog_id.strip() if isinstance(catalog_id, str) and catalog_id.strip() else None
+        resource_ids = {"model_id": model_id}
+        if catalog_ref:
+            resource_ids["catalog_id"] = catalog_ref
         files_detail = []
         for entry in plan["manifest"]["files"]:
             files_detail.append(
@@ -940,7 +1032,7 @@ class Manager:
                     generation=generation,
                     summary=summary,
                     details=details,
-                    resource_ids={"model_id": model_id},
+                    resource_ids=resource_ids,
                     digest_payload={"model_id": model_id, "identity": plan["identity_hash"]},
                     completed_result={"model_id": model_id, "existing": True},
                 )
@@ -954,7 +1046,7 @@ class Manager:
                 generation=generation,
                 summary=summary,
                 details=details,
-                resource_ids={"model_id": model_id},
+                resource_ids=resource_ids,
                 digest_payload={"model_id": model_id, "identity": plan["identity_hash"]},
                 completed_result={"model_id": model_id, "download_id": active.id, "existing": True},
             )
@@ -981,10 +1073,86 @@ class Manager:
             generation=generation,
             summary=summary,
             details=details,
-            resource_ids={"model_id": model_id},
+            resource_ids=resource_ids,
             digest_payload={"model_id": model_id, "identity": plan["identity_hash"]},
             execute=execute,
         )
+
+    def model_reveal(self, args: dict) -> dict:
+        _check_fields(args, {"model_id"}, set(), "model_reveal")
+        model_id = validate_id(args.get("model_id"), "model_id")
+        self.store.read_model_manifest(model_id)
+        files_dir = self.store.model_files_dir(model_id)
+        model_dir = self.store.model_dir(model_id)
+        target = files_dir if files_dir.is_dir() else model_dir
+        if not target.is_dir():
+            raise StoreError("NOT_FOUND", "model directory is missing")
+        resolved = target.resolve()
+        try:
+            resolved.relative_to(self.store.root.resolve())
+        except ValueError as exc:
+            raise StoreError("SERVICE_FAILED", "managed directory is invalid") from exc
+        self.open_path(resolved)
+        return {"ok": True}
+
+    def _remembered_tts_voice(self, model_id: str | None = None) -> str | None:
+        prefs = self.store.read_prefs()
+        voices = prefs.get("tts_voices") if isinstance(prefs.get("tts_voices"), dict) else {}
+        if model_id:
+            saved = voices.get(model_id)
+            if isinstance(saved, str) and saved.strip():
+                return saved.strip()
+        voice = prefs.get("tts_voice")
+        if isinstance(voice, str) and voice.strip():
+            return voice.strip()
+        return None
+
+    def _remember_tts_voice(self, voice: str, model_id: str | None = None) -> None:
+        prefs = self.store.read_prefs()
+        prefs["tts_voice"] = voice
+        if model_id:
+            voices = prefs.get("tts_voices") if isinstance(prefs.get("tts_voices"), dict) else {}
+            voices[model_id] = voice
+            prefs["tts_voices"] = voices
+        self.store.write_prefs(prefs)
+
+    def _apply_tts_voice_for_start(self, runtime_manifest: dict, model_ids: list, voice: str | None) -> None:
+        if runtime_manifest.get("engine") != "mili-tts":
+            return
+        model_id = model_ids[0] if model_ids else None
+        chosen = voice or self._remembered_tts_voice(model_id)
+        if not chosen:
+            return
+        self._remember_tts_voice(chosen, model_id)
+        self.host_api.tts_set_voice({"voice": chosen})
+
+    def tts_status(self, args: dict) -> dict:
+        _check_fields(args, set(), set(), "tts_status")
+        result = self.host_api.tts_status()
+        if not isinstance(result, dict):
+            raise StoreError("SERVICE_FAILED", "tts status is invalid")
+        remembered = self._remembered_tts_voice()
+        if remembered and not result.get("voice"):
+            result["voice"] = remembered
+        return result
+
+    def tts_set_voice(self, args: dict) -> dict:
+        _check_fields(args, {"voice"}, {"model_id"}, "tts_set_voice")
+        voice = args.get("voice")
+        if not isinstance(voice, str):
+            raise StoreError("INVALID_ARGUMENTS", "voice must be a string")
+        voice = voice.strip()
+        if not voice or len(voice) > 32:
+            raise StoreError("INVALID_ARGUMENTS", "voice is invalid")
+        model_id = args.get("model_id")
+        if model_id is not None:
+            model_id = validate_id(model_id, "model_id")
+        result = self.host_api.tts_set_voice({"voice": voice})
+        if not isinstance(result, dict):
+            raise StoreError("SERVICE_FAILED", "tts voice response is invalid")
+        saved = result.get("voice") if isinstance(result.get("voice"), str) else voice
+        self._remember_tts_voice(saved, model_id)
+        return result
 
     def model_delete(self, args: dict) -> dict:
         _check_fields(args, {"model_id"}, {"request_id"}, "model_delete")
@@ -1091,7 +1259,7 @@ class Manager:
         engine = runtime_manifest.get("engine")
         if engine not in MODEL_MODES:
             raise StoreError("MODEL_INCOMPATIBLE", "runtime engine is not supported")
-        if engine in ("llama.cpp", "stable-diffusion.cpp", "onnxruntime") and len(model_ids) != 1:
+        if engine in ("llama.cpp", "stable-diffusion.cpp", "onnxruntime", "mili-tts") and len(model_ids) != 1:
             raise StoreError("MODEL_INCOMPATIBLE", f"{engine} serves exactly one model per instance")
         model_scans = {item["dir"]: item for item in self.store.scan_models()}
         names = []
@@ -1122,6 +1290,18 @@ class Manager:
                     raise StoreError("MODEL_INCOMPATIBLE", "SenseVoice model needs tokens.json")
                 if "am.mvn" not in paths:
                     raise StoreError("MODEL_INCOMPATIBLE", "SenseVoice model needs am.mvn")
+            if engine == "mili-tts":
+                if (manifest.get("family") or "") != "mili":
+                    raise StoreError("MODEL_INCOMPATIBLE", "mili-tts requires family mili")
+                roles = [f.get("role") for f in manifest.get("files") or []]
+                paths = [str(f.get("path") or "").replace("\\", "/").rsplit("/", 1)[-1].lower() for f in manifest.get("files") or []]
+                if roles.count("main") != 1:
+                    raise StoreError("MODEL_INCOMPATIBLE", "mili-tts needs one main GGUF trunk")
+                if roles.count("yomi") != 1:
+                    raise StoreError("MODEL_INCOMPATIBLE", "mili-tts needs one yomi GGUF")
+                found = {voice for voice in ("suqing", "linxi", "luchuan") if any(voice in path for path in paths)}
+                if found != {"suqing", "linxi", "luchuan"}:
+                    raise StoreError("MODEL_INCOMPATIBLE", "mili-tts needs suqing, linxi, and luchuan voice adapters")
             if engine == "stable-diffusion.cpp":
                 roles = {f.get("role") for f in manifest.get("files") or []}
                 if "checkpoint" not in roles and "diffusion_model" not in roles:
@@ -1129,11 +1309,18 @@ class Manager:
             names.append(manifest.get("name") or model_id)
         return runtime_manifest, names
 
-    def engine_start(self, args: dict) -> dict:
-        _check_fields(args, {"runtime_id", "model_ids"}, {"port", "request_id"}, "engine_start")
+    def engine_start(self, args: dict, *, skip_approval: bool = False) -> dict:
+        _check_fields(args, {"runtime_id", "model_ids"}, {"port", "request_id", "voice"}, "engine_start")
         runtime_id = args.get("runtime_id")
         model_ids = args.get("model_ids")
         port = args.get("port")
+        voice = args.get("voice")
+        if voice is not None:
+            if not isinstance(voice, str):
+                raise StoreError("INVALID_ARGUMENTS", "voice must be a string")
+            voice = voice.strip()
+            if not voice or len(voice) > 32:
+                raise StoreError("INVALID_ARGUMENTS", "voice is invalid")
         generation = self.ensure_generation()
         runtime_manifest, names = self._validate_engine_start(runtime_id, model_ids, port, preflight=True)
         backend = runtime_manifest.get("backend")
@@ -1149,9 +1336,10 @@ class Manager:
 
         def execute():
             with self._lock:
-                runtime_manifest2, _names = self._validate_engine_start(runtime_id, model_ids, port, preflight=False)
-                snapshot = self.supervisor.start_instance(runtime_id, list(model_ids), port)
-                return {"instance_id": snapshot["id"], "port": snapshot["port"], "status": snapshot["status"]}
+                self._validate_engine_start(runtime_id, model_ids, port, preflight=False)
+            self._apply_tts_voice_for_start(runtime_manifest, list(model_ids), voice)
+            snapshot = self.supervisor.start_instance(runtime_id, list(model_ids), port)
+            return {"instance_id": snapshot["id"], "port": snapshot["port"], "status": snapshot["status"]}
 
         return self._create_operation(
             "engine_start",
@@ -1162,9 +1350,10 @@ class Manager:
             resource_ids={"runtime_id": runtime_id, "model_ids": list(model_ids)},
             digest_payload={"runtime_id": runtime_id, "model_ids": list(model_ids), "port": port},
             execute=execute,
+            skip_approval=skip_approval,
         )
 
-    def engine_stop(self, args: dict) -> dict:
+    def engine_stop(self, args: dict, *, skip_approval: bool = False) -> dict:
         _check_fields(args, {"instance_id"}, {"request_id"}, "engine_stop")
         instance_id = args.get("instance_id")
         if not isinstance(instance_id, str) or not instance_id:
@@ -1207,6 +1396,7 @@ class Manager:
             resource_ids={"instance_id": instance_id},
             digest_payload={"instance_id": instance_id, "action": "stop"},
             execute=execute,
+            skip_approval=skip_approval,
         )
 
     def _check_lock_free(self, lock_path: Path) -> None:
@@ -1236,6 +1426,8 @@ class Manager:
                 _check_fields(args, set(), set(), "state")
                 return self.state()
             method = getattr(self, name)
+            if name in UI_SKIP_APPROVAL:
+                return method(args, skip_approval=True)
             return method(args)
         except HostApiError as exc:
             raise ApiError(exc.code or "SERVICE_FAILED", exc.message or "host API error") from None

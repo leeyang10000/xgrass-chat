@@ -7,7 +7,7 @@ import json
 from manager import ApiError
 from store import StoreError
 
-ENGINE_ENUM = ["llama.cpp", "audio.cpp", "stable-diffusion.cpp", "onnxruntime"]
+ENGINE_ENUM = ["llama.cpp", "audio.cpp", "stable-diffusion.cpp", "onnxruntime", "mili-tts"]
 INSTALLABLE_ENGINE_ENUM = ["llama.cpp", "audio.cpp", "stable-diffusion.cpp"]
 MODEL_MODE_ENUM = ["chat", "vision", "embedding", "rerank", "tts", "asr", "image"]
 SOURCE_ENUM = ["huggingface", "modelscope"]
@@ -29,7 +29,7 @@ FILE_ITEM_SCHEMA = {
         "path": {"type": "string", "description": "Repository-relative file path"},
         "role": {
             "type": "string",
-            "description": "main/mmproj/tokenizer/config/other (llama.cpp), main/vocoder/... (audio.cpp), checkpoint/diffusion_model/vae/llm/clip/text_encoder/other (stable-diffusion.cpp), main/tokenizer/config/other (onnxruntime SenseVoice)",
+            "description": "main/mmproj/tokenizer/config/other (llama.cpp), main/vocoder/... (audio.cpp), checkpoint/diffusion_model/vae/llm/clip/text_encoder/other (stable-diffusion.cpp), main/tokenizer/config/other (onnxruntime SenseVoice), main/yomi/voice (mili-tts)",
         },
         "size": {"type": "integer", "minimum": 0},
         "sha256": {"type": "string", "pattern": "^[0-9a-fA-F]{64}$"},
@@ -68,6 +68,11 @@ TOOLS = [
         "runtime_list",
         "List locally managed runtimes with install status, size and occupying engine instances. Works offline.",
         {"runtime_id": {"type": "string"}},
+    ),
+    _tool(
+        "model_catalog",
+        "List bundled preset models (download files, supported runtimes[], default runtime, start endpoint). A model may list more than one runtime. These appear in Model Center for one-click download. Works offline.",
+        {"catalog_id": {"type": "string", "description": "Optional preset id such as sensevoice-small or mili-tts"}},
     ),
     _tool(
         "model_files",
@@ -128,8 +133,9 @@ TOOLS = [
     ),
     _tool(
         "model_download",
-        "Request approval to download and verify a model from Hugging Face or ModelScope. Returns operation_id and pending_approval; poll operation_status for download_id, then download_status.",
+        "Request approval to download and verify a model from Hugging Face or ModelScope. Pass catalog_id from model_catalog for a preset, or name/engine/mode/files for a custom model. Returns operation_id and pending_approval; poll operation_status for download_id, then download_status.",
         {
+            "catalog_id": {"type": "string", "description": "Bundled preset id from model_catalog (sensevoice-small, mili-tts). When set, name/engine/mode/files are not required."},
             "name": {"type": "string", "minLength": 1, "maxLength": 80},
             "engine": {"type": "string", "enum": ENGINE_ENUM},
             "mode": {"type": "string", "enum": MODEL_MODE_ENUM},
@@ -138,7 +144,6 @@ TOOLS = [
             "task": {"type": "string", "description": "Audio task (must equal tts/asr mode)"},
             "request_id": REQUEST_ID_SCHEMA,
         },
-        ["name", "engine", "mode", "files"],
         read_only=False,
     ),
     _tool(
@@ -180,6 +185,7 @@ TOOL_METHODS = {
     "runtime_releases": "runtime_releases",
     "runtime_list": "runtime_list",
     "model_files": "model_files",
+    "model_catalog": "model_catalog",
     "model_list": "model_list",
     "operation_status": "operation_status",
     "download_status": "download_status",

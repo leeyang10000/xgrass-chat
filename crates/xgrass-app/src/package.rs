@@ -109,6 +109,12 @@ impl AppManager {
                 "name": id,
                 "version": "0.1.0",
                 "description": "Dev app scaffolded by a worker",
+                "i18n": {
+                    "zh": {
+                        "name": id,
+                        "description": "任务工作区里脚手架生成的开发应用"
+                    }
+                },
                 "channel": "dev",
                 "category": "other",
                 "ui": { "type": "static", "entry": "ui/index.html" }
@@ -1164,10 +1170,10 @@ fn write_dev_gitignore(root: &Path) -> Result<(), AppError> {
 }
 
 const SCAFFOLD_INDEX_HTML: &str = r#"<!doctype html>
-<html lang="en">
+<html lang="zh-CN">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <title>{{APP_ID}}</title>
     <style>
       body { font-family: system-ui, sans-serif; margin: 0; padding: 32px; color: #1f2937; background: #f8fafc; }
@@ -1177,17 +1183,61 @@ const SCAFFOLD_INDEX_HTML: &str = r#"<!doctype html>
   </head>
   <body>
     <main>
-      <h1>{{APP_ID}}</h1>
-      <p>This dev app was scaffolded in its task workspace.</p>
-      <p>Edit <code>app/ui/index.html</code> and <code>app/app.json</code>, then open it from the Launchpad.</p>
+      <h1 data-i18n="title">{{APP_ID}}</h1>
+      <p data-i18n="intro"></p>
+      <p data-i18n="hint"></p>
     </main>
+    <script>
+      (function () {
+        var COPY = {
+          zh: {
+            title: "{{APP_ID}}",
+            intro: "这个开发应用是在当前任务工作区里脚手架生成的。",
+            hint: "编辑 app/ui/index.html 与 app/app.json，然后从启动台打开。宿主切换语言时，这里的文案会跟着变。"
+          },
+          en: {
+            title: "{{APP_ID}}",
+            intro: "This dev app was scaffolded in its task workspace.",
+            hint: "Edit app/ui/index.html and app/app.json, then open it from the Launchpad. Copy follows the host language live."
+          }
+        };
+        var locale = "zh";
+        function t(key) {
+          var table = COPY[locale] || COPY.zh;
+          return table[key] || COPY.zh[key] || key;
+        }
+        function applyLocale(next) {
+          locale = next === "en" ? "en" : "zh";
+          document.documentElement.lang = locale === "en" ? "en" : "zh-CN";
+          document.title = t("title");
+          var nodes = document.querySelectorAll("[data-i18n]");
+          for (var i = 0; i < nodes.length; i += 1) {
+            nodes[i].textContent = t(nodes[i].getAttribute("data-i18n"));
+          }
+        }
+        applyLocale(locale);
+        var marker = location.pathname.indexOf("/ui/");
+        var base = marker === -1 ? "" : location.pathname.slice(0, marker);
+        fetch(base + "/host/settings", { cache: "no-store" })
+          .then(function (response) { return response.ok ? response.json() : null; })
+          .then(function (settings) { if (settings) applyLocale(settings.locale); })
+          .catch(function () { /* SSE delivers the snapshot when available */ });
+        if (typeof EventSource === "function") {
+          var source = new EventSource(base + "/host/settings/events");
+          source.addEventListener("settings", function (event) {
+            try { applyLocale(JSON.parse(event.data).locale); } catch (error) { /* ignore */ }
+          });
+          addEventListener("pagehide", function () { source.close(); });
+        }
+      })();
+    </script>
   </body>
 </html>
 "#;
 
 fn scaffold_readme(id: &str) -> String {
     format!(
-        "# {id}\n\nDev app scaffolded under `tasks/{{taskId}}/apps/{id}`.\n\n- Manifest: `app/app.json`\n- UI: `app/ui/index.html`\n- Data directory (never exported): `data/`\n\nBefore editing or managing this app, load the built-in `app-development` skill (`skill` tool, name `app-development`) and use the `app` tool for lifecycle actions (`install` with `replace: true`, `start`, `stop`, `export`, `uninstall`). Never hand-write `$XGRASS_HOME/apps` or release roots. When changing the app UI, also load the built-in `ui-ux-pro-max` skill and follow `xgrass.md` in that skill directory so the look stays on host tokens.\n"
+        "# {id}\n\nDev app scaffolded under `tasks/{{taskId}}/apps/{id}`.\n\n- Manifest: `app/app.json`\n- UI: `app/ui/index.html`\n- Data directory (never exported): `data/`\n\nBefore editing or managing this app, load the built-in `app-development` skill (`skill` tool, name `app-development`) and use the `app` tool for lifecycle actions (`install` with `replace: true`, `start`, `stop`, `export`, `uninstall`). Never hand-write `$XGRASS_HOME/apps` or release roots. When changing the app UI, also load the built-in `ui-ux-pro-max` skill and follow `xgrass.md` in that skill directory so the look stays on host tokens.\n\nIn-app copy must ship zh and en, and must re-render when the host language changes (`GET .../host/settings` plus SSE `.../host/settings/events`). `app.json` `i18n` only localizes the Launchpad name/description.\n"
     )
 }
 

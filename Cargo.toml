@@ -115,3 +115,20 @@ opt-level = 3
 
 [profile.dev.package.simd-adler32]
 opt-level = 3
+
+# mili-tts inference is unusable at opt-level 0 (official demo is a release WASM
+# build at ~30× realtime). Keep the acoustic stack fast in `tauri dev`.
+[profile.dev.package.chibi-core]
+opt-level = 3
+
+[profile.dev.package.chibi-tts]
+opt-level = 3
+
+[profile.dev.package.xgrass-tts]
+opt-level = 3
+
+[profile.dev.package.zh_frontend]
+opt-level = 3
+
+[profile.dev.package.en_frontend]
+opt-level = 3

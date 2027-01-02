@@ -38,6 +38,7 @@ test("categories group actual modes and audio tasks", () => {
   assert.deepEqual(Lib.categoryOf({ engine: "audio.cpp", mode: "asr", task: "asr" }), { group: "audio", sub: "asr" });
   assert.deepEqual(Lib.categoryOf({ engine: "stable-diffusion.cpp", mode: "image" }), { group: "image", sub: "image" });
   assert.deepEqual(Lib.categoryOf({ engine: "onnxruntime", mode: "asr", family: "sensevoice" }), { group: "audio", sub: "asr" });
+  assert.deepEqual(Lib.categoryOf({ engine: "mili-tts", mode: "tts", family: "mili" }), { group: "audio", sub: "tts" });
   const models = [
     model({ id: "a", engine: "llama.cpp", mode: "chat" }),
     model({ id: "b", engine: "llama.cpp", mode: "embedding" }),
@@ -95,6 +96,48 @@ test("status tab counts are computed after search/category/filter independently"
   // Switching/status filtering keeps the existing search result set as input.
   assert.equal(Lib.applyStatusFilter(filtered, "installed", { instances, downloads: [] }).length, 2);
   assert.equal(Lib.applyStatusFilter(filtered, "downloading", { instances, downloads: containerDownloads }).length, 0);
+});
+
+test("model lifecycle collapses to five user-facing states", () => {
+  const empty = { instances: [], downloads: [], operations: [] };
+  assert.equal(Lib.modelLifecycle(model({ status: "available", catalog_only: true }), empty), "not_downloaded");
+  assert.equal(Lib.modelLifecycle(model({ status: "downloading" }), empty), "downloading");
+  assert.equal(
+    Lib.modelLifecycle(model({ status: "available", catalog_id: "mili-tts" }), {
+      ...empty,
+      downloads: [{ id: "dl1", kind: "model", target_id: "model-a", catalog_id: "mili-tts", phase: "verifying" }],
+    }),
+    "downloading"
+  );
+  assert.equal(Lib.modelLifecycle(model({ status: "ready" }), empty), "downloaded");
+  assert.equal(Lib.modelLifecycle(model({ status: "partial" }), empty), "downloaded");
+  assert.equal(Lib.modelLifecycle(model({ status: "broken" }), empty), "downloaded");
+  assert.equal(
+    Lib.modelLifecycle(model(), { ...empty, instances: [{ id: "i", status: "starting", model_ids: ["model-a"] }] }),
+    "starting"
+  );
+  assert.equal(
+    Lib.modelLifecycle(model(), { ...empty, instances: [{ id: "i", status: "ready", model_ids: ["model-a"] }] }),
+    "running"
+  );
+  assert.equal(
+    Lib.modelLifecycle(model(), { ...empty, instances: [{ id: "i", status: "stopping", model_ids: ["model-a"] }] }),
+    "running"
+  );
+  assert.equal(
+    Lib.modelLifecycle(model({ status: "available" }), {
+      ...empty,
+      operations: [{ kind: "model_download", status: "pending_approval", resource_ids: { model_id: "model-a" } }],
+    }),
+    "downloading"
+  );
+  assert.equal(
+    Lib.modelLifecycle(model({ status: "ready" }), {
+      ...empty,
+      operations: [{ kind: "engine_start", status: "pending_approval", resource_ids: { model_ids: ["model-a"] } }],
+    }),
+    "starting"
+  );
 });
 
 test("sorting name/size toggles direction and reset state", () => {
@@ -170,11 +213,16 @@ test("primary action maps states with one corner action and pending disable", ()
   assert.equal(Lib.primaryAction(model(), { ...ctx, instances: [stopping] }).disabled, true);
   const pending = {
     ...ctx,
-    operations: [{ operation_id: "op1", status: "pending_approval", resource_ids: { model_id: "model-a" } }],
+    operations: [{ operation_id: "op1", status: "pending_approval", kind: "model_download", resource_ids: { model_id: "model-a" } }],
   };
   const waiting = Lib.primaryAction(model(), pending);
   assert.equal(waiting.key, "waiting_approval");
   assert.equal(waiting.disabled, true);
+  const pendingStart = {
+    ...ctx,
+    operations: [{ operation_id: "op-start", status: "pending_approval", kind: "engine_start", resource_ids: { model_ids: ["model-a"] } }],
+  };
+  assert.equal(Lib.primaryAction(model(), pendingStart).key, "start");
   const pendingInstance = {
     ...ctx,
     instances: [ready1],
@@ -240,6 +288,103 @@ test("SenseVoice recipe maps ModelScope files and builtin runtime starts ASR", (
   assert.equal(action.key, "start");
 });
 
+test("mili-tts recipe maps Hugging Face files and builtin runtime starts TTS", () => {
+  assert.ok(Lib.DOWNLOAD_ENGINES.includes("mili-tts"));
+  assert.equal(Lib.MILI_TTS_RECIPE.repo, "kevinzhow/mili-tts");
+  assert.equal(Lib.miliTtsRoleForPath("mili-tts-zh-en/mili-tts-zh-en-v0.3.0-trunk-pn1p0-q8_0.gguf"), "main");
+  assert.equal(Lib.miliTtsRoleForPath("mili-yomi-zh/mili-yomi-zh-q8_0.gguf"), "yomi");
+  assert.equal(Lib.miliTtsRoleForPath("mili-tts-zh-en-v0.3.0-suqing-pn1p0-q8_0.film.gguf"), "voice");
+  const applied = Lib.applyMiliTtsRecipe([
+    { path: "mili-tts-zh-en/mili-tts-zh-en-v0.3.0-trunk-pn1p0-q8_0.gguf" },
+    { path: "mili-yomi-zh/mili-yomi-zh-q8_0.gguf" },
+    { path: "mili-tts-zh-en/mili-tts-zh-en-v0.3.0-suqing-pn1p0-q8_0.film.gguf" },
+    { path: "README.md" },
+  ]);
+  assert.equal(applied.roles["mili-tts-zh-en/mili-tts-zh-en-v0.3.0-trunk-pn1p0-q8_0.gguf"], "main");
+  assert.equal(applied.roles["mili-yomi-zh/mili-yomi-zh-q8_0.gguf"], "yomi");
+  assert.equal(applied.selected["README.md"], undefined);
+  const action = Lib.primaryAction(
+    model({ id: "mili", engine: "mili-tts", mode: "tts", family: "mili", status: "ready" }),
+    { runtimes: [{ id: "host-mili-tts", engine: "mili-tts", status: "ready", builtin: true }], instances: [], downloads: [], operations: [] },
+  );
+  assert.equal(action.key, "start");
+});
+
+test("supportedRuntimes lists catalog and matching installed engines", () => {
+  const mili = {
+    engine: "mili-tts",
+    catalog: { runtimes: [{ id: "host-mili-tts", kind: "builtin", engine: "mili-tts" }] },
+  };
+  const miliListed = Lib.supportedRuntimes(mili, [
+    { id: "host-mili-tts", engine: "mili-tts", status: "ready", builtin: true },
+    { id: "rt-llama", engine: "llama.cpp", status: "ready" },
+  ]);
+  assert.equal(miliListed.length, 1);
+  assert.equal(miliListed[0].id, "host-mili-tts");
+  assert.equal(miliListed[0].prescribed, true);
+  assert.equal(miliListed[0].builtin, true);
+  assert.equal(miliListed[0].status, "ready");
+  const llama = { engine: "llama.cpp" };
+  assert.equal(Lib.supportedRuntimes(llama, []).length, 0);
+  const installed = Lib.supportedRuntimes(llama, [
+    { id: "rt-llama", engine: "llama.cpp", status: "ready", backend: "cuda", tag: "b1" },
+    { id: "host-mili-tts", engine: "mili-tts", status: "ready", builtin: true },
+  ]);
+  assert.equal(installed.length, 1);
+  assert.equal(installed[0].id, "rt-llama");
+  const missingCatalog = Lib.supportedRuntimes(mili, []);
+  assert.equal(missingCatalog[0].id, "host-mili-tts");
+  assert.equal(missingCatalog[0].status, "missing");
+  const multi = {
+    engine: "llama.cpp",
+    catalog: {
+      runtimes: [
+        { engine: "llama.cpp", kind: "package", backend: "cuda" },
+        { engine: "llama.cpp", kind: "package", backend: "vulkan" },
+      ],
+    },
+  };
+  const listed = Lib.supportedRuntimes(multi, [
+    { id: "rt-cuda", engine: "llama.cpp", status: "ready", backend: "cuda", tag: "b1" },
+    { id: "rt-cuda-2", engine: "llama.cpp", status: "ready", backend: "cuda", tag: "b2" },
+    { id: "rt-vk", engine: "llama.cpp", status: "broken", backend: "vulkan" },
+  ]);
+  assert.deepEqual(
+    listed.map((item) => item.id),
+    ["rt-cuda", "rt-cuda-2", "rt-vk"],
+  );
+  const compatible = Lib.compatibleRuntimes(multi, [
+    { id: "rt-cuda", engine: "llama.cpp", status: "ready", backend: "cuda" },
+    { id: "rt-vk", engine: "llama.cpp", status: "broken", backend: "vulkan" },
+    { id: "host-mili-tts", engine: "mili-tts", status: "ready", builtin: true },
+  ]);
+  assert.deepEqual(
+    compatible.map((item) => item.id),
+    ["rt-cuda"],
+  );
+  assert.equal(
+    Lib.preferredStartRuntimeId(
+      {
+        engine: "mili-tts",
+        catalog: { start: { runtime_id: "host-mili-tts" }, runtimes: [{ id: "host-mili-tts", engine: "mili-tts" }] },
+      },
+      [
+        { id: "host-mili-tts", engine: "mili-tts", status: "ready", builtin: true },
+        { id: "host-onnxruntime", engine: "onnxruntime", status: "ready", builtin: true },
+      ],
+    ),
+    "host-mili-tts",
+  );
+  assert.equal(
+    Lib.preferredStartRuntimeId({ engine: "llama.cpp" }, [
+      { id: "rt-b", engine: "llama.cpp", status: "ready", variant: "vulkan", tag: "b1" },
+      { id: "rt-a", engine: "llama.cpp", status: "ready", variant: "cuda", tag: "b1" },
+    ]),
+    "rt-a",
+  );
+  assert.equal(Lib.preferredStartRuntimeId({ engine: "llama.cpp" }, []), "");
+});
+
 test("host TTS paths resolve beside /ui/", () => {
   assert.equal(
     Lib.hostCapabilityBase("/apps/release/local-models/ui/index.html", "tts"),
@@ -254,6 +399,80 @@ test("host TTS paths resolve beside /ui/", () => {
   assert.equal(Lib.errorMessage({ code: "NOT_FOUND", message: "missing" }), "NOT_FOUND: missing");
 });
 
+test("catalog presets merge with installed models and download as primary", () => {
+  const catalog = [
+    {
+      id: "sensevoice-small",
+      name: "SenseVoice Small",
+      name_zh: "SenseVoice Small",
+      description: "On-device ASR",
+      description_zh: "端侧语音识别",
+      engine: "onnxruntime",
+      mode: "asr",
+      family: "sensevoice",
+      source: "modelscope",
+      repo: "iic/SenseVoiceSmall-onnx",
+      revision: "master",
+      runtime: { id: "host-onnxruntime", kind: "builtin", engine: "onnxruntime" },
+      start: { runtime_id: "host-onnxruntime", endpoint: "/api/asr" },
+      files: [{ path: "model_quant.onnx", role: "main", url: "https://modelscope.cn/models/iic/SenseVoiceSmall-onnx/resolve/master/model_quant.onnx" }],
+    },
+    {
+      id: "mili-tts",
+      name: "mili-tts",
+      description: "On-device speech",
+      engine: "mili-tts",
+      mode: "tts",
+      family: "mili",
+      source: "huggingface",
+      repo: "kevinzhow/mili-tts",
+      revision: "main",
+      runtime: { id: "host-mili-tts", kind: "builtin", engine: "mili-tts" },
+      start: { runtime_id: "host-mili-tts", endpoint: "/api/tts" },
+      files: [{ path: "mili-tts-zh-en/mili-tts-zh-en-v0.3.0-trunk-pn1p0-q8_0.gguf", role: "main", url: "https://huggingface.co/kevinzhow/mili-tts/resolve/main/mili-tts-zh-en/mili-tts-zh-en-v0.3.0-trunk-pn1p0-q8_0.gguf" }],
+    },
+  ];
+  const empty = Lib.mergeCatalogModels([], catalog, "zh");
+  assert.equal(empty.length, 2);
+  assert.equal(empty[0].id, "catalog:sensevoice-small");
+  assert.equal(empty[0].status, "available");
+  assert.equal(empty[0].catalog_only, true);
+  assert.equal(empty[0].description, "端侧语音识别");
+  assert.equal(empty[0].files[0].url.includes("model_quant.onnx"), true);
+  const download = Lib.primaryAction(empty[0], { instances: [], downloads: [], operations: [], runtimes: [] });
+  assert.deepEqual({ key: download.key, kind: download.kind, catalogId: download.catalogId }, { key: "download", kind: "catalog_download", catalogId: "sensevoice-small" });
+  const pending = Lib.primaryAction(empty[0], {
+    instances: [],
+    downloads: [],
+    operations: [{ operation_id: "op-cat", status: "pending_approval", resource_ids: { catalog_id: "sensevoice-small" } }],
+    runtimes: [],
+  });
+  assert.equal(pending.key, "waiting_approval");
+  const installed = Lib.mergeCatalogModels(
+    [
+      model({
+        id: "sv-ready",
+        name: "SenseVoice Small",
+        engine: "onnxruntime",
+        mode: "asr",
+        family: "sensevoice",
+        source: "modelscope",
+        repo: "iic/SenseVoiceSmall-onnx",
+        files: [{ role: "main", path: "model_quant.onnx", remote_path: "model_quant.onnx" }],
+      }),
+    ],
+    catalog,
+    "en",
+  );
+  assert.equal(installed.length, 2);
+  assert.equal(installed[0].id, "sv-ready");
+  assert.equal(installed[0].catalog_id, "sensevoice-small");
+  assert.equal(installed[0].catalog_only, undefined);
+  assert.equal(installed[0].files[0].url.includes("model_quant.onnx"), true);
+  assert.equal(installed[1].id, "catalog:mili-tts");
+  assert.equal(Lib.primaryAction(installed[0], { runtimes: [{ id: "host-onnxruntime", engine: "onnxruntime", status: "ready" }], instances: [], downloads: [], operations: [] }).key, "start");
+});
+
 test("index.html data-i18n keys exist in both locales", () => {
   const html = readFileSync(join(here, "index.html"), "utf8");
   const app = readFileSync(join(here, "app.js"), "utf8");
@@ -263,4 +482,27 @@ test("index.html data-i18n keys exist in both locales", () => {
     const en = app.includes('"' + key + '":');
     assert.equal(en, true, "missing copy key " + key);
   }
+});
+
+test("manage dialog copy keys exist in both locales", () => {
+  const app = readFileSync(join(here, "app.js"), "utf8");
+  for (const key of [
+    "action.manage",
+    "manage.title",
+    "manage.voice",
+    "manage.voiceHint",
+    "manage.voiceSaved",
+    "manage.noVoiceAsr",
+    "manage.noVoiceFixed",
+    "voice.suqing",
+    "voice.linxi",
+    "voice.luchuan",
+  ]) {
+    const matches = [...app.matchAll(new RegExp('"' + key.replace(".", "\\.") + '":', "g"))];
+    assert.equal(matches.length, 2, "locale copy missing " + key);
+  }
+  assert.match(app, /data-act": "open-manage"/);
+  assert.match(app, /data-act": "manage-start"/);
+  assert.doesNotMatch(app, /data-act": "open-start"/);
+  assert.doesNotMatch(app, /data-act": "view-services"/);
 });

@@ -135,6 +135,45 @@ test("compact rows after the live assistant move in front of it", () => {
   }
 });
 
+test("compact rows after a historical assistant move in front of it", () => {
+  const assistant = { ...newAssistant(2), live: false, finalized: true };
+  const user = {
+    kind: "user" as const,
+    id: "user-1",
+    timestamp: 1,
+    text: "你好",
+  };
+  const entries = normalizeCompactRows([user, assistant, historyCompact()]);
+  assert.deepEqual(
+    entries.map((entry) => entry.kind),
+    ["user", "compact", "assistant"],
+  );
+});
+
+test("a checkpoint between two rounds stays with the preceding reply", () => {
+  const first = { ...newAssistant(2), live: false, finalized: true };
+  const second = { ...newAssistant(4), live: false, finalized: true };
+  const prompt = (id: string, text: string) => ({
+    kind: "user" as const,
+    id,
+    timestamp: 1,
+    text,
+  });
+  const entries = normalizeCompactRows([
+    prompt("user-1", "first"),
+    first,
+    historyCompact(),
+    prompt("user-2", "after"),
+    second,
+  ]);
+  assert.deepEqual(
+    entries.map((entry) =>
+      entry.kind === "user" ? entry.text : entry.kind,
+    ),
+    ["first", "compact", "assistant", "after", "assistant"],
+  );
+});
+
 test("a job inserted after a live assistant still lands in front of it", () => {
   const assistant = liveAssistant();
   const entries = applyCompactJob([assistant], job({ shadowed: 5 }), undefined, -1);

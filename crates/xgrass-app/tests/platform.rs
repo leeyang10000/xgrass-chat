@@ -684,6 +684,18 @@ async fn scaffold_creates_dev_app_under_task_and_refuses_release() {
     assert!(root
         .join("work/tasks/4/apps/hello-app/app/ui/index.html")
         .is_file());
+    let index = std::fs::read_to_string(
+        root.join("work/tasks/4/apps/hello-app/app/ui/index.html"),
+    )
+    .unwrap();
+    assert!(index.contains("data-i18n"));
+    assert!(index.contains("/host/settings"));
+    assert!(index.contains("host/settings/events"));
+    let manifest = std::fs::read_to_string(
+        root.join("work/tasks/4/apps/hello-app/app/app.json"),
+    )
+    .unwrap();
+    assert!(manifest.contains("\"i18n\""));
     assert!(!root.join("home/apps/hello-app").exists());
     assert!(manager.scaffold_dev(4, "hello-app").is_err());
     assert!(manager.scaffold_dev(4, "Bad Id").is_err());

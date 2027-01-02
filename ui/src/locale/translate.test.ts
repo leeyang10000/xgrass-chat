@@ -23,6 +23,12 @@ test("new interface keys reach both dictionaries", () => {
   assert.equal(translate("en", "composer.placeholder"), "How can I help?");
   assert.equal(translate("zh", "composer.dictationListening"), "正在听… 再次点击麦克风结束");
   assert.equal(translate("zh", "composer.dictationError", { reason: "NotAllowedError" }), "语音输入失败：NotAllowedError");
+  assert.equal(translate("zh", "tts.error"), "朗读失败");
+  assert.equal(translate("zh", "tts.needModel"), "请先在本地模型中启动 mili-tts，再使用朗读");
+  assert.equal(
+    translate("en", "tts.needModel"),
+    "Start mili-tts in Local Models first, then try speaking again",
+  );
   assert.equal(translate("zh", "composer.dictationNeedModel"), "请先在本地模型中启动 SenseVoice，再使用语音输入");
   assert.equal(
     translate("en", "composer.dictationNeedModel"),

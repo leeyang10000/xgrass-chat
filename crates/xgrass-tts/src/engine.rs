@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use chibi_tts::film::FilmAdapter;
 use chibi_tts::model::{Model, Options};
@@ -21,12 +22,22 @@ const MAX_TEXT_CHARS: usize = 8_000;
 const SENTENCE_GAP_SECS: f32 = 0.12;
 const PEAK_LIMIT: f32 = 0.99;
 
+/// Files needed to load the host engine from Local Models (not `$XGRASS_HOME/tts`).
+#[derive(Debug, Clone)]
+pub struct LoadPaths {
+    pub model_id: String,
+    pub trunk: PathBuf,
+    pub yomi: PathBuf,
+    pub voices: HashMap<String, PathBuf>,
+}
+
 /// Snapshot of cache + loaded engine state.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Status {
     pub ready: bool,
     pub loaded: bool,
+    pub model_id: Option<String>,
     pub default_voice: String,
     pub voices: Vec<VoiceStatus>,
     pub files: Vec<FileStatus>,
@@ -69,11 +80,13 @@ struct Loaded {
     sample_rate: u32,
 }
 
-/// On-device mili-tts engine. Weights live under `cache_dir`.
+/// On-device mili-tts engine. Catalog downloads live in Local Models; `cache_dir`
+/// is only used by [`Engine::ensure`] tests and leftover `$XGRASS_HOME/tts` files.
 pub struct Engine {
     cache_dir: PathBuf,
     client: reqwest::Client,
     loaded: Option<Loaded>,
+    loaded_id: Option<String>,
 }
 
 impl Engine {
@@ -85,6 +98,7 @@ impl Engine {
                 .build()
                 .unwrap_or_else(|_| reqwest::Client::new()),
             loaded: None,
+            loaded_id: None,
         }
     }
 
@@ -115,7 +129,7 @@ impl Engine {
             .map(|file| (file.id.as_str(), file.present))
             .collect();
         let trunk_ready = present.get("trunk") == Some(&true);
-        let voices = VOICES
+        let voices: Vec<VoiceStatus> = VOICES
             .iter()
             .map(|voice| VoiceStatus {
                 id: voice.id.to_string(),
@@ -125,14 +139,26 @@ impl Engine {
                 ready: trunk_ready && present.get(voice.id) == Some(&true),
             })
             .collect();
-        let ready = trunk_ready
+        let files_ready = trunk_ready
             && present.get("yomi") == Some(&true)
             && VOICES.iter().all(|voice| present.get(voice.id) == Some(&true));
+        let loaded = self.loaded.is_some();
         Status {
-            ready,
-            loaded: self.loaded.is_some(),
+            ready: loaded,
+            loaded,
+            model_id: self.loaded_id.clone(),
             default_voice: DEFAULT_VOICE.to_string(),
-            voices,
+            voices: voices
+                .into_iter()
+                .map(|mut voice| {
+                    if loaded {
+                        voice.ready = true;
+                    } else if !files_ready {
+                        voice.ready = false;
+                    }
+                    voice
+                })
+                .collect(),
             files,
         }
     }
@@ -155,20 +181,19 @@ impl Engine {
         Ok(self.status())
     }
 
-    /// Load trunk + yomi + adapters from disk. No-op when already loaded.
-    pub fn load(&mut self) -> Result<(), String> {
-        if self.loaded.is_some() {
-            return Ok(());
-        }
-        let status = self.status();
-        if !status.ready {
-            return Err("tts models are not downloaded yet".into());
+    /// Load trunk + yomi + adapters from catalog paths. Replaces any previous session.
+    pub fn load_from(&mut self, paths: LoadPaths) -> Result<(), String> {
+        self.unload();
+        for voice in VOICES {
+            if !paths.voices.contains_key(voice.id) {
+                return Err(format!("missing voice adapter {}", voice.id));
+            }
         }
         let en = EnFrontend::new();
-        let yomi_bytes = std::fs::read(local_path(&self.cache_dir, &crate::catalog::YOMI))
-            .map_err(|error| format!("read yomi: {error}"))?;
+        let yomi_bytes =
+            std::fs::read(&paths.yomi).map_err(|error| format!("read yomi: {error}"))?;
         let yomi = Some(MiliYomiZh::from_bytes(&yomi_bytes)?);
-        let trunk_bytes = leak_file(&local_path(&self.cache_dir, &crate::catalog::TRUNK))?;
+        let trunk_bytes = leak_file(&paths.trunk)?;
         let trunk_file = chibi_core::gguf::read(trunk_bytes)?;
         let trunk = Model::new(&trunk_file)?;
         let symbols_to_id: HashMap<String, usize> = trunk
@@ -185,14 +210,15 @@ impl Engine {
             24_000
         };
         let mut adapters = HashMap::new();
-        for file in required_files()
-            .iter()
-            .filter(|file| file.kind == ModelKind::Voice)
-        {
-            let bytes = leak_file(&local_path(&self.cache_dir, file))?;
+        for voice in VOICES {
+            let path = paths
+                .voices
+                .get(voice.id)
+                .ok_or_else(|| format!("missing voice adapter {}", voice.id))?;
+            let bytes = leak_file(path)?;
             let gguf = chibi_core::gguf::read(bytes)?;
             let adapter = FilmAdapter::new(&gguf, &trunk.config)?;
-            adapters.insert(file.id.to_string(), adapter);
+            adapters.insert(voice.id.to_string(), adapter);
         }
         self.loaded = Some(Loaded {
             zh: ZhFrontend::new(),
@@ -203,10 +229,40 @@ impl Engine {
             adapters,
             sample_rate,
         });
+        self.loaded_id = Some(paths.model_id);
+        self.warmup();
         Ok(())
     }
 
-    pub fn speak(&mut self, text: &str, voice: Option<&str>) -> Result<Speech, String> {
+    /// Load from the legacy cache directory. Prefer [`Engine::load_from`].
+    pub fn load(&mut self) -> Result<(), String> {
+        if self.loaded.is_some() {
+            return Ok(());
+        }
+        let mut voices = HashMap::new();
+        for file in required_files()
+            .iter()
+            .filter(|file| file.kind == ModelKind::Voice)
+        {
+            voices.insert(file.id.to_string(), local_path(&self.cache_dir, file));
+        }
+        self.load_from(LoadPaths {
+            model_id: "cache".into(),
+            trunk: local_path(&self.cache_dir, &crate::catalog::TRUNK),
+            yomi: local_path(&self.cache_dir, &crate::catalog::YOMI),
+            voices,
+        })
+    }
+
+    pub fn unload(&mut self) {
+        self.loaded = None;
+        self.loaded_id = None;
+    }
+
+    /// Phonemize `text` into per-sentence token ids. Synthesis stays on
+    /// [`Self::synthesize_prepared`] so the first sentence can start playing
+    /// before the rest of the utterance is done.
+    pub fn prepare(&self, text: &str, voice: Option<&str>) -> Result<PreparedUtterance, String> {
         let voice = normalize_voice(voice).to_string();
         let text = text.trim();
         if text.is_empty() {
@@ -215,57 +271,140 @@ impl Engine {
         if text.chars().count() > MAX_TEXT_CHARS {
             return Err(format!("text exceeds {MAX_TEXT_CHARS} characters"));
         }
-        if self.loaded.is_none() {
-            self.load()?;
-        }
         let loaded = self
             .loaded
             .as_ref()
-            .ok_or_else(|| "tts engine failed to load".to_string())?;
-        let film = loaded
-            .adapters
-            .get(&voice)
-            .ok_or_else(|| format!("voice {voice} is not loaded"))?;
+            .ok_or_else(|| "Start mili-tts in Local Models first".to_string())?;
+        if !loaded.adapters.contains_key(&voice) {
+            return Err(format!("voice {voice} is not loaded"));
+        }
         let sentences = read_sentences(&loaded.zh, &loaded.en, loaded.yomi.as_ref(), text);
         if sentences.is_empty() {
             return Err("text produced no speakable tokens".into());
         }
-        let mut audio = Vec::new();
-        let gap = (loaded.sample_rate as f32 * SENTENCE_GAP_SECS).round() as usize;
-        for (index, sentence) in sentences.iter().enumerate() {
-            if index > 0 {
-                audio.extend(std::iter::repeat_n(0.0f32, gap));
-            }
-            let ids = resolve_symbol_ids(&loaded.symbols_to_id, &sentence.symbols)?;
-            let stress: Vec<usize> = sentence.tones.iter().map(|&tone| usize::from(tone)).collect();
-            let options = Options {
-                voice: 0,
-                speed: sentence.default_speed,
-                pitch_shift: 0.0,
-                pitch_range: 1.0,
-                seed: 0,
-            };
-            let mut out = loaded.trunk.synthesize_with_film::<String>(
-                &ids,
-                &stress,
-                &options,
-                Some(film),
-                None,
-                None,
-                Ok,
-            )?;
-            limit_peak(&mut out.audio)?;
-            audio.extend_from_slice(&out.audio);
-        }
-        let duration_ms =
-            ((audio.len() as f64) * 1000.0 / f64::from(loaded.sample_rate.max(1))).round() as u64;
-        let wav = encode_pcm16_wav(&audio, loaded.sample_rate);
-        Ok(Speech {
-            wav,
-            sample_rate: loaded.sample_rate,
-            duration_ms,
+        let prepared = sentences
+            .iter()
+            .map(|sentence| {
+                Ok(PreparedSentence {
+                    ids: resolve_symbol_ids(&loaded.symbols_to_id, &sentence.symbols)?,
+                    stress: sentence
+                        .tones
+                        .iter()
+                        .map(|&tone| usize::from(tone))
+                        .collect(),
+                    speed: sentence.default_speed,
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        Ok(PreparedUtterance {
             voice,
+            sample_rate: loaded.sample_rate,
+            sentences: prepared,
         })
+    }
+
+    pub fn synthesize_prepared(
+        &self,
+        utterance: &PreparedUtterance,
+        index: usize,
+    ) -> Result<Vec<f32>, String> {
+        let loaded = self
+            .loaded
+            .as_ref()
+            .ok_or_else(|| "Start mili-tts in Local Models first".to_string())?;
+        let film = loaded
+            .adapters
+            .get(&utterance.voice)
+            .ok_or_else(|| format!("voice {} is not loaded", utterance.voice))?;
+        let sentence = utterance.sentences.get(index).ok_or_else(|| {
+            format!(
+                "sentence {index} is out of range ({} sentences)",
+                utterance.sentences.len()
+            )
+        })?;
+        let options = Options {
+            voice: 0,
+            speed: sentence.speed,
+            pitch_shift: 0.0,
+            pitch_range: 1.0,
+            seed: 0,
+        };
+        let started = Instant::now();
+        let mut out = loaded.trunk.synthesize_with_film::<String>(
+            &sentence.ids,
+            &sentence.stress,
+            &options,
+            Some(film),
+            None,
+            None,
+            Ok,
+        )?;
+        limit_peak(&mut out.audio)?;
+        if index > 0 {
+            let gap = (loaded.sample_rate as f32 * SENTENCE_GAP_SECS).round() as usize;
+            let mut with_gap = vec![0.0f32; gap];
+            with_gap.extend_from_slice(&out.audio);
+            out.audio = with_gap;
+        }
+        tracing::info!(
+            sentence = index,
+            samples = out.audio.len(),
+            ms = started.elapsed().as_millis() as u64,
+            "tts sentence"
+        );
+        Ok(out.audio)
+    }
+
+    pub fn speak(&self, text: &str, voice: Option<&str>) -> Result<Speech, String> {
+        let utterance = self.prepare(text, voice)?;
+        let mut audio = Vec::new();
+        for index in 0..utterance.sentence_count() {
+            audio.extend(self.synthesize_prepared(&utterance, index)?);
+        }
+        Ok(speech_from_pcm(
+            &audio,
+            utterance.sample_rate,
+            utterance.voice,
+        ))
+    }
+
+    fn warmup(&mut self) {
+        let Ok(prepared) = self.prepare("你好", Some(DEFAULT_VOICE)) else {
+            return;
+        };
+        let _ = self.synthesize_prepared(&prepared, 0);
+    }
+}
+
+/// Tokenized utterance. Cheap to clone; acoustic work stays on the engine.
+#[derive(Debug, Clone)]
+pub struct PreparedUtterance {
+    pub voice: String,
+    pub sample_rate: u32,
+    sentences: Vec<PreparedSentence>,
+}
+
+impl PreparedUtterance {
+    pub fn sentence_count(&self) -> usize {
+        self.sentences.len()
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PreparedSentence {
+    ids: Vec<usize>,
+    stress: Vec<usize>,
+    speed: f32,
+}
+
+pub fn speech_from_pcm(audio: &[f32], sample_rate: u32, voice: impl Into<String>) -> Speech {
+    let rate = sample_rate.max(1);
+    let duration_ms = ((audio.len() as f64) * 1000.0 / f64::from(rate)).round() as u64;
+    Speech {
+        wav: encode_pcm16_wav(audio, rate),
+        sample_rate: rate,
+        duration_ms,
+        voice: voice.into(),
     }
 }
 
@@ -299,6 +438,21 @@ fn limit_peak(audio: &mut [f32]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Engine;
+
+    #[test]
+    fn prepare_without_load_asks_to_start_model() {
+        let engine = Engine::new(std::env::temp_dir().join("xgrass-tts-prepare-test"));
+        let error = engine.prepare("你好", None).unwrap_err();
+        assert!(
+            error.contains("Local Models"),
+            "unexpected prepare error: {error}"
+        );
+    }
 }
 
 fn leak_file(path: &Path) -> Result<&'static [u8], String> {

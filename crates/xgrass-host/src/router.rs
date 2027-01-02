@@ -179,6 +179,8 @@ fn relay_api_routes() -> Router<HostState> {
         .route("/api/tts", get(tts_status))
         .route("/api/tts/ensure", post(tts_ensure))
         .route("/api/tts/speak", post(tts_speak))
+        .route("/api/tts/speak/next", post(tts_speak_next))
+        .route("/api/tts/stop", post(tts_stop))
         .route("/api/tts/voice", post(tts_voice))
         .route("/api/tts/clips/{id}", get(tts_clip))
         .route("/api/asr", get(asr_status))
@@ -520,6 +522,8 @@ fn api_routes() -> Router<HostState> {
         .route("/api/tts", get(tts_status))
         .route("/api/tts/ensure", post(tts_ensure))
         .route("/api/tts/speak", post(tts_speak))
+        .route("/api/tts/speak/next", post(tts_speak_next))
+        .route("/api/tts/stop", post(tts_stop))
         .route("/api/tts/voice", post(tts_voice))
         .route("/api/tts/clips/{id}", get(tts_clip))
         .route("/api/asr", get(asr_status))
@@ -2402,6 +2406,8 @@ struct TtsSpeakRequest {
     voice: Option<String>,
     #[serde(default)]
     play: Option<bool>,
+    #[serde(default)]
+    stream: Option<bool>,
 }
 
 async fn tts_speak(
@@ -2410,16 +2416,34 @@ async fn tts_speak(
 ) -> impl IntoResponse {
     match state
         .service
-        .tts_speak(request.text, request.voice, request.play.unwrap_or(true))
+        .tts_speak(
+            request.text,
+            request.voice,
+            request.play.unwrap_or(true),
+            request.stream.unwrap_or(false),
+        )
         .await
     {
-        Ok(value) => {
-            let mut slim = value;
-            if let Some(object) = slim.as_object_mut() {
-                object.remove("wavBase64");
-            }
-            (StatusCode::OK, Json(slim)).into_response()
-        }
+        Ok(value) => (StatusCode::OK, Json(value)).into_response(),
+        Err(error) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": error })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct TtsSpeakNextRequest {
+    id: String,
+}
+
+async fn tts_speak_next(
+    State(state): State<HostState>,
+    Json(request): Json<TtsSpeakNextRequest>,
+) -> impl IntoResponse {
+    match state.service.tts_speak_next(request.id).await {
+        Ok(value) => (StatusCode::OK, Json(value)).into_response(),
         Err(error) => (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": error })),
@@ -2463,6 +2487,10 @@ async fn asr_transcribe(
         )
             .into_response(),
     }
+}
+
+async fn tts_stop(State(state): State<HostState>) -> Json<Value> {
+    Json(state.service.tts_stop())
 }
 
 async fn tts_clip(State(state): State<HostState>, Path(id): Path<String>) -> impl IntoResponse {

@@ -1326,15 +1326,44 @@ export const transport = {
     text: string;
     voice?: string;
     play?: boolean;
-  }): Promise<{ id: string; voice: string; durationMs: number }> {
+    stream?: boolean;
+  }): Promise<{
+    id: string;
+    voice: string;
+    durationMs: number;
+    wavBase64?: string;
+    index?: number;
+    parts?: number;
+    hasMore?: boolean;
+  }> {
     return requestJson("/api/tts/speak", {
       method: "POST",
       body: {
         text: input.text,
         voice: input.voice,
-        play: input.play ?? false,
+        play: input.play ?? true,
+        stream: input.stream ?? false,
       },
     });
+  },
+
+  async ttsSpeakNext(id: string): Promise<{
+    id?: string;
+    durationMs?: number;
+    wavBase64?: string;
+    index?: number;
+    parts?: number;
+    hasMore?: boolean;
+    done?: boolean;
+  }> {
+    return requestJson("/api/tts/speak/next", {
+      method: "POST",
+      body: { id },
+    });
+  },
+
+  async ttsStop(): Promise<{ stopped: boolean }> {
+    return requestJson("/api/tts/stop", { method: "POST", body: {} });
   },
 
   async asrStatus(): Promise<{
@@ -1364,7 +1393,8 @@ export const transport = {
     const response = await nodeFetch(`/api/tts/clips/${encodeURIComponent(id)}`, {
       accept: "audio/wav",
     });
-    return response.blob();
+    const buffer = await response.arrayBuffer();
+    return new Blob([buffer], { type: "audio/wav" });
   },
 
   async getSettings(options: TransportRequestOptions = {}): Promise<SettingsView> {

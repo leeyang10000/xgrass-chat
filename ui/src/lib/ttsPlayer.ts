@@ -1,65 +1,88 @@
 import { HarnessError } from "../harnessClient";
+import {
+  isTauri,
+  ttsEnqueueWav,
+  ttsFinish,
+  ttsPlayWav,
+  ttsStop as desktopTtsStop,
+} from "../desktopBridge";
+import { detectLocale, translate } from "../locale/translate";
 import { transport } from "../transport";
 import { toast } from "./toastStore";
 
 type Listener = () => void;
 
-let audio: HTMLAudioElement | null = null;
-let objectUrl: string | null = null;
 let activeKey: string | null = null;
 let busy = false;
+let playing = false;
 let generation = 0;
+let endTimer: ReturnType<typeof setTimeout> | null = null;
 const listeners = new Set<Listener>();
 
 function emit() {
   for (const listener of listeners) listener();
 }
 
-function releaseAudio() {
-  if (audio) {
-    audio.onended = null;
-    audio.onerror = null;
-    audio.pause();
-    audio.src = "";
-    audio = null;
-  }
-  if (objectUrl) {
-    URL.revokeObjectURL(objectUrl);
-    objectUrl = null;
-  }
+function clearEndTimer() {
+  if (endTimer === null) return;
+  clearTimeout(endTimer);
+  endTimer = null;
 }
 
 function stopInternal() {
   generation += 1;
   busy = false;
+  playing = false;
   activeKey = null;
-  releaseAudio();
+  clearEndTimer();
   emit();
 }
 
-async function playBlob(blob: Blob, key: string, token: number) {
+function armEndTimer(token: number, durationMs: number) {
+  clearEndTimer();
+  const wait = Math.max(50, durationMs || 0);
+  endTimer = setTimeout(() => {
+    if (token !== generation) return;
+    stopInternal();
+  }, wait);
+}
+
+function bytesFromBase64(value: string): Uint8Array {
+  const binary = atob(value.trim());
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
+
+function isRiffWav(bytes: Uint8Array): boolean {
+  return (
+    bytes.length >= 44 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46
+  );
+}
+
+async function playClipBytes(id: string, token: number, durationMs = 0, wavBase64?: string) {
+  const bytes = wavBase64
+    ? bytesFromBase64(wavBase64)
+    : new Uint8Array(await (await transport.ttsClip(id)).arrayBuffer());
   if (token !== generation) return;
-  releaseAudio();
-  const url = URL.createObjectURL(blob);
-  objectUrl = url;
-  const next = new Audio(url);
-  audio = next;
-  next.onended = () => {
-    if (token !== generation) return;
-    stopInternal();
-  };
-  next.onerror = () => {
-    if (token !== generation) return;
-    stopInternal();
-  };
-  busy = false;
-  activeKey = key;
-  emit();
-  try {
-    await next.play();
-  } catch {
-    if (token === generation) stopInternal();
+  if (!isRiffWav(bytes)) {
+    throw new Error(ttsErrorCopy());
   }
+  await ttsPlayWav(bytes);
+  if (token !== generation) {
+    void desktopTtsStop();
+    return;
+  }
+  busy = false;
+  playing = true;
+  emit();
+  const waitMs =
+    durationMs > 0 ? durationMs : Math.max(400, Math.round(Math.max(0, bytes.length - 44) / 48) + 280);
+  armEndTimer(token, waitMs);
 }
 
 export function subscribeTts(listener: Listener): () => void {
@@ -79,51 +102,90 @@ export function ttsBusy(): boolean {
 
 export function stopTts() {
   stopInternal();
+  void desktopTtsStop();
+  void transport.ttsStop();
 }
 
-export async function playTtsClip(id: string, key = `clip:${id}`) {
+export async function playTtsClip(id: string, key = `clip:${id}`, durationMs = 0) {
+  if (!isTauri) {
+    toast.error(ttsErrorCopy());
+    return;
+  }
   const token = ++generation;
   busy = true;
+  playing = false;
   activeKey = key;
+  clearEndTimer();
   emit();
   try {
-    const blob = await transport.ttsClip(id);
-    await playBlob(blob, key, token);
+    await playClipBytes(id, token, durationMs);
   } catch (error) {
     if (token !== generation) return;
     stopInternal();
-    const message =
-      error instanceof HarnessError ? error.message : error instanceof Error ? error.message : "";
-    toast.error(message || ttsErrorCopy());
+    toast.error(ttsFailureCopy(error));
   }
 }
 
 export async function speakText(text: string, key: string) {
   const trimmed = text.trim();
   if (!trimmed) return;
-  if (activeKey === key && (busy || audio)) {
-    stopInternal();
+  if (!isTauri) {
+    toast.error(ttsErrorCopy());
     return;
   }
   const token = ++generation;
   busy = true;
+  playing = false;
   activeKey = key;
+  clearEndTimer();
   emit();
   try {
-    const spoken = await transport.ttsSpeak({ text: trimmed, play: false });
+    const spoken = await transport.ttsSpeak({
+      text: trimmed,
+      play: false,
+      stream: true,
+    });
     if (token !== generation) return;
-    const blob = await transport.ttsClip(spoken.id);
-    await playBlob(blob, key, token);
+    let totalMs = spoken.durationMs || 0;
+    await playClipBytes(spoken.id, token, totalMs, spoken.wavBase64);
+    if (token !== generation) return;
+    const playStarted = Date.now();
+    const bumpTimer = () =>
+      armEndTimer(token, Math.max(50, totalMs - (Date.now() - playStarted) + 280));
+    let hasMore = Boolean(spoken.hasMore);
+    while (hasMore) {
+      const next = await transport.ttsSpeakNext(spoken.id);
+      if (token !== generation) return;
+      if (!next || next.done || !next.wavBase64) break;
+      const bytes = bytesFromBase64(next.wavBase64);
+      if (!isRiffWav(bytes)) {
+        throw new Error(ttsErrorCopy());
+      }
+      await ttsEnqueueWav(bytes);
+      if (token !== generation) return;
+      totalMs += next.durationMs || 0;
+      bumpTimer();
+      hasMore = Boolean(next.hasMore);
+    }
+    if (token === generation) await ttsFinish();
   } catch (error) {
     if (token !== generation) return;
     stopInternal();
-    const message =
-      error instanceof HarnessError ? error.message : error instanceof Error ? error.message : "";
-    toast.error(message || ttsErrorCopy());
+    toast.error(ttsFailureCopy(error));
   }
 }
 
+export function isTtsNeedModel(reason: string): boolean {
+  return /start mili-tts in local models first/i.test(reason);
+}
+
 function ttsErrorCopy() {
-  const lang = document.documentElement.lang || "";
-  return lang.toLowerCase().startsWith("zh") ? "朗读失败" : "Could not speak this reply";
+  return translate(detectLocale(), "tts.error");
+}
+
+function ttsFailureCopy(error: unknown): string {
+  const message =
+    error instanceof HarnessError ? error.message : error instanceof Error ? error.message : "";
+  if (isTtsNeedModel(message)) return translate(detectLocale(), "tts.needModel");
+  return message.trim() || ttsErrorCopy();
 }

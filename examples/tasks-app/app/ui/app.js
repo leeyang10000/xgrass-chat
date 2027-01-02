@@ -1,6 +1,62 @@
 (function () {
   "use strict";
 
+  var COPY = {
+    zh: {
+      title: "任务",
+      add: "添加",
+      placeholder: "新任务标题",
+      revision: "版本 {n}",
+      toggle: "标记完成",
+      workerActive: "Worker 活动：{server}/{tool}（{count} 个进行中）",
+      workerLast: "上次 Worker 操作：{server}/{tool} {phase}",
+      loadFailed: "无法加载任务：{reason}",
+      addFailed: "无法添加任务：{reason}",
+      updateFailed: "无法更新任务：{reason}",
+    },
+    en: {
+      title: "Tasks",
+      add: "Add",
+      placeholder: "New task title",
+      revision: "rev {n}",
+      toggle: "Toggle done",
+      workerActive: "Worker activity: {server}/{tool} ({count} active)",
+      workerLast: "Last worker action: {server}/{tool} {phase}",
+      loadFailed: "Could not load tasks: {reason}",
+      addFailed: "Could not add task: {reason}",
+      updateFailed: "Could not update task: {reason}",
+    },
+  };
+  var locale = "zh";
+  var settingsSource = null;
+
+  function t(key, params) {
+    var table = COPY[locale] || COPY.zh;
+    var text = table[key] || COPY.zh[key] || key;
+    if (params) {
+      Object.keys(params).forEach(function (name) {
+        text = text.split("{" + name + "}").join(String(params[name]));
+      });
+    }
+    return text;
+  }
+
+  function applyLocale(next) {
+    locale = next === "en" ? "en" : "zh";
+    document.documentElement.lang = locale === "en" ? "en" : "zh-CN";
+    document.title = t("title");
+    var nodes = document.querySelectorAll("[data-i18n]");
+    for (var i = 0; i < nodes.length; i += 1) {
+      nodes[i].textContent = t(nodes[i].getAttribute("data-i18n"));
+    }
+    nodes = document.querySelectorAll("[data-i18n-ph]");
+    for (i = 0; i < nodes.length; i += 1) {
+      nodes[i].setAttribute("placeholder", t(nodes[i].getAttribute("data-i18n-ph")));
+    }
+    render();
+    renderStatus();
+  }
+
   var form = document.getElementById("create-form");
   var titleInput = document.getElementById("title");
   var listEl = document.getElementById("tasks");
@@ -27,10 +83,18 @@
     var active = Object.keys(calls);
     if (active.length > 0) {
       var latest = calls[active[active.length - 1]];
-      return "Worker activity: " + latest.server + "/" + latest.tool + " (" + active.length + " active)";
+      return t("workerActive", {
+        server: latest.server,
+        tool: latest.tool,
+        count: active.length,
+      });
     }
     if (lastActivity) {
-      return "Last worker action: " + lastActivity.server + "/" + lastActivity.tool + " " + lastActivity.phase;
+      return t("workerLast", {
+        server: lastActivity.server,
+        tool: lastActivity.tool,
+        phase: lastActivity.phase,
+      });
     }
     return "";
   }
@@ -40,7 +104,7 @@
   }
 
   function render() {
-    revisionEl.textContent = "rev " + state.revision;
+    revisionEl.textContent = t("revision", { n: state.revision });
     listEl.textContent = "";
     for (var i = 0; i < state.tasks.length; i += 1) {
       (function (task) {
@@ -49,7 +113,7 @@
         var checkbox = document.createElement("input");
         checkbox.type = "checkbox";
         checkbox.checked = Boolean(task.done);
-        checkbox.title = "Toggle done";
+        checkbox.title = t("toggle");
         checkbox.addEventListener("change", function () {
           toggleTask(task.id, checkbox.checked, task);
         });
@@ -92,7 +156,7 @@
       })
       .catch(function (error) {
         if (disposed) return;
-        setError("Could not load tasks: " + error.message);
+        setError(t("loadFailed", { reason: error.message }));
       });
   }
 
@@ -132,7 +196,7 @@
         });
       })
       .catch(function (error) {
-        setError("Could not add task: " + error.message);
+        setError(t("addFailed", { reason: error.message }));
         fetchTasks();
       });
   });
@@ -162,7 +226,7 @@
         return fetchTasks();
       })
       .catch(function (error) {
-        setError("Could not update task: " + error.message);
+        setError(t("updateFailed", { reason: error.message }));
         state.tasks = state.tasks.map(function (task) {
           return task.id === id && previousTask ? previousTask : task;
         });
@@ -191,6 +255,26 @@
     // from the authoritative API. Replayed events restore display state and
     // never execute commands.
     if (!replay || event.phase !== "started") scheduleRefetch();
+  }
+
+  function connectHostLocale() {
+    if (typeof EventSource === "undefined") return;
+    fetch("/host/settings", { cache: "no-store" })
+      .then(function (response) {
+        return response.ok ? response.json() : null;
+      })
+      .then(function (settings) {
+        if (settings) applyLocale(settings.locale);
+      })
+      .catch(function () { /* SSE delivers the snapshot when available */ });
+    settingsSource = new EventSource("/host/settings/events");
+    settingsSource.addEventListener("settings", function (frame) {
+      try {
+        applyLocale(JSON.parse(frame.data).locale);
+      } catch (_error) {
+        /* ignore */
+      }
+    });
   }
 
   function connectActivity() {
@@ -262,8 +346,17 @@
         // ignore
       }
     }
+    if (settingsSource) {
+      try {
+        settingsSource.close();
+      } catch (_error) {
+        // ignore
+      }
+    }
   });
 
+  applyLocale(locale);
   fetchTasks();
+  connectHostLocale();
   connectActivity();
 })();

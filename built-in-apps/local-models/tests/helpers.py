@@ -33,10 +33,15 @@ class FakeHostApi:
         self.identity_change_on_approval = None
         self.host_calls = []
         self.loaded_onnx = {}
+        self.loaded_tts = {}
+        self.tts_voice = "suqing"
         self.onnx_error = None
 
     def asr_url(self):
         return "http://127.0.0.1:9/api/asr"
+
+    def tts_url(self):
+        return "http://127.0.0.1:9/api/tts"
 
     def request(self, capability, method="GET", body=None, timeout=135.0):
         with self._lock:
@@ -52,6 +57,31 @@ class FakeHostApi:
                 removed = model_id in self.loaded_onnx
                 self.loaded_onnx.pop(model_id, None)
                 return {"modelId": model_id, "unloaded": removed}
+            if capability == "tts.load":
+                model_id = (body or {}).get("modelId")
+                self.loaded_tts[model_id] = dict(body or {})
+                return {"modelId": model_id, "loaded": True}
+            if capability == "tts.unload":
+                model_id = (body or {}).get("modelId")
+                removed = model_id in self.loaded_tts
+                self.loaded_tts.pop(model_id, None)
+                return {"modelId": model_id, "unloaded": removed}
+            if capability == "tts.voice":
+                if method == "GET":
+                    return {
+                        "engine": "mili-tts",
+                        "voice": self.tts_voice,
+                        "ready": bool(self.loaded_tts),
+                        "loaded": bool(self.loaded_tts),
+                        "voices": [
+                            {"id": "suqing", "nameZh": "苏晴", "nameEn": "Suqing", "gender": "female", "ready": True},
+                            {"id": "linxi", "nameZh": "林溪", "nameEn": "Linxi", "gender": "female", "ready": True},
+                            {"id": "luchuan", "nameZh": "陆川", "nameEn": "Luchuan", "gender": "male", "ready": True},
+                        ],
+                    }
+                voice = ((body or {}).get("voice") or "suqing").strip()
+                self.tts_voice = voice or "suqing"
+                return {"voice": self.tts_voice}
             raise HostApiError("UNSUPPORTED", f"unknown capability {capability}")
 
     def onnx_load(self, payload):
@@ -59,6 +89,18 @@ class FakeHostApi:
 
     def onnx_unload(self, payload):
         return self.request("onnx.unload", "POST", payload, timeout=10.0)
+
+    def tts_load(self, payload):
+        return self.request("tts.load", "POST", payload, timeout=135.0)
+
+    def tts_unload(self, payload):
+        return self.request("tts.unload", "POST", payload, timeout=10.0)
+
+    def tts_status(self):
+        return self.request("tts.voice", "GET", None, timeout=10.0)
+
+    def tts_set_voice(self, payload):
+        return self.request("tts.voice", "POST", payload, timeout=10.0)
 
     def identity(self):
         with self._lock:
@@ -69,7 +111,7 @@ class FakeHostApi:
                 "app": {"key": "release:local-models", "id": "local-models", "name": "Local Models", "channel": "release"},
                 "generation": self.generation,
                 "protocolVersion": 1,
-                "capabilities": ["identity.read", "approval.request", "onnx.load", "onnx.unload"],
+                "capabilities": ["identity.read", "approval.request", "onnx.load", "onnx.unload", "tts.load", "tts.unload", "tts.voice"],
             }
 
     def approve_payload(self, payload, decision="allow"):

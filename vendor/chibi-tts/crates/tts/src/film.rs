@@ -367,12 +367,12 @@ impl<'a> FilmAdapter<'a> {
 
         let base_trunk_sha256 = optional_non_empty(g, "film.base_trunk_sha256")?;
         let pytorch_trunk_sha256 = optional_non_empty(g, "film.pytorch_trunk_sha256")?;
-        if let (Some(want), Some(have)) = (&base_trunk_sha256, &trunk.checkpoint_sha256)
-            && want != have
-        {
-            return Err(format!(
-                "film.base_trunk_sha256 ({want}) does not match trunk chibi.checkpoint.sha256 ({have})"
-            ));
+        if let (Some(want), Some(have)) = (&base_trunk_sha256, &trunk.checkpoint_sha256) {
+            if want != have {
+                return Err(format!(
+                    "film.base_trunk_sha256 ({want}) does not match trunk chibi.checkpoint.sha256 ({have})"
+                ));
+            }
         }
 
         let phase_noise = optional_non_negative_f32(g, "film.phase_noise")?;

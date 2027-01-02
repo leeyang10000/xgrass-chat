@@ -330,7 +330,8 @@ pub enum ChatEvent {
         schedule: Value,
         occurrence_at: i64,
     },
-    /// Play a synthesized TTS clip. Clients GET `/api/tts/clips/{id}`.
+    /// Host started system playback of a synthesized clip. Desktop plays
+    /// through the OS output device; phone clients GET `/api/tts/clips/{id}`.
     TtsPlay {
         id: String,
         voice: String,

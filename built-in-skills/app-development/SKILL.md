@@ -1,6 +1,6 @@
 ---
 name: app-development
-description: When the user wants to develop, modify, package, debug, or operate an xgrass-chat app, or to connect chat-driven worker actions to a live app UI with MCP tools, shared state, and SSE feedback, read this skill first. For visual UI work (layout, restyle, theme, interaction), also load the built-in ui-ux-pro-max skill and follow its xgrass.md overlay. Use the app tool for lifecycle actions; never write $XGRASS_HOME/apps or the release root by hand.
+description: When the user wants to develop, modify, package, debug, or operate an xgrass-chat app, or to connect chat-driven worker actions to a live app UI with MCP tools, shared state, and SSE feedback, read this skill first. Every app UI must ship zh/en i18n and re-render when the host language changes. For visual UI work (layout, restyle, theme, interaction), also load the built-in ui-ux-pro-max skill and follow its xgrass.md overlay. Use the app tool for lifecycle actions; never write $XGRASS_HOME/apps or the release root by hand.
 ---
 
 # xgrass-chat app development handbook
@@ -72,7 +72,9 @@ the app UI:
   inbox. The lead merges them into the next idle turn; they render as
   `AppMessageCard`s on an assistant row.
 - **Host settings are read-only.** An app UI may read locale, theme, palette,
-  fontSize, workdir and colorScheme. It cannot write host settings.
+  fontSize, workdir and colorScheme. It cannot write host settings. Locale is
+  live: every user-visible string inside the app must have zh and en copy and
+  must re-render when the host language changes (see "Follow the host locale").
 - **App data lives on the host.** An app's logo, description, files and every
   piece of data it produces (including UI preferences) are stored on the machine
   that runs the harness, under the app's install root; clients only load and
@@ -120,6 +122,7 @@ Required: `id`, `name`, `version`, `channel`, `ui`.
   "name": "Hello App",
   "version": "0.1.0",
   "description": "Example app",
+  "i18n": { "zh": { "name": "示例应用", "description": "示例应用" } },
   "icon": "👋",
   "category": "tools",
   "channel": "dev",
@@ -163,15 +166,15 @@ Required: `id`, `name`, `version`, `channel`, `ui`.
   third-party and dev apps may all declare one. It lives inside `app/`, so zip
   export/import and built-in seeding carry `assets/logo.png` automatically.
   See `contracts/v1/README.md` (App logos).
-- `i18n`: optional per-locale display overrides. For example, replace the
-  placeholders in `{ "zh": { "name": "<Chinese name>", "description": "<Chinese description>" } }`
-  with the localized text. Top-level
-  `name` / `description` remain the default (English) fallback. The host UI
-  reads `i18n[locale]` per field and falls back to the top-level text when the
-  locale or field is missing; Launchpad search matches both the default and
-  localized names/descriptions. Each locale entry accepts only `name` and
-  `description` (non-empty when present); unknown keys are rejected like the
-  rest of the manifest. Bundled apps should include `zh`; user apps may omit it.
+- `i18n`: per-locale **Launchpad** display overrides only (`name` /
+  `description`). For example `{ "zh": { "name": "<Chinese name>", "description": "<Chinese description>" } }`.
+  Top-level `name` / `description` remain the default (English) fallback. The
+  host UI reads `i18n[locale]` per field and falls back to the top-level text
+  when the locale or field is missing; Launchpad search matches both. Each
+  locale entry accepts only `name` and `description` (non-empty when present);
+  unknown keys are rejected. Bundled apps must include `zh`. This field does
+  **not** translate the iframe UI — in-app copy is a separate required
+  dictionary; see "Follow the host locale".
 - `ui`:
   - `{ "type": "static", "entry": "ui/index.html" }`: `entry` is a path inside
     `app/`; the host serves it from the gateway.
@@ -591,6 +594,85 @@ async function saveState(set, remove) {
 `url` UIs forward this route through their own same-origin server route like
 the settings routes (fixed gateway upstream, methods `GET` and `PUT` only).
 
+### Follow the host locale (required i18n)
+
+Every app UI **must** ship Chinese and English copy for **every user-visible
+string inside the app**, and **must** follow the host language while it is
+open. This applies to bundled built-ins, third-party apps, and scaffolded
+dev apps. `app.json` `i18n` only localizes Launchpad name/description; it
+does not translate toolbars, empty states, toasts, menus, or errors.
+
+The host language is Settings → language (`locale` is `zh` or `en`). The user
+can switch it while apps are open. An app that freezes `navigator.language`,
+hard-codes English (or Chinese), or only reads locale once on load is not
+acceptable.
+
+Requirements:
+
+1. **Two dictionaries, host locale is the source of truth.** Keep `zh` and
+   `en` maps (`ui/i18n.js`, `ui/text.js`, or an inline `COPY` / `TEXT`
+   object). `t(key)` looks up the current host locale, then falls back to
+   `zh`, then the key. After `GET .../host/settings` (or the first SSE
+   `settings` frame) arrives, do not use `navigator.language` as the live
+   source. Unknown/missing locale values are `zh` (the app source language).
+2. **Cover every surface.** Toolbar, tabs, buttons, placeholders,
+   `aria-label` / `title`, empty / loading / error states, toasts, menus,
+   status, and strings built in JS. Do not leave user-visible literals in
+   only one language. Map backend error tokens or stable codes to dictionary
+   keys instead of toasting raw English (for example
+   `Start mili-tts in Local Models first` → `t("tts.needModel")`). Worker-facing
+   MCP tool names/descriptions may stay English.
+3. **Re-render when the host language changes, without reload.** On load
+   `GET .../host/settings`, then keep an `EventSource` on
+   `.../host/settings/events` and re-apply every `settings` frame. Built-in
+   apps use `XgrassTheme.start()` + `XgrassTheme.onChange` (that callback
+   fires when `locale` changes). In the handler, set `html.lang` to `zh-CN`
+   or `en`, update `[data-i18n]` / `[data-i18n-aria]` / `[data-i18n-ph]`
+   nodes, and re-render any dynamic rows. Close the EventSource on
+   `pagehide` / `beforeunload`. Static UI: derive the base from
+   `location.pathname.split("/ui/")[0]`. `url` UI: forward both settings
+   routes through your same-origin server (see `examples/tasks-app`).
+4. **Manifest `i18n` as well.** Include `i18n.zh` for Launchpad
+   name/description. That is in addition to in-app dictionaries, not a
+   substitute.
+
+Minimal in-app pattern (static UI):
+
+```js
+const COPY = {
+  zh: { title: "示例", empty: "还没有内容", needModel: "请先在本地模型中启动 mili-tts，再使用朗读" },
+  en: { title: "Example", empty: "Nothing here yet", needModel: "Start mili-tts in Local Models first, then try speaking again" },
+};
+let locale = "zh";
+function t(key) {
+  const table = COPY[locale] || COPY.zh;
+  return table[key] || COPY.zh[key] || key;
+}
+function applyLocale(next) {
+  locale = next === "en" ? "en" : "zh";
+  document.documentElement.lang = locale === "en" ? "en" : "zh-CN";
+  document.querySelectorAll("[data-i18n]").forEach((node) => {
+    node.textContent = t(node.getAttribute("data-i18n"));
+  });
+  render(); // dynamic lists, toasts, empty states
+}
+const base = location.pathname.split("/ui/")[0];
+fetch(base + "/host/settings", { cache: "no-store" })
+  .then((r) => (r.ok ? r.json() : null))
+  .then((s) => s && applyLocale(s.locale));
+const source = new EventSource(base + "/host/settings/events");
+source.addEventListener("settings", (e) => applyLocale(JSON.parse(e.data).locale));
+addEventListener("pagehide", () => source.close());
+```
+
+Built-ins that already load `theme.js` should still keep zh/en dictionaries
+and call the same `applyLocale` / `render` from `XgrassTheme.onChange` —
+`theme.js` only sets `html.lang`; it does not translate your strings.
+
+Acceptance: switch zh/en in Settings while the app is open; chrome, empty
+states, toasts, menus, and dynamically built rows all change immediately,
+with no leftover strings from the previous language and no reload.
+
 ### Follow the host theme (required for every app)
 
 Visual UI work also loads `ui-ux-pro-max` (see that skill's `xgrass.md`). The
@@ -643,7 +725,8 @@ Requirements:
    via `--focus-ring`. Load `ui-ux-pro-max` and follow `xgrass.md` when
    designing or restyling.
 5. **Re-render localized copy** when `locale` changes; do not freeze the
-   language at startup.
+   language at startup. In-app zh/en dictionaries are required; see
+   "Follow the host locale".
 
 Reference implementation: all five built-in apps (Knowledge, Library, Tasks,
 Browser, Terminal) ship
@@ -833,8 +916,8 @@ only by matching CSS text:
   controls align consistently and the final content line is not clipped.
 - Host appearance stays live: read `GET .../host/settings` on load, subscribe to
   `/host/settings/events`, and update `locale`, `theme`, `colorScheme`,
-  `palette` and `fontSize` immediately without reload, including zh/en copy,
-  palette changes and system light/dark changes.
+  `palette` and `fontSize` immediately without reload, including zh/en copy
+  for every user-visible string, palette changes and system light/dark changes.
 - Normal text contrast should be at least 4.5:1 against its actual rendered
   background (including opacity and layered surfaces). Do not encode the
   shared-Agent-tab boundary with color alone; keep localized text such as
@@ -916,13 +999,13 @@ window.addEventListener("beforeunload", () => source.close());
   For a `url` page, use your own same-origin route that forwards to the fixed
   gateway upstream with `XGRASS_AGENT_URL` + `XGRASS_APP_KEY` and preserves
   `Last-Event-ID`; never accept a target URL and never add wildcard CORS.
-- Follow host `locale` (zh/en copy), `theme`/`colorScheme` (light/dark),
-  `palette`, and `fontSize`, live and without reload. This is required for every
-  app, built-in or third-party; see "Follow the host theme (required for every
-  app)". When `theme` is `system`, the host pushes resolved `colorScheme`
-  changes. Visual design and restyles also load `ui-ux-pro-max` and apply
-  `xgrass.md` so hierarchy and a11y come from that skill while colours/type
-  stay on host tokens.
+- Follow host `locale` (zh/en copy for every user-visible string, live),
+  `theme`/`colorScheme` (light/dark), `palette`, and `fontSize`, without
+  reload. In-app i18n is required for every app, built-in or third-party;
+  see "Follow the host locale" and "Follow the host theme". When `theme` is
+  `system`, the host pushes resolved `colorScheme` changes. Visual design
+  and restyles also load `ui-ux-pro-max` and apply `xgrass.md` so hierarchy
+  and a11y come from that skill while colours/type stay on host tokens.
 - Static pages must not load public CDNs, webfonts, remote scripts, or remote
   images. Keep assets under `app/ui/` and use relative URLs. Body
   `<script src>` tags should use `defer` so the browser fetches them in
@@ -1287,7 +1370,9 @@ tasks/{taskId}/apps/hello-app/
   data/                      # runtime data (never packed)
 ```
 
-1. Edit `app/` and keep durable state under `XGRASS_APP_DATA`.
+1. Edit `app/` and keep durable state under `XGRASS_APP_DATA`. Ship zh/en
+   in-app copy and `app.json` `i18n.zh`; subscribe to `/host/settings/events`
+   so chrome and toasts follow the host language without reload.
 2. For a service, declare it in `app.json` with `runtime`, `script`, `port` and
    `waitFor`; the service binds `127.0.0.1`. A URL-mode UI can serve its page
    and same-origin API/SSE directly; a separate service for a static UI must

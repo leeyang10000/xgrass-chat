@@ -3549,6 +3549,10 @@ html.tauri .turn-process-sticky[data-open]::before {
   height: 16px;
 }
 
+.action-icon .spin {
+  animation: spin 0.8s linear infinite;
+}
+
 .action-time {
   color: var(--caption);
   font-size: 12px;

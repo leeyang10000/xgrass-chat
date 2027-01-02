@@ -9,6 +9,7 @@ export const zh = {
   "common.speaking": "正在朗读",
   "common.stopSpeak": "停止朗读",
   "tts.error": "朗读失败",
+  "tts.needModel": "请先在本地模型中启动 mili-tts，再使用朗读",
   "connection.keychainReadFailed": "无法读取钥匙串中的登录信息。请重试读取，或重新登录。",
   "connection.keychainCancelled": "用户取消了钥匙串访问。请重试读取，并在系统对话框中允许。",
   "connection.keychainDenied": "钥匙串访问被拒绝。请重试读取，并在系统对话框中选择始终允许。",

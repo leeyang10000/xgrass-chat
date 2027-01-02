@@ -246,7 +246,7 @@ File policy: danger-full-access. No sandbox is active; you have full filesystem 
 
 ```text
 App operation and development:
-- Before you develop, modify, or package an app, load the `app-development` skill first (when available). When the work changes app UI (layout, visual design, theme, or interaction), also load the built-in `ui-ux-pro-max` skill and follow its `xgrass.md` overlay.
+- Before you develop, modify, or package an app, load the `app-development` skill first (when available). When the work changes app UI (layout, visual design, theme, or interaction), also load the built-in `ui-ux-pro-max` skill and follow its `xgrass.md` overlay. Every app UI must ship zh and en copy for user-visible strings and re-render when the host language changes (`GET .../host/settings` and SSE).
 - Before you operate an existing app, confirm its exact key, call `app` action `open` (which starts it if stopped and asks the host UI to show it), and then use only tools actually available in this turn. Opening or starting an app changes the capability snapshot only for the next worker turn. If the user only asked to open the app, stop after opening and report it without running any commands or actions on it. If the user asked to operate it and the needed MCP tools appear only next turn, report the unfinished action instead of retrying in a loop; the lead may continue this same task once with the remaining operation.
 - Stdio MCP servers require `mcp__server__load_tools` before their tools can be called; the built-in Terminal's `mcp__app-terminal-pty__*` tools are provided directly and need no loader.
 - In the built-in Terminal, Agent tabs (`owner=worker`) created through Terminal MCP are shared sessions users can also view and type into; user tabs (`owner=user`) are private and must never be accessed, guessed, or created by workers. Report only results confirmed by tool output. `alive` only proves the shell process is alive, not that a command completed or its exit code; state unknown as unknown.
@@ -590,7 +590,7 @@ Lead 的固定提示词在 `crates/xgrass-core/src/chat.rs` 的 `Apps:` 段落�
 | Tasks host MCP 注入与可见工具名枚举、autostart 挂载与配置重建路径更新 | `crates/xgrass-core/src/apps.rs`、`crates/xgrass-core/src/chat.rs`、`crates/xgrass-core/src/tasks_host.rs` |
 | Schedules 内置 manifest/skill/静态 UI/主题测试 | `built-in-apps/schedule/app/` |
 | Schedules host HTTP/SSE/focus、focus-only MCP、投递记录与 `ScheduleChanged` 事件 | `crates/xgrass-core/src/schedule_host.rs`、`crates/xgrass-core/src/schedule.rs`、`crates/xgrass-app/src/gateway.rs`、`crates/xgrass-core/src/events.rs` |
-| Local Models 内置 manifest/skill/静态 UI（含 Speech / mili-tts 管理页、onnxruntime / SenseVoice） | `built-in-apps/local-models/app/` |
+| Local Models 内置 manifest/skill/静态 UI（mili-tts / onnxruntime SenseVoice 与其他模型同一套下载管理） | `built-in-apps/local-models/app/` |
 | 宿主 mili-tts 引擎、`/api/tts`、host MCP `voices`/`ensure`/`speak`/`focus`、`ChatEvent::TtsPlay` | `crates/xgrass-tts/`、`crates/xgrass-core/src/tts_host.rs`、`crates/xgrass-host/src/router.rs` |
 | 宿主 ONNX Runtime、SenseVoice ASR、`onnx.load`/`onnx.unload`、`GET /api/asr`、`POST /api/asr/transcribe` | `crates/xgrass-onnx/`、`crates/xgrass-core/src/onnx_host.rs`、`crates/xgrass-host/src/router.rs` |
 | Desktop control 工具过滤与同意 gate | `crates/xgrass-core/src/cua.rs` |

@@ -4355,6 +4355,7 @@ async fn host_api_route(
                             | "documents.handle"
                             | "approval.request"
                             | "onnx.load"
+                            | "tts.load"
                     ) {
                         130
                     } else {

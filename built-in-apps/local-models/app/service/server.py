@@ -44,10 +44,25 @@ class MissingHostApi:
     def asr_url(self) -> str:
         raise HostApiError("SERVICE_FAILED", "host API is not configured")
 
+    def tts_url(self) -> str:
+        raise HostApiError("SERVICE_FAILED", "host API is not configured")
+
     def onnx_load(self, payload: dict):
         raise HostApiError("SERVICE_FAILED", "host API is not configured")
 
     def onnx_unload(self, payload: dict):
+        raise HostApiError("SERVICE_FAILED", "host API is not configured")
+
+    def tts_load(self, payload: dict):
+        raise HostApiError("SERVICE_FAILED", "host API is not configured")
+
+    def tts_unload(self, payload: dict):
+        raise HostApiError("SERVICE_FAILED", "host API is not configured")
+
+    def tts_status(self):
+        raise HostApiError("SERVICE_FAILED", "host API is not configured")
+
+    def tts_set_voice(self, payload: dict):
         raise HostApiError("SERVICE_FAILED", "host API is not configured")
 
 

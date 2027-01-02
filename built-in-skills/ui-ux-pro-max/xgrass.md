@@ -36,7 +36,12 @@ or locale at first paint.
    `--primary-foreground` stay Orca so filled buttons keep high contrast.
 4. Use `var(--token)` in component CSS. No raw hex in app styles. Charts, SVG
    strokes, empty states, and error banners must follow the same tokens.
-5. Re-render zh/en copy when `locale` changes.
+5. Re-render zh/en copy when `locale` changes, with no reload. Every
+   user-visible string inside the app (chrome, empty/error/toasts, menus,
+   placeholders, `aria-label`) needs both dictionaries. Host `locale` from
+   `/host/settings` + SSE is the source of truth after first paint; do not
+   freeze `navigator.language`. `app.json` `i18n` only localizes Launchpad
+   name/description. See `app-development` "Follow the host locale".
 
 Reference: built-in `theme.css` + `theme.js`. Edit `knowledge` then run
 `node scripts/sync-builtin-theme.mjs`. The script also copies the bundled Geist
