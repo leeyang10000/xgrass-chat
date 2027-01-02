@@ -1,0 +1,243 @@
+//! Host ONNX Runtime: load/unload Local Models graphs and transcribe audio.
+
+use std::path::{Path, PathBuf};
+
+use serde_json::{json, Value};
+use xgrass_app::{codes, AppError};
+use xgrass_onnx::{Engine, Family, LoadSpec, Mode};
+
+/// Shared ONNX session pool used by Host API and `/api/asr`.
+pub struct OnnxHost {
+    engine: tokio::sync::Mutex<Engine>,
+}
+
+impl std::fmt::Debug for OnnxHost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OnnxHost").finish_non_exhaustive()
+    }
+}
+
+impl OnnxHost {
+    pub fn new() -> Self {
+        Self {
+            engine: tokio::sync::Mutex::new(Engine::new()),
+        }
+    }
+
+    pub async fn status_value(&self) -> Value {
+        let status = self.engine.lock().await.status();
+        json!({
+            "engine": "onnxruntime",
+            "ready": status.ready,
+            "loaded": status.loaded,
+            "modelId": status.model_id,
+            "family": status.family,
+            "sessions": status.sessions,
+        })
+    }
+
+    pub async fn load(&self, data_dir: &Path, body: &Value) -> Result<Value, AppError> {
+        let spec = parse_load_spec(data_dir, body)?;
+        let info = {
+            let mut engine = self.engine.lock().await;
+            tokio::task::block_in_place(|| engine.load(spec))
+                .map_err(|error| AppError::new(codes::SERVICE_FAILED, error))?
+        };
+        Ok(json!({
+            "modelId": info.model_id,
+            "family": info.family,
+            "mode": info.mode,
+            "loaded": true,
+        }))
+    }
+
+    pub async fn unload(&self, body: &Value) -> Result<Value, AppError> {
+        let model_id = body
+            .get("modelId")
+            .or_else(|| body.get("model_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| AppError::new(codes::INVALID_ARGUMENTS, "modelId is required"))?;
+        let removed = self.engine.lock().await.unload(model_id);
+        Ok(json!({ "modelId": model_id, "unloaded": removed }))
+    }
+
+    pub async fn transcribe(&self, body: &Value) -> Result<Value, AppError> {
+        let wav = optional_bytes(body, "wavBase64")?;
+        let pcm = optional_pcm(body)?;
+        let sample_rate = body
+            .get("sampleRate")
+            .or_else(|| body.get("sample_rate"))
+            .and_then(Value::as_u64)
+            .map(|value| value as u32);
+        let language = body.get("language").and_then(Value::as_str);
+        let text_norm = body
+            .get("textNorm")
+            .or_else(|| body.get("text_norm"))
+            .and_then(Value::as_str);
+        let model_id = body
+            .get("modelId")
+            .or_else(|| body.get("model_id"))
+            .and_then(Value::as_str);
+        let engine = self.engine.lock().await;
+        let result = tokio::task::block_in_place(|| {
+            engine.transcribe(
+                wav.as_deref(),
+                pcm.as_deref(),
+                sample_rate,
+                language,
+                text_norm,
+                model_id,
+            )
+        })
+        .map_err(|error| AppError::new(codes::SERVICE_FAILED, error))?;
+        Ok(json!({
+            "text": result.text,
+            "language": result.language,
+            "durationMs": result.duration_ms,
+        }))
+    }
+}
+
+impl Default for OnnxHost {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn parse_load_spec(data_dir: &Path, body: &Value) -> Result<LoadSpec, AppError> {
+    let model_id = body
+        .get("modelId")
+        .or_else(|| body.get("model_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| AppError::new(codes::INVALID_ARGUMENTS, "modelId is required"))?;
+    let family = Family::parse(
+        body.get("family")
+            .and_then(Value::as_str)
+            .unwrap_or(xgrass_onnx::SENSEVOICE_FAMILY),
+    )
+    .map_err(|error| AppError::new(codes::INVALID_ARGUMENTS, error))?;
+    let mode = Mode::parse(
+        body.get("mode")
+            .and_then(Value::as_str)
+            .unwrap_or(xgrass_onnx::ASR_MODE),
+    )
+    .map_err(|error| AppError::new(codes::INVALID_ARGUMENTS, error))?;
+    let files = body
+        .get("files")
+        .and_then(Value::as_object)
+        .ok_or_else(|| AppError::new(codes::INVALID_ARGUMENTS, "files is required"))?;
+    let required = |key: &str| -> Result<PathBuf, AppError> {
+        let raw = files
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                AppError::new(codes::INVALID_ARGUMENTS, format!("files.{key} is required"))
+            })?;
+        resolve_under(data_dir, raw)
+    };
+    let optional = |key: &str| -> Result<Option<PathBuf>, AppError> {
+        match files.get(key).and_then(Value::as_str).map(str::trim) {
+            Some(raw) if !raw.is_empty() => resolve_under(data_dir, raw).map(Some),
+            _ => Ok(None),
+        }
+    };
+    Ok(LoadSpec {
+        model_id: model_id.to_string(),
+        family,
+        mode,
+        main: required("main")?,
+        tokens: required("tokens")?,
+        cmvn: required("cmvn")?,
+        config: optional("config")?,
+        bpe: optional("bpe")?,
+    })
+}
+
+fn resolve_under(root: &Path, raw: &str) -> Result<PathBuf, AppError> {
+    let candidate = PathBuf::from(raw);
+    if raw.split(['/', '\\']).any(|part| part == "..") {
+        return Err(AppError::new(
+            codes::PATH_ESCAPE,
+            "model file path is outside the Local Models data directory",
+        ));
+    }
+    let root = root.canonicalize().map_err(|error| {
+        AppError::new(
+            codes::NOT_FOUND,
+            format!("Local Models data directory is unavailable: {error}"),
+        )
+    })?;
+    let joined = if candidate.is_absolute() {
+        candidate
+    } else {
+        root.join(candidate)
+    };
+    let canonical = joined.canonicalize().map_err(|error| {
+        AppError::new(codes::NOT_FOUND, format!("model file is missing: {error}"))
+    })?;
+    if !canonical.starts_with(&root) {
+        return Err(AppError::new(
+            codes::PATH_ESCAPE,
+            "model file path is outside the Local Models data directory",
+        ));
+    }
+    Ok(canonical)
+}
+
+fn optional_bytes(body: &Value, field: &str) -> Result<Option<Vec<u8>>, AppError> {
+    let Some(raw) = body.get(field).and_then(Value::as_str) else {
+        return Ok(None);
+    };
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    base64::Engine::decode(&base64::engine::general_purpose::STANDARD, raw)
+        .map(Some)
+        .map_err(|_| AppError::new(codes::INVALID_ARGUMENTS, format!("{field} is not valid base64")))
+}
+
+fn optional_pcm(body: &Value) -> Result<Option<Vec<f32>>, AppError> {
+    let Some(bytes) = optional_bytes(body, "pcmBase64")? else {
+        return Ok(None);
+    };
+    if bytes.len() % 4 != 0 {
+        return Err(AppError::new(
+            codes::INVALID_ARGUMENTS,
+            "pcmBase64 must be little-endian f32 samples",
+        ));
+    }
+    let mut samples = Vec::with_capacity(bytes.len() / 4);
+    for chunk in bytes.chunks_exact(4) {
+        samples.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    }
+    Ok(Some(samples))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_under;
+    use std::fs;
+
+    #[test]
+    fn reject_parent_segments_and_escape() {
+        let root = tempfile::tempdir().unwrap();
+        let allowed = root.path().join("models/m1/files");
+        fs::create_dir_all(&allowed).unwrap();
+        let ok = allowed.join("model_quant.onnx");
+        fs::write(&ok, b"onnx").unwrap();
+        assert!(resolve_under(root.path(), ok.to_str().unwrap()).is_ok());
+        assert!(resolve_under(root.path(), "models/m1/files/../files/model_quant.onnx").is_err());
+        let outside = tempfile::tempdir().unwrap();
+        let other = outside.path().join("secret.onnx");
+        fs::write(&other, b"nope").unwrap();
+        let err = resolve_under(root.path(), other.to_str().unwrap()).unwrap_err();
+        assert_eq!(err.code, xgrass_app::codes::PATH_ESCAPE);
+    }
+}

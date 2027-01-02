@@ -1337,6 +1337,29 @@ export const transport = {
     });
   },
 
+  async asrStatus(): Promise<{
+    ready?: boolean;
+    loaded?: boolean;
+    modelId?: string | null;
+    family?: string | null;
+    error?: string;
+  }> {
+    return requestJson("/api/asr");
+  },
+
+  async asrTranscribe(input: {
+    pcmBase64?: string;
+    wavBase64?: string;
+    sampleRate?: number;
+    language?: string;
+    textNorm?: string;
+  }): Promise<{ text: string; language?: string; durationMs?: number }> {
+    return requestJson("/api/asr/transcribe", {
+      method: "POST",
+      body: input,
+    });
+  },
+
   async ttsClip(id: string): Promise<Blob> {
     const response = await nodeFetch(`/api/tts/clips/${encodeURIComponent(id)}`, {
       accept: "audio/wav",

@@ -37,6 +37,7 @@ test("categories group actual modes and audio tasks", () => {
   assert.deepEqual(Lib.categoryOf({ engine: "audio.cpp", mode: "tts", task: "tts" }), { group: "audio", sub: "tts" });
   assert.deepEqual(Lib.categoryOf({ engine: "audio.cpp", mode: "asr", task: "asr" }), { group: "audio", sub: "asr" });
   assert.deepEqual(Lib.categoryOf({ engine: "stable-diffusion.cpp", mode: "image" }), { group: "image", sub: "image" });
+  assert.deepEqual(Lib.categoryOf({ engine: "onnxruntime", mode: "asr", family: "sensevoice" }), { group: "audio", sub: "asr" });
   const models = [
     model({ id: "a", engine: "llama.cpp", mode: "chat" }),
     model({ id: "b", engine: "llama.cpp", mode: "embedding" }),
@@ -217,6 +218,26 @@ test("operation and download request helpers and state stale guard", () => {
   assert.equal(Lib.reconcileState({ generation: 1, revision: 5 }, { generation: 2, revision: 0 }), true);
   assert.equal(Lib.reconcileState({ generation: 2, revision: 0 }, { generation: 1, revision: 99 }), false);
   assert.equal(Lib.reconcileState(null, { revision: 1 }), false);
+});
+
+test("SenseVoice recipe maps ModelScope files and builtin runtime starts ASR", () => {
+  assert.equal(Lib.SENSEVOICE_RECIPE.repo, "iic/SenseVoiceSmall-onnx");
+  assert.equal(Lib.sensevoiceRoleForPath("model_quant.onnx"), "main");
+  assert.equal(Lib.sensevoiceRoleForPath("am.mvn"), "other");
+  const applied = Lib.applySenseVoiceRecipe([
+    { path: "model_quant.onnx" },
+    { path: "tokens.json" },
+    { path: "README.md" },
+    { path: "am.mvn" },
+  ]);
+  assert.equal(applied.selected["model_quant.onnx"], true);
+  assert.equal(applied.roles["tokens.json"], "tokenizer");
+  assert.equal(applied.selected["README.md"], undefined);
+  const action = Lib.primaryAction(
+    model({ id: "sv", engine: "onnxruntime", mode: "asr", family: "sensevoice", status: "ready" }),
+    { runtimes: [{ id: "host-onnxruntime", engine: "onnxruntime", status: "ready", builtin: true }], instances: [], downloads: [], operations: [] },
+  );
+  assert.equal(action.key, "start");
 });
 
 test("host TTS paths resolve beside /ui/", () => {

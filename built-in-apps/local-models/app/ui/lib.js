@@ -11,9 +11,30 @@
   var ACTIVE = { starting: true, ready: true, stopping: true };
   var ACTIVE_DOWNLOAD = { queued: true, downloading: true, verifying: true, installing: true };
 
+  var DOWNLOAD_ENGINES = ["llama.cpp", "audio.cpp", "stable-diffusion.cpp", "onnxruntime"];
+  var SENSEVOICE_RECIPE = {
+    source: "modelscope",
+    repo: "iic/SenseVoiceSmall-onnx",
+    revision: "master",
+    engine: "onnxruntime",
+    mode: "asr",
+    family: "sensevoice",
+    name: "SenseVoice Small",
+    files: {
+      "model_quant.onnx": "main",
+      "tokens.json": "tokenizer",
+      "config.yaml": "config",
+      "am.mvn": "other",
+      "chn_jpn_yue_eng_ko_spectok.bpe.model": "other",
+    },
+  };
+
   function categoryOf(model) {
     var engine = model && model.engine;
     var mode = model && (model.task || model.mode);
+    if (engine === "onnxruntime") {
+      return { group: "audio", sub: mode || "asr" };
+    }
     if (engine === "audio.cpp" || mode === "tts" || mode === "asr") {
       return { group: "audio", sub: mode || "tts" };
     }
@@ -414,6 +435,28 @@
     return root + "/" + cap;
   }
 
+  function sensevoiceRoleForPath(path) {
+    var name = String(path || "").replace(/\\/g, "/").split("/").pop().toLowerCase();
+    if (SENSEVOICE_RECIPE.files[name]) return SENSEVOICE_RECIPE.files[name];
+    if (name.endsWith(".onnx")) return "main";
+    if (name.indexOf("token") !== -1) return "tokenizer";
+    if (name.indexOf("config") !== -1) return "config";
+    return "other";
+  }
+
+  function applySenseVoiceRecipe(files) {
+    var selected = {};
+    var roles = {};
+    (files || []).forEach(function (file) {
+      var name = String(file.path || "").replace(/\\/g, "/").split("/").pop();
+      if (SENSEVOICE_RECIPE.files[name]) {
+        selected[file.path] = true;
+        roles[file.path] = SENSEVOICE_RECIPE.files[name];
+      }
+    });
+    return { selected: selected, roles: roles };
+  }
+
   function wavFromBase64(raw) {
     var text = String(raw || "");
     var binary = typeof atob === "function" ? atob(text) : Buffer.from(text, "base64").toString("binary");
@@ -451,6 +494,10 @@
     appRootFromPath: appRootFromPath,
     hostCapabilityBase: hostCapabilityBase,
     wavFromBase64: wavFromBase64,
+    DOWNLOAD_ENGINES: DOWNLOAD_ENGINES,
+    SENSEVOICE_RECIPE: SENSEVOICE_RECIPE,
+    sensevoiceRoleForPath: sensevoiceRoleForPath,
+    applySenseVoiceRecipe: applySenseVoiceRecipe,
     ACTIVE: ACTIVE,
     ACTIVE_DOWNLOAD: ACTIVE_DOWNLOAD,
   };

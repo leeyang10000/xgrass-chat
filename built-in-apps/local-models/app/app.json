@@ -1,12 +1,12 @@
 {
   "id": "local-models",
   "name": "Local Models",
-  "version": "0.1.4",
-  "description": "Manage local models on every desktop host: on-device mili-tts voices, official llama.cpp / audio.cpp / stable-diffusion.cpp runtimes, Hugging Face and ModelScope weights, and loopback inference services.",
+  "version": "0.1.5",
+  "description": "Manage local models on every desktop host: on-device mili-tts voices, built-in ONNX Runtime for SenseVoice ASR, official llama.cpp / audio.cpp / stable-diffusion.cpp runtimes, Hugging Face and ModelScope weights, and loopback inference services.",
   "i18n": {
     "zh": {
       "name": "本地模型",
-      "description": "在全部桌面系统上管理本地模型：端侧 mili-tts 音色，llama.cpp / audio.cpp / stable-diffusion.cpp 官方运行时，Hugging Face 与 ModelScope 权重，以及本机推理服务。"
+      "description": "在全部桌面系统上管理本地模型：端侧 mili-tts 音色，内置 ONNX Runtime 运行 SenseVoice 语音识别，llama.cpp / audio.cpp / stable-diffusion.cpp 官方运行时，Hugging Face 与 ModelScope 权重，以及本机推理服务。"
     }
   },
   "channel": "release",
@@ -16,7 +16,7 @@
   "protocolVersion": 1,
   "autostart": false,
   "hardware": {
-    "description": "Opens on Windows, macOS and Linux. llama.cpp / audio.cpp / stable-diffusion.cpp official packages currently ship Windows x64 CUDA or Vulkan builds; on-device mili-tts speech works on every desktop host."
+    "description": "Opens on Windows, macOS and Linux. Built-in ONNX Runtime (SenseVoice ASR) and on-device mili-tts work on every desktop host, including Apple Silicon. llama.cpp / audio.cpp / stable-diffusion.cpp official packages currently ship Windows x64 CUDA or Vulkan builds."
   },
   "ui": {
     "type": "static",
@@ -54,7 +54,9 @@
   ],
   "capabilities": [
     "identity.read",
-    "approval.request"
+    "approval.request",
+    "onnx.load",
+    "onnx.unload"
   ],
   "xgrassChatVersionRequirement": ">=0.1.0"
 }

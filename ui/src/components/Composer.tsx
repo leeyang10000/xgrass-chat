@@ -61,6 +61,7 @@ import {
   markLocalFile,
   osFilePath,
 } from "../lib/localAttachment";
+import { ASR_MAX_SECONDS, prepareHostAsrPcm } from "../lib/asr";
 import { transport } from "../transport";
 import type { Translator } from "../locale/translate";
 
@@ -255,6 +256,13 @@ export function Composer({
   const composing = useRef(false);
   const dictation = useRef<Dictation | null>(null);
   const dictationBase = useRef("");
+  const hostRecord = useRef<{
+    stream: MediaStream;
+    context: AudioContext;
+    processor: ScriptProcessorNode;
+    chunks: Float32Array[];
+    startedAt: number;
+  } | null>(null);
   const addFilesRef = useRef<(selected: FileList | File[] | null) => void>(() => {});
   const blockedRef = useRef(false);
   // The HTML5 drop handler runs first; the native Tauri fallback skips a drop it
@@ -262,7 +270,9 @@ export function Composer({
   const htmlDropAtRef = useRef(0);
 
   const [micSupported, setMicSupported] = useState(false);
+  const [hostAsrReady, setHostAsrReady] = useState(false);
   const [listening, setListening] = useState(false);
+  const [transcribing, setTranscribing] = useState(false);
   const [dropHover, setDropHover] = useState(false);
   const [slashIndex, setSlashIndex] = useState(0);
   const [slashClosed, setSlashClosed] = useState(false);
@@ -272,10 +282,30 @@ export function Composer({
   const [mentionItems, setMentionItems] = useState<WorkspaceEntry[]>([]);
 
   useEffect(() => {
+    let cancelled = false;
+    const refresh = () => {
+      void transport
+        .asrStatus()
+        .then((status) => {
+          if (!cancelled) setHostAsrReady(Boolean(status.ready));
+        })
+        .catch(() => {
+          if (!cancelled) setHostAsrReady(false);
+        });
+    };
+    refresh();
+    const timer = window.setInterval(refresh, 8000);
     setMicSupported(Boolean(dictationConstructor()));
     return () => {
+      cancelled = true;
+      window.clearInterval(timer);
       dictation.current?.abort();
       dictation.current = null;
+      const session = hostRecord.current;
+      hostRecord.current = null;
+      session?.processor.disconnect();
+      session?.stream.getTracks().forEach((track) => track.stop());
+      void session?.context.close();
     };
   }, []);
 
@@ -568,12 +598,56 @@ export function Composer({
     requestAnimationFrame(() => textarea.current?.focus({ preventScroll: true }));
   };
 
-  const stopDictation = useCallback(() => {
+  const stopWebDictation = useCallback(() => {
     dictation.current?.stop();
     setListening(false);
   }, []);
 
-  const startDictation = useCallback(() => {
+  const finishHostClip = useCallback(async () => {
+    const session = hostRecord.current;
+    hostRecord.current = null;
+    setListening(false);
+    if (!session) return;
+    session.processor.disconnect();
+    session.stream.getTracks().forEach((track) => track.stop());
+    const sampleRate = session.context.sampleRate || 16_000;
+    void session.context.close();
+    if (!session.chunks.length) return;
+    setTranscribing(true);
+    try {
+      const prepared = prepareHostAsrPcm(session.chunks, sampleRate);
+      if (!prepared.samples.length) return;
+      const result = await transport.asrTranscribe({
+        pcmBase64: prepared.pcmBase64,
+        sampleRate: prepared.sampleRate,
+        language: "auto",
+      });
+      const text = (result.text || "").trim();
+      if (text) {
+        const current = textarea.current?.value ?? value;
+        onChange(appendDictation(current, text));
+      }
+    } catch {
+      toast.error(t("composer.dictationFailed"));
+    } finally {
+      setTranscribing(false);
+    }
+  }, [onChange, t, value]);
+
+  const stopHostDictation = useCallback(() => {
+    if (!hostRecord.current) {
+      setListening(false);
+      return;
+    }
+    void finishHostClip();
+  }, [finishHostClip]);
+
+  const stopDictation = useCallback(() => {
+    if (hostRecord.current) stopHostDictation();
+    else stopWebDictation();
+  }, [stopHostDictation, stopWebDictation]);
+
+  const startWebDictation = useCallback(() => {
     const Recognition = dictationConstructor();
     if (!Recognition) return;
     let recorder = dictation.current;
@@ -615,10 +689,74 @@ export function Composer({
     }
   }, [onChange, value]);
 
+  const startHostDictation = useCallback(async () => {
+    if (!navigator.mediaDevices?.getUserMedia) {
+      toast.error(t("composer.dictationUnsupported"));
+      return;
+    }
+    let stream: MediaStream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1 } });
+    } catch {
+      toast.error(t("composer.dictationMicDenied"));
+      return;
+    }
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) {
+      stream.getTracks().forEach((track) => track.stop());
+      toast.error(t("composer.dictationUnsupported"));
+      return;
+    }
+    const context = new AudioCtx();
+    const source = context.createMediaStreamSource(stream);
+    const processor = context.createScriptProcessor(4096, 1, 1);
+    const mute = context.createGain();
+    mute.gain.value = 0;
+    const chunks: Float32Array[] = [];
+    const session = { stream, context, processor, chunks, startedAt: context.currentTime };
+    hostRecord.current = session;
+    processor.onaudioprocess = (event) => {
+      chunks.push(new Float32Array(event.inputBuffer.getChannelData(0)));
+      if (context.currentTime - session.startedAt >= ASR_MAX_SECONDS) {
+        void finishHostClip();
+      }
+    };
+    source.connect(processor);
+    processor.connect(mute);
+    mute.connect(context.destination);
+    setListening(true);
+  }, [finishHostClip, t]);
+
+  const voiceAvailable = hostAsrReady || micSupported;
+
   const toggleDictation = () => {
-    if (!micSupported) return;
-    if (listening) stopDictation();
-    else startDictation();
+    if (transcribing) return;
+    if (listening) {
+      stopDictation();
+      return;
+    }
+    void (async () => {
+      let ready = hostAsrReady;
+      try {
+        const status = await transport.asrStatus();
+        ready = Boolean(status.ready);
+        setHostAsrReady(ready);
+      } catch {
+        ready = false;
+        setHostAsrReady(false);
+      }
+      if (ready) {
+        await startHostDictation();
+        return;
+      }
+      if (micSupported) {
+        startWebDictation();
+        return;
+      }
+      toast.error(t("composer.dictationUnsupported"));
+    })();
   };
 
   const changeValue = (next: string) => {
@@ -630,6 +768,11 @@ export function Composer({
     if (listening) {
       // Drop any trailing dictation results so they don't refill the cleared draft.
       dictation.current?.abort();
+      const session = hostRecord.current;
+      hostRecord.current = null;
+      session?.processor.disconnect();
+      session?.stream.getTracks().forEach((track) => track.stop());
+      void session?.context.close();
       setListening(false);
     }
     if (!canSend) return;
@@ -748,25 +891,28 @@ export function Composer({
   // The idle mic occupies the primary send seat; while a run is active it
   // demotes to a secondary outlined button beside send/stop.
   const micPrimary = !running && !canSend;
-  const micClass = listening
+  const micClass = listening || transcribing
     ? "composer-mic mic-listening"
     : micPrimary
       ? "send-button composer-mic"
       : "composer-icon-button composer-mic mic-secondary";
+  const micLabel = transcribing
+    ? t("composer.dictationTranscribing")
+    : listening
+      ? t("composer.dictationStop")
+      : t("composer.dictationStart");
   const micButton = (
     <button
       type="button"
       className={micClass}
-      aria-label={listening ? t("composer.dictationStop") : t("composer.dictationStart")}
+      aria-label={micLabel}
       title={
-        micSupported
-          ? listening
-            ? t("composer.dictationStop")
-            : t("composer.dictationStart")
+        voiceAvailable || transcribing
+          ? micLabel
           : t("composer.dictationUnsupported")
       }
       aria-pressed={listening}
-      disabled={!micSupported}
+      disabled={!voiceAvailable || transcribing}
       onClick={toggleDictation}
     >
       <AudioLines

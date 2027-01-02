@@ -5,7 +5,7 @@
 // tunnel binary is fetched, verified, copied or packaged).
 
 import { spawnSync } from "node:child_process";
-import { readdirSync, statSync } from "node:fs";
+import { existsSync, readdirSync, statSync } from "node:fs";
 import { chmod, copyFile, mkdir, stat, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -22,9 +22,43 @@ export const HARNESS_SOURCE_ROOTS = [
   join(ROOT, "crates", "xgrass-host"),
   join(ROOT, "crates", "xgrass-harness"),
   join(ROOT, "crates", "xgrass-app"),
+  join(ROOT, "crates", "xgrass-onnx"),
   join(ROOT, "crates", "xgrass-sandbox"),
   join(ROOT, "crates", "xgrass-relay-protocol"),
 ];
+
+/** Shared library names shipped by `ort` next to the harness binary. */
+export const ONNXRUNTIME_DYLIB_NAMES = isWindows
+  ? ["onnxruntime.dll"]
+  : process.platform === "darwin"
+    ? ["libonnxruntime.dylib", "onnxruntime.dylib"]
+    : ["libonnxruntime.so", "libonnxruntime.so.1"];
+
+export function onnxRuntimeStageDirs(dest) {
+  const destDir = dirname(dest);
+  return [destDir, join(destDir, "onnxruntime"), join(ROOT, "src-tauri", "onnxruntime")];
+}
+
+export async function stageOnnxRuntimeLibs(searchDirs, dest) {
+  const targets = onnxRuntimeStageDirs(dest);
+  for (const dir of targets) await mkdir(dir, { recursive: true });
+  let copied = 0;
+  const seen = new Set();
+  for (const dir of searchDirs) {
+    if (!dir || !existsSync(dir)) continue;
+    for (const name of ONNXRUNTIME_DYLIB_NAMES) {
+      if (seen.has(name)) continue;
+      const source = join(dir, name);
+      if (!existsSync(source)) continue;
+      seen.add(name);
+      for (const targetDir of targets) {
+        await copyFile(source, join(targetDir, name));
+      }
+      copied += 1;
+    }
+  }
+  return copied;
+}
 
 function hostTriple() {
   const result = spawnSync("rustc", ["-vV"], { encoding: "utf8" });
@@ -134,7 +168,15 @@ async function main() {
   const ext = isWindows ? ".exe" : "";
   const dest = join(OUT_DIR, `xgrass-harness-${target}${ext}`);
   if (await canReuseStagedSidecar(dest, { reuseExisting: args.reuseExisting })) {
-    console.log(`[prepare-sidecar] reused existing ${dest}`);
+    const reusedBuildDir = join(ROOT, "target", profile);
+    const staged = await stageOnnxRuntimeLibs(
+      [dirname(dest), join(dirname(dest), "onnxruntime"), reusedBuildDir],
+      dest,
+    );
+    console.log(
+      `[prepare-sidecar] reused existing ${dest}` +
+        (staged ? `; staged ${staged} ONNX Runtime dylib(s)` : ""),
+    );
     return;
   }
 
@@ -160,6 +202,13 @@ async function main() {
       : join(ROOT, "target", profile);
     const built = join(buildDir, EXE);
     const copied = await stageSidecar(built, dest, profile);
+    const onnxCopied = await stageOnnxRuntimeLibs(
+      [buildDir, join(buildDir, "deps"), dirname(dest)],
+      dest,
+    );
+    if (onnxCopied) {
+      console.log(`[prepare-sidecar] staged ${onnxCopied} ONNX Runtime dylib(s) beside sidecar`);
+    }
     if (cross) {
       console.log(
         `[prepare-sidecar] cross target ${target}; skipping embedded self-check (a native ${target} runner must verify it)`,

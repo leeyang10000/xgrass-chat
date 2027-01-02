@@ -1,16 +1,19 @@
 ---
 name: local-models
-description: Use when the user asks about local models managed by the built-in Local Models app (release:local-models) on any desktop host: on-device mili-tts voices (download, pick Suqing/Linxi/Luchuan, speak Chinese or English), llama.cpp / audio.cpp / stable-diffusion.cpp runtimes, Hugging Face / ModelScope weights, or starting loopback inference. Prefer mcp__app-local-models-tts__speak over inventing a TTS pipeline. Do not use for cloud model APIs or remote inference.
+description: Use when the user asks about local models managed by the built-in Local Models app (release:local-models) on every desktop host: on-device mili-tts voices, built-in ONNX Runtime SenseVoice ASR (ModelScope iic/SenseVoiceSmall-onnx), llama.cpp / audio.cpp / stable-diffusion.cpp runtimes, Hugging Face / ModelScope weights, or starting loopback inference. Prefer mcp__app-local-models-tts__speak over inventing a TTS pipeline. Do not transcribe audio yourself; start SenseVoice then the chat mic uses host /api/asr. Do not use for cloud model APIs or remote inference.
 ---
 
 # Local Models app (release:local-models)
 
 This skill drives the built-in **Local Models** app through its Host MCP servers.
-The app manages on-device mili-tts voices (host process), official runtimes,
-model files and local engine processes under `$XGRASS_APP_DATA/models/<model-id>/`
-and `$XGRASS_APP_DATA/runtime/<runtime-id>/`. It never runs llama/audio/sd
-inference for the user and never changes chat models. Host TTS tools appear
-only while Local Models is running; chat Speak uses `/api/tts` without this app.
+The app manages on-device mili-tts voices (host process), a built-in ONNX
+Runtime (host process, no ZIP), official Windows x64 llama.cpp / audio.cpp /
+stable-diffusion.cpp packages, model files and local engine processes under
+`$XGRASS_APP_DATA/models/<model-id>/` and `$XGRASS_APP_DATA/runtime/<runtime-id>/`.
+It never transcribes or runs llama/audio/sd inference for the user and never
+changes chat models. Host TTS tools appear only while Local Models is running;
+chat Speak uses `/api/tts` without this app. Chat microphone uses host
+`GET/POST /api/asr` when a SenseVoice session is loaded.
 
 ## 1. Before calling tools
 
@@ -41,9 +44,10 @@ Read-only tools are safe to call immediately:
 
 - `runtime_releases(engine, backend?, tag?)` — list official Windows x64
   packages, variants, dependencies, sizes and checksum availability. `latest`
-  is resolved to an exact tag before any approval request.
+  is resolved to an exact tag before any approval request. Does **not** apply
+  to `onnxruntime` (built-in host runtime `host-onnxruntime`, always ready).
 - `runtime_list(runtime_id?)` — installed runtimes, status and occupying
-  instances; works offline.
+  instances; works offline. Always includes `host-onnxruntime`.
 - `model_list(model_id?, engine?)` — locally managed models, components,
   modes, status and occupying instances.
 - `model_files(source, repo, revision?, prefix?, cursor?, limit?)` — list files
@@ -92,11 +96,13 @@ All write tools return immediately after preflight with `operation_id` and
    instance has an address. Starting can take up to 300 seconds on large
    models; loading / lazy-registered states are not ready.
 6. **Deliver the address.** Report the returned loopback address such as
-   `http://127.0.0.1:<port>/v1` and remind the user that it is **only reachable
-   on the machine running the harness**. State which engine, backend, model and
-   instance id are running. Do not call the inference API yourself and do not
-   claim that inference was tested or works on the GPU; only the engine's
-   readiness probe was verified.
+   `http://127.0.0.1:<port>/v1` (llama/audio/sd) or host `/api/asr` for
+   onnxruntime, and remind the user that it is **only reachable on the machine
+   running the harness**. State which engine, backend, model and instance id
+   are running. Do not call the inference API yourself and do not claim that
+   inference was tested or works on the GPU; only the engine's readiness probe
+   was verified. For SenseVoice, tell the user the chat microphone will use
+   host ASR while that session is loaded.
 7. **Stop / delete and verify.** `engine_stop(instance_id)` stops only that
    instance's process tree; multiple instances of the same model are separate
    and must be stopped by their own `instance_id`. After approval, re-read
@@ -106,7 +112,7 @@ All write tools return immediately after preflight with `operation_id` and
 
 ## 4. Tool arguments and examples
 
-### Three engine starters
+### Four engine starters
 
 - **llama.cpp** — one main GGUF (or a complete shard set), optional mmproj for
   vision. Modes: `chat`, `vision`, `embedding`, `rerank`.
@@ -160,6 +166,35 @@ All write tools return immediately after preflight with `operation_id` and
     ]
   })
   engine_start({ "runtime_id": "rt-...", "model_ids": ["sd-image-..."] })
+  ```
+
+- **onnxruntime** — built-in host ONNX Runtime (CPU) on Windows, macOS and
+  Linux, including Apple Silicon. Do **not** call `runtime_install`. Download
+  FunASR SenseVoice Small ONNX from ModelScope, then start with
+  `runtime_id: "host-onnxruntime"`. One ASR model per instance. Start asks the
+  host to `onnx.load` those files; the instance address is this harness
+  `http://127.0.0.1:<host-port>/api/asr`. Chat microphone uses that endpoint
+  while the session is loaded. MCP still does not transcribe.
+  ```json
+  model_download({
+    "name": "SenseVoice Small",
+    "engine": "onnxruntime",
+    "mode": "asr",
+    "family": "sensevoice",
+    "files": [
+      { "source": "modelscope", "repo": "iic/SenseVoiceSmall-onnx", "revision": "master",
+        "path": "model_quant.onnx", "role": "main" },
+      { "source": "modelscope", "repo": "iic/SenseVoiceSmall-onnx", "revision": "master",
+        "path": "tokens.json", "role": "tokenizer" },
+      { "source": "modelscope", "repo": "iic/SenseVoiceSmall-onnx", "revision": "master",
+        "path": "config.yaml", "role": "config" },
+      { "source": "modelscope", "repo": "iic/SenseVoiceSmall-onnx", "revision": "master",
+        "path": "am.mvn", "role": "other" },
+      { "source": "modelscope", "repo": "iic/SenseVoiceSmall-onnx", "revision": "master",
+        "path": "chn_jpn_yue_eng_ko_spectok.bpe.model", "role": "other" }
+    ]
+  })
+  engine_start({ "runtime_id": "host-onnxruntime", "model_ids": ["sensevoice-small-..."] })
   ```
 
 ### Runtime install
@@ -267,3 +302,6 @@ app inbox token. The Python `/v1` proxy stays on
 - Never claim inference results, GPU utilization, VRAM estimates or benchmark
   performance. Only report what the tools return: readiness, load mode,
   backend, loopback address and sanitized errors.
+- Never transcribe audio yourself, never call `/api/asr/transcribe`, and never
+  delete `host-onnxruntime`. Start SenseVoice through `engine_start`; the chat
+  microphone uses host ASR while that session is loaded.

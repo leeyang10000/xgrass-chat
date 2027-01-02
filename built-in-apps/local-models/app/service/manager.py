@@ -119,7 +119,7 @@ class Manager:
         self.release_fetcher = release_fetcher or ReleaseFetcher()
         self.model_http = model_http or SourceHttp()
         self.downloads = download_manager or DownloadManager(self.store)
-        self.supervisor = supervisor or EngineSupervisor(self.store)
+        self.supervisor = supervisor or EngineSupervisor(self.store, host_api=host_api)
         self._lock = threading.RLock()
         self._generation: int | None = None
         self._revision = 0
@@ -337,6 +337,7 @@ class Manager:
                         "total_bytes": manifest.get("total_bytes"),
                         "size_bytes": manifest.get("installed_bytes") or manifest.get("total_bytes") or 0,
                         "created_at": manifest.get("created_at"),
+                        "builtin": bool(manifest.get("builtin")),
                         "name": f"{manifest.get('engine')} {manifest.get('tag')} ({manifest.get('variant')})",
                     }
                 )
@@ -478,7 +479,7 @@ class Manager:
         engine = args.get("engine")
         if model_id is not None:
             validate_id(model_id, "model_id")
-        if engine is not None and (not isinstance(engine, str) or engine not in ENGINES):
+        if engine is not None and (not isinstance(engine, str) or engine not in MODEL_MODES):
             raise StoreError("INVALID_ARGUMENTS", "engine is not supported")
         self.ensure_generation()
         models = self._collect_models()
@@ -859,6 +860,10 @@ class Manager:
         _check_fields(args, {"runtime_id"}, {"request_id"}, "runtime_delete")
         runtime_id = validate_id(args.get("runtime_id"), "runtime_id")
         generation = self.ensure_generation()
+        from store import BUILTIN_ONNX_RUNTIME_ID
+
+        if runtime_id == BUILTIN_ONNX_RUNTIME_ID:
+            raise StoreError("INVALID_ARGUMENTS", "the built-in ONNX Runtime cannot be deleted")
         # Verify this is a managed, committed runtime manifest.
         self.store.read_runtime_manifest(runtime_id)
         self._check_resource_free(runtime_id, "runtime", runtime_id, "runtime")
@@ -1086,7 +1091,7 @@ class Manager:
         engine = runtime_manifest.get("engine")
         if engine not in MODEL_MODES:
             raise StoreError("MODEL_INCOMPATIBLE", "runtime engine is not supported")
-        if engine in ("llama.cpp", "stable-diffusion.cpp") and len(model_ids) != 1:
+        if engine in ("llama.cpp", "stable-diffusion.cpp", "onnxruntime") and len(model_ids) != 1:
             raise StoreError("MODEL_INCOMPATIBLE", f"{engine} serves exactly one model per instance")
         model_scans = {item["dir"]: item for item in self.store.scan_models()}
         names = []
@@ -1106,6 +1111,17 @@ class Manager:
             if engine == "llama.cpp" and manifest.get("mode") == "vision":
                 if not any(f.get("role") == "mmproj" for f in manifest.get("files") or []):
                     raise StoreError("MODEL_INCOMPATIBLE", "vision model is missing mmproj")
+            if engine == "onnxruntime":
+                if (manifest.get("family") or "") != "sensevoice":
+                    raise StoreError("MODEL_INCOMPATIBLE", "onnxruntime v1 only loads family sensevoice")
+                roles = [f.get("role") for f in manifest.get("files") or []]
+                paths = [str(f.get("path") or "").replace("\\", "/").rsplit("/", 1)[-1].lower() for f in manifest.get("files") or []]
+                if roles.count("main") != 1:
+                    raise StoreError("MODEL_INCOMPATIBLE", "SenseVoice model needs one main ONNX graph")
+                if "tokenizer" not in roles:
+                    raise StoreError("MODEL_INCOMPATIBLE", "SenseVoice model needs tokens.json")
+                if "am.mvn" not in paths:
+                    raise StoreError("MODEL_INCOMPATIBLE", "SenseVoice model needs am.mvn")
             if engine == "stable-diffusion.cpp":
                 roles = {f.get("role") for f in manifest.get("files") or []}
                 if "checkpoint" not in roles and "diffusion_model" not in roles:

@@ -250,6 +250,15 @@ class HostApi:
     def approval_request(self, payload: dict, timeout: float = 135.0):
         return self.request("approval.request", "POST", payload, timeout=timeout)
 
+    def asr_url(self) -> str:
+        return f"http://{self.host}:{self.port}/api/asr"
+
+    def onnx_load(self, payload: dict):
+        return self.request("onnx.load", "POST", payload, timeout=135.0)
+
+    def onnx_unload(self, payload: dict):
+        return self.request("onnx.unload", "POST", payload, timeout=10.0)
+
 
 def fetch_json(url: str, allowed_hosts):
     return read_json_response(url, allowed_hosts)

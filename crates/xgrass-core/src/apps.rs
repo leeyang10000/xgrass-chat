@@ -93,6 +93,8 @@ pub(crate) struct AppRuntime {
     schedule_host: RwLock<Option<Arc<crate::schedule_host::ScheduleHost>>>,
     /// Host TTS bridge (on-device mili-tts).
     tts_host: RwLock<Option<Arc<crate::tts_host::TtsHost>>>,
+    /// Host ONNX Runtime session pool (SenseVoice ASR in v1).
+    onnx_host: RwLock<Option<Arc<crate::onnx_host::OnnxHost>>>,
     /// True after the user (or a tool) manually stops the Browser app while
     /// automation is enabled; autostart must not silently restart it.
     browser_autostart_suppressed: std::sync::atomic::AtomicBool,
@@ -169,6 +171,7 @@ impl AppRuntime {
             browser: RwLock::new(None),
             approvals: RwLock::new(None),
             approval_broker: Arc::new(AppApprovalBroker::default()),
+            onnx: RwLock::new(None),
         });
         manager.attach_host_api(host_api.clone());
         // Built-in autostart happens only after host bridges are attached; the
@@ -188,6 +191,7 @@ impl AppRuntime {
             tasks_host: RwLock::new(None),
             schedule_host: RwLock::new(None),
             tts_host: RwLock::new(None),
+            onnx_host: RwLock::new(None),
             browser_autostart_suppressed: std::sync::atomic::AtomicBool::new(false),
             host_api,
         }))
@@ -354,6 +358,19 @@ impl AppRuntime {
 
     pub(crate) fn tts_host(&self) -> Option<Arc<crate::tts_host::TtsHost>> {
         self.tts_host.read().expect("tts host lock").clone()
+    }
+
+    pub(crate) fn mount_onnx_host(&self) {
+        if self.onnx_host.read().expect("onnx host lock").is_some() {
+            return;
+        }
+        let host = Arc::new(crate::onnx_host::OnnxHost::new());
+        *self.onnx_host.write().expect("onnx host lock") = Some(host.clone());
+        *self.host_api.onnx.write().expect("onnx host api lock") = Some(host);
+    }
+
+    pub(crate) fn onnx_host(&self) -> Option<Arc<crate::onnx_host::OnnxHost>> {
+        self.onnx_host.read().expect("onnx host lock").clone()
     }
 
     pub(crate) fn set_conversation_api(&self, api: Arc<dyn ConversationApi>) {
@@ -1159,6 +1176,7 @@ struct CoreHostApi {
     browser: RwLock<Option<Arc<crate::browser_host::BrowserHost>>>,
     approvals: RwLock<Option<crate::chat::ApprovalRegistry>>,
     approval_broker: Arc<AppApprovalBroker>,
+    onnx: RwLock<Option<Arc<crate::onnx_host::OnnxHost>>>,
 }
 
 /// Result of one `approval.request` Host API call, shared with duplicate
@@ -1372,6 +1390,36 @@ fn parse_approval_request(body: &Value) -> Result<ParsedApprovalRequest, AppErro
 }
 
 impl CoreHostApi {
+    fn require_local_models_onnx(&self, key: &AppKey) -> Result<Arc<crate::onnx_host::OnnxHost>, AppError> {
+        if key.id() != "local-models" || !self.manager.is_trusted_builtin_release(key) {
+            return Err(AppError::new(
+                xgrass_app::codes::UNAUTHORIZED,
+                "onnx.load/unload is only available to release:local-models",
+            ));
+        }
+        self.onnx
+            .read()
+            .expect("onnx host lock")
+            .clone()
+            .ok_or_else(|| {
+                AppError::new(
+                    xgrass_app::codes::SERVICE_FAILED,
+                    "onnx host is not attached",
+                )
+            })
+    }
+
+    async fn handle_onnx_load(&self, key: &AppKey, body: &Value) -> Result<Value, AppError> {
+        let host = self.require_local_models_onnx(key)?;
+        let data_dir = self.manager.data_dir(key)?;
+        host.load(&data_dir, body).await
+    }
+
+    async fn handle_onnx_unload(&self, key: &AppKey, body: &Value) -> Result<Value, AppError> {
+        let host = self.require_local_models_onnx(key)?;
+        host.unload(body).await
+    }
+
     async fn handle_approval_request(&self, key: &AppKey, body: &Value) -> Result<Value, AppError> {
         if !self.manager.is_trusted_builtin_release(key) {
             return Err(AppError::new(
@@ -1703,6 +1751,14 @@ impl AppHostApi for CoreHostApi {
         Box::pin(async move {
             let key = AppKey::parse(app_key)?;
             match request.capability.as_str() {
+                "onnx.load" => {
+                    require_method(&request.method, "POST")?;
+                    self.handle_onnx_load(&key, &request.body).await
+                }
+                "onnx.unload" => {
+                    require_method(&request.method, "POST")?;
+                    self.handle_onnx_unload(&key, &request.body).await
+                }
                 "approval.request" => {
                     require_method(&request.method, "POST")?;
                     self.handle_approval_request(&key, &request.body).await
@@ -3527,6 +3583,7 @@ mod tests {
             browser: RwLock::new(None),
             approvals: RwLock::new(None),
             approval_broker: Arc::new(AppApprovalBroker::default()),
+            onnx: RwLock::new(None),
         };
         let first = host
             .handle(
@@ -3582,6 +3639,24 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(bad.code, xgrass_app::codes::INVALID_ARGUMENTS);
+        let onnx = host
+            .handle(
+                &key.as_string(),
+                HostApiRequest {
+                    capability: "onnx.load".into(),
+                    method: "POST".into(),
+                    query: Vec::new(),
+                    body: json!({
+                        "modelId": "m1",
+                        "family": "sensevoice",
+                        "mode": "asr",
+                        "files": { "main": "/tmp/x.onnx" }
+                    }),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(onnx.code, xgrass_app::codes::UNAUTHORIZED);
         manager.shutdown().await;
         let _ = std::fs::remove_dir_all(root);
     }
@@ -3657,6 +3732,7 @@ mod tests {
             browser: RwLock::new(None),
             approvals: RwLock::new(Some(approvals.clone())),
             approval_broker: Arc::new(AppApprovalBroker::default()),
+            onnx: RwLock::new(None),
         });
         let generation = manager.run_generation(&key).unwrap();
         let body = json!({
@@ -3841,6 +3917,7 @@ mod tests {
             browser: RwLock::new(None),
             approvals: RwLock::new(Some(approvals.clone())),
             approval_broker: Arc::new(AppApprovalBroker::default()),
+            onnx: RwLock::new(None),
         });
         let generation = manager.run_generation(&key).unwrap();
         let request = move |request_id: &str| HostApiRequest {

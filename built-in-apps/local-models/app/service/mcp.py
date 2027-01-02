@@ -7,7 +7,8 @@ import json
 from manager import ApiError
 from store import StoreError
 
-ENGINE_ENUM = ["llama.cpp", "audio.cpp", "stable-diffusion.cpp"]
+ENGINE_ENUM = ["llama.cpp", "audio.cpp", "stable-diffusion.cpp", "onnxruntime"]
+INSTALLABLE_ENGINE_ENUM = ["llama.cpp", "audio.cpp", "stable-diffusion.cpp"]
 MODEL_MODE_ENUM = ["chat", "vision", "embedding", "rerank", "tts", "asr", "image"]
 SOURCE_ENUM = ["huggingface", "modelscope"]
 BACKEND_ENUM = ["cuda", "vulkan"]
@@ -28,7 +29,7 @@ FILE_ITEM_SCHEMA = {
         "path": {"type": "string", "description": "Repository-relative file path"},
         "role": {
             "type": "string",
-            "description": "main/mmproj/tokenizer/config/other (llama.cpp), main/vocoder/... (audio.cpp), checkpoint/diffusion_model/vae/llm/clip/text_encoder/other (stable-diffusion.cpp)",
+            "description": "main/mmproj/tokenizer/config/other (llama.cpp), main/vocoder/... (audio.cpp), checkpoint/diffusion_model/vae/llm/clip/text_encoder/other (stable-diffusion.cpp), main/tokenizer/config/other (onnxruntime SenseVoice)",
         },
         "size": {"type": "integer", "minimum": 0},
         "sha256": {"type": "string", "pattern": "^[0-9a-fA-F]{64}$"},
@@ -57,7 +58,7 @@ TOOLS = [
         "runtime_releases",
         "List official Windows x64 service packages for an inference engine (llama.cpp, audio.cpp, stable-diffusion.cpp), including exact release tags, variants, dependencies and checksum availability.",
         {
-            "engine": {"type": "string", "enum": ENGINE_ENUM},
+            "engine": {"type": "string", "enum": INSTALLABLE_ENGINE_ENUM},
             "backend": {"type": "string", "enum": BACKEND_ENUM},
             "tag": {"type": "string", "description": "Exact release tag or 'latest'"},
         },
@@ -109,7 +110,7 @@ TOOLS = [
         "runtime_install",
         "Request approval to install an official runtime build. Returns operation_id and pending_approval; poll operation_status for the download_id, then download_status until completed.",
         {
-            "engine": {"type": "string", "enum": ENGINE_ENUM},
+            "engine": {"type": "string", "enum": INSTALLABLE_ENGINE_ENUM},
             "backend": {"type": "string", "enum": BACKEND_ENUM},
             "tag": {"type": "string", "description": "Exact official release tag or 'latest' (resolved to an exact tag before approval)"},
             "variant": {"type": "string", "description": "Required when multiple CUDA builds exist, e.g. cuda-12.4; vulkan builds use variant 'vulkan'"},
@@ -133,7 +134,7 @@ TOOLS = [
             "engine": {"type": "string", "enum": ENGINE_ENUM},
             "mode": {"type": "string", "enum": MODEL_MODE_ENUM},
             "files": {"type": "array", "items": FILE_ITEM_SCHEMA, "minItems": 1, "maxItems": 64},
-            "family": {"type": "string", "description": "Required audio family for audio.cpp models"},
+            "family": {"type": "string", "description": "Required audio family for audio.cpp, or sensevoice for onnxruntime ASR"},
             "task": {"type": "string", "description": "Audio task (must equal tts/asr mode)"},
             "request_id": REQUEST_ID_SCHEMA,
         },

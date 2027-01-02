@@ -9,10 +9,12 @@ import re
 import socket
 import threading
 import time
+import urllib.parse
 import uuid
 from pathlib import Path
 
-from models import MODEL_MODES
+from models import MODEL_MODES, ONNX_ENGINE, SENSEVOICE_FAMILY
+from net import HostApiError
 from processes import ProcessTree, read_tail, sanitize_log
 from store import (
     AppStore,
@@ -295,13 +297,62 @@ def parse_sd_capabilities(payload) -> list[str]:
     return ordered or ["/sdcpp/v1"]
 
 
+def _file_name(path: str) -> str:
+    return str(path or "").replace("\\", "/").rsplit("/", 1)[-1].lower()
+
+
+def sensevoice_host_files(store: AppStore, model_id: str, manifest: dict) -> dict:
+    if (manifest.get("family") or "") != SENSEVOICE_FAMILY:
+        raise StoreError("MODEL_INCOMPATIBLE", "onnxruntime v1 only loads family sensevoice")
+    files = manifest.get("files") if isinstance(manifest.get("files"), list) else []
+    main = [item for item in files if item.get("role") == "main"]
+    tokens = [item for item in files if item.get("role") == "tokenizer"]
+    configs = [item for item in files if item.get("role") == "config"]
+    others = [item for item in files if item.get("role") == "other"]
+    if len(main) != 1:
+        raise StoreError("MODEL_INCOMPATIBLE", "SenseVoice model needs one main ONNX graph")
+    if len(tokens) != 1:
+        raise StoreError("MODEL_INCOMPATIBLE", "SenseVoice model needs tokens.json")
+    cmvn = [item for item in others if _file_name(item.get("path")) == "am.mvn"]
+    if len(cmvn) != 1:
+        raise StoreError("MODEL_INCOMPATIBLE", "SenseVoice model needs am.mvn")
+    payload = {
+        "main": str(_model_path(store, model_id, main[0])),
+        "tokens": str(_model_path(store, model_id, tokens[0])),
+        "cmvn": str(_model_path(store, model_id, cmvn[0])),
+    }
+    if configs:
+        payload["config"] = str(_model_path(store, model_id, configs[0]))
+    bpe = [item for item in others if _file_name(item.get("path")).endswith(".bpe.model")]
+    if bpe:
+        payload["bpe"] = str(_model_path(store, model_id, bpe[0]))
+    return payload
+
+
+def _host_asr_url(host_api) -> str:
+    if host_api is None:
+        raise StoreError("SERVICE_FAILED", "host API is not configured")
+    getter = getattr(host_api, "asr_url", None)
+    if callable(getter):
+        try:
+            return str(getter())
+        except HostApiError as exc:
+            raise StoreError(exc.code or "SERVICE_FAILED", exc.message or "host API is not configured") from None
+    host = getattr(host_api, "host", None)
+    port = getattr(host_api, "port", None)
+    if host and port:
+        return f"http://{host}:{port}/api/asr"
+    raise StoreError("SERVICE_FAILED", "host API is not configured")
+
+
 class EngineSupervisor:
-    def __init__(self, store: AppStore, process_factory=ProcessTree, http_get=None, start_timeout: float = 300.0, probe_interval: float = 0.2):
+    def __init__(self, store: AppStore, process_factory=ProcessTree, http_get=None, start_timeout: float = 300.0, probe_interval: float = 0.2, host_api=None):
         self.store = store
         self.process_factory = process_factory
         self.http_get = http_get or self._default_http_get
         self.start_timeout = float(start_timeout)
         self.probe_interval = float(probe_interval)
+        self.host_api = host_api
         self._lock = threading.RLock()
         self.instances: dict[str, Instance] = {}
         self._load_existing()
@@ -495,10 +546,18 @@ class EngineSupervisor:
                 raise StoreError("MODEL_INCOMPATIBLE", "llama.cpp serves one model per instance")
             if engine == "stable-diffusion.cpp" and len(model_ids) != 1:
                 raise StoreError("MODEL_INCOMPATIBLE", "stable-diffusion.cpp serves one model per instance")
+            if engine == ONNX_ENGINE and len(model_ids) != 1:
+                raise StoreError("MODEL_INCOMPATIBLE", "onnxruntime serves one model per instance")
             for _mid, manifest in model_manifests:
                 if manifest.get("mode") not in MODEL_MODES[engine]:
                     raise StoreError("MODEL_INCOMPATIBLE", "model mode is not supported by the runtime engine")
-            if has_explicit:
+            if engine == ONNX_ENGINE:
+                if has_explicit:
+                    raise StoreError("INVALID_ARGUMENTS", "onnxruntime uses the host /api/asr endpoint and does not take a port")
+                asr_url = _host_asr_url(self.host_api)
+                parsed = urllib.parse.urlsplit(asr_url)
+                final_port = int(parsed.port or 0)
+            elif has_explicit:
                 final_port = explicit_port
             else:
                 final_port = _free_port()
@@ -519,6 +578,41 @@ class EngineSupervisor:
                 instance_dir=instance_dir,
                 log_path=log_path,
             )
+            if engine == ONNX_ENGINE:
+                files = sensevoice_host_files(self.store, model_ids[0], model_manifests[0][1])
+                if self.host_api is None:
+                    raise StoreError("SERVICE_FAILED", "host API is not configured")
+                try:
+                    self.host_api.onnx_load(
+                        {
+                            "modelId": model_ids[0],
+                            "family": SENSEVOICE_FAMILY,
+                            "mode": "asr",
+                            "files": files,
+                        }
+                    )
+                except HostApiError as exc:
+                    raise StoreError(exc.code or "SERVICE_FAILED", exc.message or "onnx.load failed") from None
+                except AttributeError:
+                    raise StoreError("SERVICE_FAILED", "host API cannot load ONNX sessions") from None
+                instance.load_mode = "eager"
+                instance.loaded = True
+                instance.status = "ready"
+                instance.ready_at = now_iso()
+                instance.addresses = {"asr": asr_url, "primary": asr_url}
+                instance.proc = None
+                with self._lock:
+                    self.instances[instance_id] = instance
+                self._persist(instance)
+                thread = threading.Thread(
+                    target=self._monitor_host_session,
+                    args=(instance,),
+                    name=f"local-models-{instance_id}",
+                    daemon=True,
+                )
+                instance.thread = thread
+                thread.start()
+                return self._snapshot_instance(instance)
             if engine == "llama.cpp":
                 command = build_llama_command(
                     self.store, runtime_id, runtime_manifest, model_ids[0], model_manifests[0][1], final_port
@@ -706,6 +800,19 @@ class EngineSupervisor:
             return True, {"addresses": addresses, "load_mode": "eager", "loaded": True}
         raise EngineProbeFailure("MODEL_INCOMPATIBLE", "unsupported engine")
 
+    def _monitor_host_session(self, instance: Instance) -> None:
+        while not instance.stop_event.is_set():
+            instance.stop_event.wait(0.5)
+
+    def _unload_onnx_session(self, instance: Instance) -> None:
+        if instance.engine != ONNX_ENGINE or self.host_api is None:
+            return
+        for model_id in instance.model_ids:
+            try:
+                self.host_api.onnx_unload({"modelId": model_id})
+            except (HostApiError, AttributeError, TypeError):
+                pass
+
     def stop_instance(self, instance_id: str) -> dict:
         if not isinstance(instance_id, str) or instance_id not in self.instances:
             raise StoreError("NOT_FOUND", "engine instance not found")
@@ -719,6 +826,7 @@ class EngineSupervisor:
             instance.loaded = False
         instance.stop_event.set()
         self._persist(instance)
+        self._unload_onnx_session(instance)
         proc = instance.proc
         if proc is not None:
             try:

@@ -190,6 +190,7 @@ impl SidecarManager {
             }
         }
         apply_resource_env(&self.app, &mut command);
+        apply_onnxruntime_env(&self.app, &binary, &mut command);
         if let Ok(slot) = self.preview_pipe.lock() {
             if let Some(path) = slot.as_deref() {
                 command.env("XGRASS_CUA_PREVIEW_PIPE", path);
@@ -620,6 +621,53 @@ pub fn resolve_sidecar_binary(app: &AppHandle) -> Option<PathBuf> {
         );
     }
     candidates.into_iter().find(|path| path.is_file())
+}
+
+fn onnxruntime_dylib_names() -> &'static [&'static str] {
+    if cfg!(windows) {
+        &["onnxruntime.dll"]
+    } else if cfg!(target_os = "macos") {
+        &["libonnxruntime.dylib", "onnxruntime.dylib"]
+    } else {
+        &["libonnxruntime.so", "libonnxruntime.so.1"]
+    }
+}
+
+fn find_onnxruntime_dylib(app: &AppHandle, sidecar: &std::path::Path) -> Option<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(parent) = sidecar.parent() {
+        dirs.push(parent.to_path_buf());
+        dirs.push(parent.join("onnxruntime"));
+    }
+    #[cfg(debug_assertions)]
+    {
+        dirs.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("onnxruntime"));
+    }
+    if let Some(resource) = resolve_sidecar_resource_dir(app, "onnxruntime") {
+        dirs.push(resource);
+    }
+    if let Ok(resource_dir) = app.path().resource_dir() {
+        dirs.push(resource_dir.join("onnxruntime"));
+        dirs.push(resource_dir.join("resources").join("onnxruntime"));
+    }
+    for dir in dirs {
+        for name in onnxruntime_dylib_names() {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn apply_onnxruntime_env(app: &AppHandle, sidecar: &std::path::Path, command: &mut Command) {
+    if std::env::var_os("ORT_DYLIB_PATH").is_some_and(|value| !value.is_empty()) {
+        return;
+    }
+    if let Some(path) = find_onnxruntime_dylib(app, sidecar) {
+        command.env("ORT_DYLIB_PATH", path);
+    }
 }
 
 fn apply_resource_env(app: &AppHandle, command: &mut Command) {

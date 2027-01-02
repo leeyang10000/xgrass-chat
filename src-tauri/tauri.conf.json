@@ -44,7 +44,8 @@
       "../NOTICE": "NOTICE",
       "../THIRD_PARTY_NOTICES.md": "THIRD_PARTY_NOTICES.md",
       "../cua-runtime": "cua-runtime",
-      "../crates/xgrass-core/assets/synonyms/licenses": "licenses/synonyms"
+      "../crates/xgrass-core/assets/synonyms/licenses": "licenses/synonyms",
+      "onnxruntime": "onnxruntime"
     },
     "windows": {
       "nsis": {

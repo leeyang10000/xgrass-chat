@@ -4350,7 +4350,11 @@ async fn host_api_route(
                     };
                     let timeout_secs = if matches!(
                         capability.as_str(),
-                        "browser.tabs" | "pty.session" | "documents.handle" | "approval.request"
+                        "browser.tabs"
+                            | "pty.session"
+                            | "documents.handle"
+                            | "approval.request"
+                            | "onnx.load"
                     ) {
                         130
                     } else {

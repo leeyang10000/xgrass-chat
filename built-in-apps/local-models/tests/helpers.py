@@ -31,6 +31,34 @@ class FakeHostApi:
         self._lock = threading.Lock()
         self.gate = None
         self.identity_change_on_approval = None
+        self.host_calls = []
+        self.loaded_onnx = {}
+        self.onnx_error = None
+
+    def asr_url(self):
+        return "http://127.0.0.1:9/api/asr"
+
+    def request(self, capability, method="GET", body=None, timeout=135.0):
+        with self._lock:
+            self.host_calls.append({"capability": capability, "method": method, "body": dict(body or {})})
+            if self.onnx_error:
+                raise HostApiError(self.onnx_error[0], self.onnx_error[1])
+            if capability == "onnx.load":
+                model_id = (body or {}).get("modelId")
+                self.loaded_onnx[model_id] = dict(body or {})
+                return {"modelId": model_id, "family": "sensevoice", "mode": "asr", "loaded": True}
+            if capability == "onnx.unload":
+                model_id = (body or {}).get("modelId")
+                removed = model_id in self.loaded_onnx
+                self.loaded_onnx.pop(model_id, None)
+                return {"modelId": model_id, "unloaded": removed}
+            raise HostApiError("UNSUPPORTED", f"unknown capability {capability}")
+
+    def onnx_load(self, payload):
+        return self.request("onnx.load", "POST", payload, timeout=135.0)
+
+    def onnx_unload(self, payload):
+        return self.request("onnx.unload", "POST", payload, timeout=10.0)
 
     def identity(self):
         with self._lock:
@@ -41,7 +69,7 @@ class FakeHostApi:
                 "app": {"key": "release:local-models", "id": "local-models", "name": "Local Models", "channel": "release"},
                 "generation": self.generation,
                 "protocolVersion": 1,
-                "capabilities": ["identity.read", "approval.request"],
+                "capabilities": ["identity.read", "approval.request", "onnx.load", "onnx.unload"],
             }
 
     def approve_payload(self, payload, decision="allow"):

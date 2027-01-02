@@ -79,6 +79,7 @@ class ManagerEnv:
             self._visit,
             start_timeout=2.0,
             probe_interval=0.02,
+            host_api=self.host,
         )
         self.manager = Manager(
             self.data,
@@ -121,11 +122,15 @@ class ManagerTests(unittest.TestCase):
             self.assertEqual(env.host.identity_calls, 1)
             self.assertEqual(state["generation"], 1)
             self.assertEqual(state["models"], [])
-            self.assertEqual(state["runtimes"], [])
+            self.assertEqual(len(state["runtimes"]), 1)
+            self.assertEqual(state["runtimes"][0]["id"], "host-onnxruntime")
+            self.assertEqual(state["runtimes"][0]["engine"], "onnxruntime")
+            self.assertEqual(state["runtimes"][0]["status"], "ready")
             self.assertEqual(state["downloads"], [])
             self.assertEqual(state["instances"], [])
             self.assertEqual(state["operations"], [])
-            self.assertEqual(env.manager.runtime_list({})["runtimes"], [])
+            listed = env.manager.runtime_list({})["runtimes"]
+            self.assertEqual([item["id"] for item in listed], ["host-onnxruntime"])
             self.assertEqual(env.manager.model_list({})["models"], [])
             # No absolute paths in the snapshot.
             self.assertNotIn(str(self.root), json.dumps(state))
@@ -299,7 +304,8 @@ class ManagerTests(unittest.TestCase):
             op = env.manager.execute_action("runtime_delete", {"runtime_id": runtime_id, "request_id": "del-rt"})
             done = self.wait_op(env.manager, op["operation_id"])
             self.assertEqual(done["status"], "completed", done)
-            self.assertEqual(env.manager.runtime_list({})["runtimes"], [])
+            leftover = env.manager.runtime_list({})["runtimes"]
+            self.assertEqual([item["id"] for item in leftover], ["host-onnxruntime"])
             self.assertFalse(env.store.runtime_dir_for(runtime_id).exists())
         finally:
             env.close()
@@ -549,6 +555,67 @@ class ManagerTests(unittest.TestCase):
             status, payload = mcp.handle_message({"jsonrpc": "2.0", "id": 7, "method": "unknown/method"})
             self.assertEqual(payload["error"]["code"], -32601)
             self.assertEqual(env.host.identity_calls, 1)
+        finally:
+            env.close()
+
+    def test_builtin_onnxruntime_start_stop_uses_host_api(self):
+        env = ManagerEnv(self.root)
+        try:
+            with self.assertRaises(ApiError) as denied:
+                env.manager.execute_action("runtime_delete", {"runtime_id": "host-onnxruntime"})
+            self.assertEqual(denied.exception.code, "INVALID_ARGUMENTS")
+            files = [
+                {"role": "main", "path": "model_quant.onnx"},
+                {"role": "tokenizer", "path": "tokens.json"},
+                {"role": "other", "path": "am.mvn"},
+            ]
+            env.store.write_model_manifest(
+                "sv-small",
+                {
+                    "name": "SenseVoice",
+                    "engine": "onnxruntime",
+                    "mode": "asr",
+                    "family": "sensevoice",
+                    "source": "modelscope",
+                    "repo": "iic/SenseVoiceSmall-onnx",
+                    "revision": "master",
+                    "identity_hash": "y" * 64,
+                    "total_bytes": 9,
+                    "files": [
+                        {
+                            "role": item["role"],
+                            "path": item["path"],
+                            "size": 3,
+                            "sha256": "a" * 64,
+                            "verification": "sha256",
+                            "source": "modelscope",
+                            "repo": "iic/SenseVoiceSmall-onnx",
+                            "revision": "master",
+                            "remote_path": item["path"],
+                        }
+                        for item in files
+                    ],
+                },
+            )
+            for item in files:
+                target = env.store.model_files_dir("sv-small") / item["path"]
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(b"w" * 3)
+            op = env.manager.execute_action(
+                "engine_start",
+                {"runtime_id": "host-onnxruntime", "model_ids": ["sv-small"], "request_id": "onnx-start"},
+            )
+            done = self.wait_op(env.manager, op["operation_id"])
+            self.assertEqual(done["status"], "completed", done)
+            instance_id = done["result"]["instance_id"]
+            snap = env.manager.engine_status({"instance_id": instance_id})["instance"]
+            self.assertEqual(snap["status"], "ready")
+            self.assertEqual(snap["addresses"]["asr"], "http://127.0.0.1:9/api/asr")
+            self.assertIn("sv-small", env.host.loaded_onnx)
+            op = env.manager.execute_action("engine_stop", {"instance_id": instance_id, "request_id": "onnx-stop"})
+            done = self.wait_op(env.manager, op["operation_id"])
+            self.assertEqual(done["status"], "completed", done)
+            self.assertNotIn("sv-small", env.host.loaded_onnx)
         finally:
             env.close()
 

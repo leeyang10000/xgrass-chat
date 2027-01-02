@@ -57,6 +57,8 @@ test("packaging config and build scripts contain no FRP download/distribution ch
   assert.equal(existsSync(join(root, "scripts/fetch-cua-driver.mjs")), false);
   assert.ok(!/cua-driver-rs|cua-driver mcp/i.test(read("THIRD_PARTY_NOTICES.md")));
   const prepare = read("scripts/prepare-sidecar.mjs");
+  assert.ok(prepare.includes("xgrass-onnx"), "sidecar rebuilds when the ONNX crate changes");
+  assert.ok(prepare.includes("stageOnnxRuntimeLibs"), "sidecar stages ONNX Runtime dylibs");
   assert.ok(!/frpc|frps|fetch-frp/i.test(prepare), "prepare-sidecar must not fetch/package legacy FRP");
   const dockerfile = read("deploy/docker/Dockerfile.harness");
   assert.ok(!/frpc|frps|fetch-frp/i.test(dockerfile), "harness image must not download/copy FRP");
@@ -66,6 +68,7 @@ test("packaging config and build scripts contain no FRP download/distribution ch
     "harness image must ship libatomic for the managed nodejs.org binary",
   );
   const sidecar = read("src-tauri/src/sidecar.rs");
+  assert.ok(sidecar.includes("ORT_DYLIB_PATH"), "desktop must point the sidecar at libonnxruntime");
   assert.ok(!/resolve_frpc_binary|XGRASS_FRPC_PATH/.test(sidecar), "desktop must not inject legacy FRP path");
   assert.equal(existsSync(join(root, "scripts/fetch-frp.mjs")), false);
   assert.equal(existsSync(join(root, "scripts/fetch-frp.test.mjs")), false);
@@ -90,6 +93,7 @@ test("harness sidecar verifies embedded dictionaries and ships license resources
     tauri.bundle.resources["../crates/xgrass-core/assets/synonyms/licenses"],
     "licenses/synonyms",
   );
+  assert.equal(tauri.bundle.resources.onnxruntime, "onnxruntime");
   assert.ok(!JSON.stringify(tauri.bundle.resources).includes(".zst"), "must not duplicate embedded .zst assets");
   const notices = read("THIRD_PARTY_NOTICES.md");
   assert.ok(notices.includes("OpenHowNet HowNet core data (MIT)"));

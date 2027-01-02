@@ -9,6 +9,7 @@ license.workspace = true
 xgrass-app.workspace = true
 xgrass-harness.workspace = true
 xgrass-tts.workspace = true
+xgrass-onnx.workspace = true
 xgrass-sandbox.workspace = true
 yaml_serde.workspace = true
 tokio.workspace = true

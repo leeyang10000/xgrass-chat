@@ -41,6 +41,15 @@ class MissingHostApi:
     def approval_request(self, payload, timeout: float = 135.0):
         raise HostApiError("APPROVAL_DENIED", "approval channel is not available")
 
+    def asr_url(self) -> str:
+        raise HostApiError("SERVICE_FAILED", "host API is not configured")
+
+    def onnx_load(self, payload: dict):
+        raise HostApiError("SERVICE_FAILED", "host API is not configured")
+
+    def onnx_unload(self, payload: dict):
+        raise HostApiError("SERVICE_FAILED", "host API is not configured")
+
 
 def _error_status(code: str) -> int:
     if code in ("INVALID_ARGUMENTS", "UNSUPPORTED_PLATFORM", "MODEL_INCOMPATIBLE"):

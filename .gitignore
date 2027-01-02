@@ -8,6 +8,8 @@
 /src-tauri/target
 /src-tauri/gen
 /src-tauri/binaries
+/src-tauri/onnxruntime/*
+!/src-tauri/onnxruntime/.gitkeep
 /cua-runtime
 /cua-runtime.staging-*
 # Accidental MSVC leftovers from local CUA helper builds

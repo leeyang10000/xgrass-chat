@@ -124,6 +124,12 @@ class StoreTests(unittest.TestCase):
         leftovers = [p.name for p in path.parent.iterdir() if p.name.startswith(".tmp-")]
         self.assertEqual(leftovers, [])
 
+    def test_builtin_onnx_runtime_is_always_ready(self):
+        scanned = {item["dir"]: item for item in self.store.scan_runtimes()}
+        self.assertEqual(scanned["host-onnxruntime"]["status"], "ready")
+        self.assertEqual(scanned["host-onnxruntime"]["manifest"]["engine"], "onnxruntime")
+        self.assertEqual(self.store.read_runtime_manifest("host-onnxruntime")["backend"], "cpu")
+
 
 if __name__ == "__main__":
     unittest.main()

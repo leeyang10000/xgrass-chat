@@ -909,6 +909,11 @@ impl AppManager {
         diagnostics
     }
 
+    /// Data directory for one installed app (`XGRASS_APP_DATA`).
+    pub fn data_dir(&self, key: &AppKey) -> Result<PathBuf, AppError> {
+        Ok(self.app(key)?.data_dir.clone())
+    }
+
     pub(crate) fn app(&self, key: &AppKey) -> Result<Arc<InstalledApp>, AppError> {
         self.inner
             .apps

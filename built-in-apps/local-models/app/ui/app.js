@@ -226,6 +226,11 @@
       "download.needFiles": "Select at least one file and assign a role to each.",
       "download.needName": "A display name is required.",
       "download.needFamily": "Audio models require a family.",
+      "download.sensevoice": "Prefill SenseVoice Small (ModelScope)",
+      "download.sensevoiceHint": "Host ONNX Runtime. Download iic/SenseVoiceSmall-onnx, then start it with the built-in runtime.",
+      "runtimes.builtin": "Built-in ONNX Runtime (CPU). No ZIP install. Start a SenseVoice model to load it in the host.",
+      "runtimes.builtinName": "Built-in ONNX Runtime",
+      "start.hostAsr": "This engine loads into the host. Chat microphone uses GET/POST /api/asr on this harness (no child port).",
       "download.role": "Role",
       "download.verification": "Verification: {v}",
       "download.waiting": "Waiting for approval in the chat card.",
@@ -509,6 +514,11 @@
       "download.needFiles": "至少选择一个文件，并为每个文件指定角色。",
       "download.needName": "请输入展示名称。",
       "download.needFamily": "音频模型必须填写家族。",
+      "download.sensevoice": "预填 SenseVoice Small（ModelScope）",
+      "download.sensevoiceHint": "使用宿主 ONNX Runtime。下载 iic/SenseVoiceSmall-onnx 后，用内置运行时启动即可。",
+      "runtimes.builtin": "内置 ONNX Runtime（CPU）。无需安装 ZIP。启动 SenseVoice 模型会加载到宿主进程。",
+      "runtimes.builtinName": "内置 ONNX Runtime",
+      "start.hostAsr": "该引擎加载到宿主。聊天麦克风使用本机 GET/POST /api/asr（无子进程端口）。",
       "download.role": "角色",
       "download.verification": "校验：{v}",
       "download.waiting": "等待聊天审批卡片确认。",
@@ -1676,6 +1686,7 @@
     var formBox = el("section", { class: "lm-section", "aria-label": tr("runtimes.form.title") }, [
       el("h2", { class: "lm-section-title", text: tr("runtimes.form.title") }),
       el("p", { class: "lm-hint", text: tr("runtimes.queryHint") }),
+      el("p", { class: "lm-hint", text: tr("runtimes.builtin") }),
       el("div", { class: "lm-runtime-form" }, [
         el("div", { class: "lm-field" }, [
           el("label", { for: "rf-engine", text: tr("runtimes.engine") }),
@@ -1825,7 +1836,7 @@
           el("article", { class: "lm-row-card" }, [
             el("div", { class: "lm-row-top" }, [
               el("div", { class: "lm-row-main" }, [
-                el("span", { class: "lm-row-title", text: (runtime.engine || "runtime") + " · " + (runtime.tag || "") + " · " + (runtime.variant || "") }),
+                el("span", { class: "lm-row-title", text: runtime.builtin ? tr("runtimes.builtinName") : (runtime.engine || "runtime") + " · " + (runtime.tag || "") + " · " + (runtime.variant || "") }),
                 el("span", { class: "lm-row-sub", text: runtime.id }),
                 el("div", { class: "lm-kv" }, [
                   el("span", { text: statusText, class: runtime.status === "ready" ? "lm-status-ready" : runtime.status === "broken" ? "lm-status-broken" : "lm-status-pending" }),
@@ -1850,7 +1861,9 @@
                       tr("action.cancelDownload")
                     )
                   : null,
-                el(
+                runtime.builtin
+                  ? null
+                  : el(
                   "button",
                   {
                     type: "button",
@@ -2728,12 +2741,14 @@
   function engineRoles(engine) {
     if (engine === "llama.cpp") return ["main", "mmproj", "tokenizer", "config", "other"];
     if (engine === "audio.cpp") return ["main", "tokenizer", "vocoder", "encoder", "decoder", "config", "other"];
+    if (engine === "onnxruntime") return ["main", "tokenizer", "config", "other"];
     return ["checkpoint", "diffusion_model", "vae", "llm", "clip", "text_encoder", "other"];
   }
 
   function engineModes(engine) {
     if (engine === "llama.cpp") return ["chat", "vision", "embedding", "rerank"];
     if (engine === "audio.cpp") return ["tts", "asr"];
+    if (engine === "onnxruntime") return ["asr"];
     return ["image"];
   }
 
@@ -2749,6 +2764,9 @@
       if (lower.indexOf("token") !== -1) return "tokenizer";
       if (lower.indexOf("vocoder") !== -1) return "vocoder";
       return "other";
+    }
+    if (engine === "onnxruntime") {
+      return Lib.sensevoiceRoleForPath(path);
     }
     if (lower.indexOf("vae") !== -1) return "vae";
     if (lower.indexOf("clip") !== -1 || lower.indexOf("text_encoder") !== -1) return "clip";
@@ -2826,7 +2844,7 @@
     var engineSelect = el(
       "select",
       { class: "lm-select", id: "dlg-engine" },
-      ["llama.cpp", "audio.cpp", "stable-diffusion.cpp"].map(function (engine) {
+      Lib.DOWNLOAD_ENGINES.map(function (engine) {
         return el("option", { value: engine, text: engine, selected: dl.engine === engine });
       })
     );
@@ -2852,6 +2870,7 @@
     );
     var taskField = el("div", { class: "lm-field" }, [el("label", { for: "dlg-task", text: tr("download.task") }), taskSelect]);
     var errorNote = el("div", { class: "lm-dialog-note is-error", role: "alert", hidden: true, id: "dlg-error" });
+    var prefillBtn = el("button", { type: "button", class: "lm-btn lm-btn-sm", id: "dlg-sensevoice" }, [tr("download.sensevoice")]);
 
     function setError(message) {
       var note = byId("dlg-error");
@@ -2873,9 +2892,15 @@
         modeSelect.value = dl.mode;
       }
       var isAudio = dl.engine === "audio.cpp";
-      familyField.hidden = !isAudio;
+      var isOnnx = dl.engine === "onnxruntime";
+      familyField.hidden = !(isAudio || isOnnx);
       taskField.hidden = !isAudio;
       if (isAudio) taskSelect.value = dl.mode;
+      if (isOnnx && !dl.family) {
+        dl.family = "sensevoice";
+        var familyInput = familyField.querySelector("input");
+        if (familyInput) familyInput.value = "sensevoice";
+      }
       refreshFiles();
     }
 
@@ -2983,6 +3008,11 @@
             dl.selected = {};
             dl.roles = {};
             dl.cursor = result.next_cursor || null;
+            if (dl.engine === "onnxruntime") {
+              var applied = Lib.applySenseVoiceRecipe(dl.files);
+              dl.selected = applied.selected;
+              dl.roles = applied.roles;
+            }
           }
           refreshFiles();
         })
@@ -2997,6 +3027,28 @@
     listBtn.addEventListener("click", function () {
       fetchFiles(false);
     });
+    if (prefillBtn) {
+      prefillBtn.addEventListener("click", function () {
+        var recipe = Lib.SENSEVOICE_RECIPE;
+        dl.source = recipe.source;
+        dl.repo = recipe.repo;
+        dl.revision = recipe.revision;
+        dl.engine = recipe.engine;
+        dl.mode = recipe.mode;
+        dl.family = recipe.family;
+        dl.name = recipe.name;
+        dl.nameTouched = true;
+        sourceSelect.value = recipe.source;
+        repoInput.value = recipe.repo;
+        revisionInput.value = recipe.revision;
+        engineSelect.value = recipe.engine;
+        nameInput.value = recipe.name;
+        var familyInput = familyField.querySelector("input");
+        if (familyInput) familyInput.value = recipe.family;
+        refreshModeOptions();
+        fetchFiles(false);
+      });
+    }
     loadMoreBtn.id = "dlg-load-more";
     loadMoreBtn.addEventListener("click", function () {
       fetchFiles(true);
@@ -3053,6 +3105,10 @@
         el("div", { class: "lm-field" }, [el("label", { for: "dlg-revision", text: tr("download.revision") }), revisionInput]),
         el("div", { class: "lm-field" }, [el("label", { for: "dlg-prefix", text: tr("download.prefix") }), prefixInput]),
       ]),
+      el("div", { class: "lm-dialog-note" }, [
+        el("span", { text: tr("download.sensevoiceHint") }),
+        prefillBtn,
+      ]),
       el("div", { class: "lm-detail-group" }, [
         el("h3", { text: tr("download.files") }),
         filesBox,
@@ -3091,7 +3147,7 @@
         setError(tr("download.needName"));
         return;
       }
-      if (dl.engine === "audio.cpp" && !(dl.family || "").trim()) {
+      if ((dl.engine === "audio.cpp" || dl.engine === "onnxruntime") && !(dl.family || "").trim()) {
         setError(tr("download.needFamily"));
         return;
       }
@@ -3114,6 +3170,9 @@
       if (dl.engine === "audio.cpp") {
         spec.family = (dl.family || "").trim().toLowerCase();
         spec.task = dl.mode;
+      }
+      if (dl.engine === "onnxruntime") {
+        spec.family = (dl.family || "").trim().toLowerCase();
       }
       dl.submitting = true;
       submitBtn.disabled = true;
@@ -3209,6 +3268,12 @@
       inputmode: "numeric",
       placeholder: tr("start.portPlaceholder"),
     });
+    var hostAsrHint = el("p", { class: "lm-hint", hidden: true, text: tr("start.hostAsr") });
+    var portField = el("div", { class: "lm-field" }, [
+      el("label", { for: "start-port", text: tr("start.port") }),
+      portInput,
+      el("span", { class: "lm-hint", text: tr("start.portHint") }),
+    ]);
     var submitBtn = el("button", { type: "button", class: "lm-btn lm-btn-primary", "data-autofocus": "1" }, [tr("start.submit")]);
 
     function setError(message) {
@@ -3230,6 +3295,14 @@
         });
         if (model.engine === "llama.cpp" && model.mode === "vision" && roles.indexOf("mmproj") === -1) {
           issues.push(model.name + ": mmproj");
+        }
+        if (model.engine === "onnxruntime") {
+          if (roles.indexOf("main") === -1) issues.push(model.name + ": main");
+          if (roles.indexOf("tokenizer") === -1) issues.push(model.name + ": tokenizer");
+          var names = (model.files || []).map(function (file) {
+            return String(file.path || "").replace(/\\/g, "/").split("/").pop().toLowerCase();
+          });
+          if (names.indexOf("am.mvn") === -1) issues.push(model.name + ": am.mvn");
         }
         if (model.engine === "stable-diffusion.cpp" && roles.indexOf("checkpoint") === -1 && roles.indexOf("diffusion_model") === -1) {
           issues.push(model.name + ": weights");
@@ -3274,7 +3347,9 @@
             candidates.map(function (runtime) {
               return el("option", {
                 value: runtime.id,
-                text: runtime.tag + " · " + runtime.variant + " · " + runtime.backend + " · " + runtime.id,
+                text: runtime.builtin
+                  ? tr("runtimes.builtinName") + " · " + runtime.id
+                  : runtime.tag + " · " + runtime.variant + " · " + runtime.backend + " · " + runtime.id,
                 selected: (dialogState.runtimeId || candidates[0].id) === runtime.id,
               });
             })
@@ -3295,6 +3370,10 @@
         depsBox.className = "lm-dialog-note" + (deps.ok ? "" : " is-warning");
         depsBox.textContent = tr("start.deps") + ": " + deps.text;
       }
+      var isOnnx = engine === "onnxruntime";
+      hostAsrHint.hidden = !isOnnx;
+      portField.hidden = Boolean(isOnnx);
+      if (isOnnx) dialogState.port = "";
     }
 
     function renderModelsBox() {
@@ -3336,11 +3415,8 @@
       ]),
       runtimeBox,
       depsBox,
-      el("div", { class: "lm-field" }, [
-        el("label", { for: "start-port", text: tr("start.port") }),
-        portInput,
-        el("span", { class: "lm-hint", text: tr("start.portHint") }),
-      ]),
+      hostAsrHint,
+      portField,
       errorNote,
     ];
     var footer = [el("button", { type: "button", class: "lm-btn", "data-dlg-close": "1", text: tr("action.close") }), submitBtn];
@@ -3375,6 +3451,9 @@
         return;
       }
       var portValue = null;
+      if (currentEngine() === "onnxruntime") {
+        dialogState.port = "";
+      }
       if (dialogState.port !== "") {
         if (!/^[0-9]+$/.test(dialogState.port)) {
           setError(tr("start.needPort"));

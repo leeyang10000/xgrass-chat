@@ -269,3 +269,19 @@ and/or database.  Title to copyright in this software, database and
 any associated documentation shall at all times remain with  
 Princeton University and LICENSEE agrees to preserve same.
 ```
+
+## ONNX Runtime (MIT)
+
+The host links [ONNX Runtime](https://github.com/microsoft/onnxruntime) via
+the Rust `ort` crate (CPU, shared library `onnxruntime.dll` /
+`libonnxruntime.dylib` / `libonnxruntime.so` staged beside `xgrass-harness`).
+ONNX Runtime is MIT-licensed (Copyright (c) Microsoft Corporation). No CUDA
+or DirectML execution provider is bundled.
+
+## SenseVoice (MIT)
+
+SenseVoice Small ONNX weights (`iic/SenseVoiceSmall-onnx` on ModelScope) are
+**not** shipped. Users download them through the Local Models app. The
+upstream SenseVoice project is MIT-licensed
+(<https://github.com/FunAudioLLM/SenseVoice>). The host only runs a graph the
+user already stored under the Local Models data directory.

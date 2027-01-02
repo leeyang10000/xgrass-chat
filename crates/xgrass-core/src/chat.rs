@@ -1177,6 +1177,29 @@ impl ChatService {
         Ok(json!({ "voice": voice }))
     }
 
+    pub async fn asr_status(&self) -> Value {
+        match self.inner.apps.onnx_host() {
+            Some(host) => host.status_value().await,
+            None => json!({
+                "engine": "onnxruntime",
+                "ready": false,
+                "loaded": false,
+                "modelId": Value::Null,
+                "family": Value::Null,
+                "error": "onnx host is not attached",
+            }),
+        }
+    }
+
+    pub async fn asr_transcribe(&self, body: Value) -> Result<Value, String> {
+        let host = self
+            .inner
+            .apps
+            .onnx_host()
+            .ok_or_else(|| "onnx host is not attached".to_string())?;
+        host.transcribe(&body).await.map_err(|error| error.message)
+    }
+
     /// Forget every desktop grant: session scopes and the persisted allow list.
     /// If the policy was "always", also restore "ask" so the next request is
     /// never silently auto-approved.
@@ -5870,6 +5893,7 @@ async fn build_runtime(
     apps.mount_tasks_host(&config.data_dir, &config.workdir, classes.clone());
     apps.mount_schedule_host(schedules.clone());
     apps.mount_tts_host(config.data_dir.join("tts"), settings.clone(), db.clone());
+    apps.mount_onnx_host();
     // Start installed built-ins in dependency order with isolated failures.
     // Browser autostarts only when worker automation is enabled and a valid
     // local engine exists; a manually stopped Browser is not restarted by tools.

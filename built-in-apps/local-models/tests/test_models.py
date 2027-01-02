@@ -444,6 +444,59 @@ class ModelPlanTests(unittest.TestCase):
             )
         self.assertEqual(ctx2.exception.code, "INVALID_ARGUMENTS")
 
+    def test_onnxruntime_sensevoice_file_plan(self):
+        spec = validate_model_spec(
+            {
+                "name": "SenseVoice Small",
+                "engine": "onnxruntime",
+                "mode": "asr",
+                "family": "sensevoice",
+                "files": [
+                    {"source": "modelscope", "repo": "iic/SenseVoiceSmall-onnx", "path": "model_quant.onnx", "role": "main"},
+                    {"source": "modelscope", "repo": "iic/SenseVoiceSmall-onnx", "path": "tokens.json", "role": "tokenizer"},
+                    {"source": "modelscope", "repo": "iic/SenseVoiceSmall-onnx", "path": "config.yaml", "role": "config"},
+                    {"source": "modelscope", "repo": "iic/SenseVoiceSmall-onnx", "path": "am.mvn", "role": "other"},
+                    {
+                        "source": "modelscope",
+                        "repo": "iic/SenseVoiceSmall-onnx",
+                        "path": "chn_jpn_yue_eng_ko_spectok.bpe.model",
+                        "role": "other",
+                    },
+                ],
+            }
+        )
+        self.assertEqual(spec["family"], "sensevoice")
+        self.assertEqual(spec["mode"], "asr")
+        with self.assertRaises(StoreError) as ctx:
+            validate_model_spec(
+                {
+                    "name": "SenseVoice Small",
+                    "engine": "onnxruntime",
+                    "mode": "asr",
+                    "family": "whisper",
+                    "files": [
+                        {"source": "modelscope", "repo": "iic/SenseVoiceSmall-onnx", "path": "model_quant.onnx", "role": "main"},
+                        {"source": "modelscope", "repo": "iic/SenseVoiceSmall-onnx", "path": "tokens.json", "role": "tokenizer"},
+                        {"source": "modelscope", "repo": "iic/SenseVoiceSmall-onnx", "path": "am.mvn", "role": "other"},
+                    ],
+                }
+            )
+        self.assertEqual(ctx.exception.code, "INVALID_ARGUMENTS")
+        with self.assertRaises(StoreError) as ctx2:
+            validate_model_spec(
+                {
+                    "name": "SenseVoice Small",
+                    "engine": "onnxruntime",
+                    "mode": "asr",
+                    "family": "sensevoice",
+                    "files": [
+                        {"source": "modelscope", "repo": "iic/SenseVoiceSmall-onnx", "path": "model_quant.onnx", "role": "main"},
+                        {"source": "modelscope", "repo": "iic/SenseVoiceSmall-onnx", "path": "tokens.json", "role": "tokenizer"},
+                    ],
+                }
+            )
+        self.assertEqual(ctx2.exception.code, "INVALID_ARGUMENTS")
+
 
 if __name__ == "__main__":
     unittest.main()

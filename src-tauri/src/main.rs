@@ -190,17 +190,14 @@ fn create_main_window(
         });
     // Native traffic lights (and their hover tile menu) require a real
     // Overlay title bar. Windows/Linux keep the custom HTML caption.
+    // Do not set wry's `traffic_light_position`: it re-insets from
+    // `drawRect` using `buttonHeight + y` and fights the 42pt centered
+    // layout below, which makes the lights drift during live resize.
     #[cfg(target_os = "macos")]
     let builder = builder
         .decorations(true)
         .hidden_title(true)
         .title_bar_style(tauri::TitleBarStyle::Overlay)
-        // wry sets titlebar container height to buttonHeight + y; 42 − 12
-        // matches `.topbar`. Button origin.y is centered in style_window.
-        .traffic_light_position(tauri::LogicalPosition::new(
-            MACOS_TRAFFIC_LIGHT_X,
-            MACOS_TOPBAR_HEIGHT - 12.0,
-        ))
         .initialization_script("document.documentElement.classList.add('tauri-macos');");
     Ok(builder.build()?)
 }
@@ -665,13 +662,23 @@ const MACOS_TOPBAR_HEIGHT: f64 = 42.0;
 /// Leading inset of the close button, matching a standard macOS overlay title bar.
 #[cfg(target_os = "macos")]
 const MACOS_TRAFFIC_LIGHT_X: f64 = 16.0;
+/// Origin-to-origin spacing (12pt glyph + 8pt gap). Never measure live frames:
+/// AppKit stretches the widget cluster during live-resize, which used to feed
+/// back into the next layout and make the lights jitter.
+#[cfg(target_os = "macos")]
+const MACOS_TRAFFIC_LIGHT_SPACING: f64 = 20.0;
+/// Caption-button view height used for a stable origin.y. Measuring the live
+/// frame jitters because hover and live-resize both change the control size.
+#[cfg(target_os = "macos")]
+const MACOS_TRAFFIC_LIGHT_SIZE: f64 = 14.0;
 
 /// Put close / miniaturize / zoom on the vertical center of the 42pt top bar.
-/// Tauri only grows the titlebar container (`buttonHeight + y`) and never
-/// moves `origin.y`, so a 28pt system titlebar sits too high in our chrome.
+///
+/// AppKit resets these views on layout. Pin them with fixed geometry and
+/// autoresizing masks so width/height changes cannot drift the lights.
 #[cfg(target_os = "macos")]
 fn position_macos_caption_buttons(ns_window: &objc2_app_kit::NSWindow) {
-    use objc2_app_kit::NSWindowButton;
+    use objc2_app_kit::{NSAutoresizingMaskOptions, NSWindowButton};
     use objc2_foundation::NSPoint;
 
     let Some(close) = ns_window.standardWindowButton(NSWindowButton::CloseButton) else {
@@ -690,21 +697,42 @@ fn position_macos_caption_buttons(ns_window: &objc2_app_kit::NSWindow) {
         return;
     };
 
-    let button_h = close.frame().size.height;
+    // Position in the titlebar's superview, not `NSWindow.frame`: during live
+    // resize those two sizes disagree for a frame and the lights jump.
+    let parent = unsafe { title_bar.superview() }
+        .map(|view| view.frame())
+        .unwrap_or_else(|| ns_window.frame());
+
     let mut title_bar_rect = title_bar.frame();
+    title_bar_rect.origin.x = 0.0;
+    title_bar_rect.origin.y = (parent.size.height - MACOS_TOPBAR_HEIGHT).max(0.0);
+    title_bar_rect.size.width = parent.size.width;
     title_bar_rect.size.height = MACOS_TOPBAR_HEIGHT;
-    title_bar_rect.origin.y = ns_window.frame().size.height - MACOS_TOPBAR_HEIGHT;
+    // Full width, glued to the top. Omit MinXMargin so the bar stays left
+    // anchored while the window grows.
+    title_bar.setAutoresizingMask(
+        NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewMinYMargin,
+    );
     title_bar.setFrame(title_bar_rect);
 
-    let space = miniaturize.frame().origin.x - close.frame().origin.x;
-    let origin_y = ((MACOS_TOPBAR_HEIGHT - button_h) / 2.0).max(0.0);
+    // Widget cluster stays top-left inside the 42pt bar and does not stretch
+    // with window width (that stretch was the horizontal jitter).
+    button_bar.setAutoresizingMask(
+        NSAutoresizingMaskOptions::ViewMaxXMargin | NSAutoresizingMaskOptions::ViewMinYMargin,
+    );
+
+    let origin_y = ((MACOS_TOPBAR_HEIGHT - MACOS_TRAFFIC_LIGHT_SIZE) / 2.0).max(0.0);
+    let pin = NSAutoresizingMaskOptions::ViewMaxXMargin
+        | NSAutoresizingMaskOptions::ViewMinYMargin
+        | NSAutoresizingMaskOptions::ViewMaxYMargin;
     let mut buttons = vec![close, miniaturize];
     if let Some(zoom) = zoom {
         buttons.push(zoom);
     }
     for (index, button) in buttons.into_iter().enumerate() {
+        button.setAutoresizingMask(pin);
         button.setFrameOrigin(NSPoint {
-            x: MACOS_TRAFFIC_LIGHT_X + index as f64 * space,
+            x: MACOS_TRAFFIC_LIGHT_X + index as f64 * MACOS_TRAFFIC_LIGHT_SPACING,
             y: origin_y,
         });
     }

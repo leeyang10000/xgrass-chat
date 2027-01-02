@@ -25,6 +25,28 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+BUILTIN_ONNX_RUNTIME_ID = "host-onnxruntime"
+
+
+def builtin_onnx_runtime_manifest() -> dict:
+    return {
+        "schema_version": 1,
+        "kind": "runtime",
+        "id": BUILTIN_ONNX_RUNTIME_ID,
+        "engine": "onnxruntime",
+        "backend": "cpu",
+        "tag": "host",
+        "variant": "builtin",
+        "entry": None,
+        "builtin": True,
+        "identity_hash": "builtin-onnxruntime",
+        "dependencies": [],
+        "assets": [],
+        "total_bytes": 0,
+        "installed_bytes": 0,
+        "created_at": "1970-01-01T00:00:00Z",
+        "updated_at": "1970-01-01T00:00:00Z",
+    }
 SAFE_SEGMENT_RE = re.compile(r"^[^<>:\"/\\|?*\x00-\x1f]+$")
 RESERVED_NAMES = {
     "con", "prn", "aux", "nul",
@@ -363,6 +385,8 @@ class AppStore:
         atomic_write_json(self.runtime_dir_for(runtime_id) / "manifest.json", manifest)
 
     def read_runtime_manifest(self, runtime_id: str) -> dict:
+        if runtime_id == BUILTIN_ONNX_RUNTIME_ID:
+            return builtin_onnx_runtime_manifest()
         path = self.runtime_dir_for(runtime_id) / "manifest.json"
         if not path.is_file():
             raise StoreError("NOT_FOUND", "runtime manifest not found")
@@ -447,11 +471,20 @@ class AppStore:
         return results
 
     def scan_runtimes(self) -> list[dict]:
-        results = []
+        results = [
+            {
+                "dir": BUILTIN_ONNX_RUNTIME_ID,
+                "status": "ready",
+                "problem": "",
+                "manifest": builtin_onnx_runtime_manifest(),
+            }
+        ]
         if not self.runtime_dir.is_dir():
             return results
         for child in sorted(self.runtime_dir.iterdir(), key=lambda p: p.name):
             if not child.is_dir() or not ID_RE.match(child.name):
+                continue
+            if child.name == BUILTIN_ONNX_RUNTIME_ID:
                 continue
             manifest_path = child / "manifest.json"
             status = "ready"

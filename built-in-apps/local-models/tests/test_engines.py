@@ -175,7 +175,7 @@ class EngineTests(unittest.TestCase):
             task="asr",
             files=[{"role": "main", "path": "asr/model.bin"}],
         )
-        instance_dir = self.root / "inst"
+        instance_dir = self.root.resolve() / "inst"
         cmd, config = build_audio_command(
             self.store,
             rt,
@@ -465,6 +465,35 @@ class EngineTests(unittest.TestCase):
         self.assertIsNotNone(tree.poll())
         with self.assertRaises(ValueError):
             ProcessTree([], self.root)
+
+    def test_onnxruntime_start_loads_host_session_without_child(self):
+        host = helpers.FakeHostApi()
+        make_model(
+            self.store,
+            "sv-small",
+            engine="onnxruntime",
+            mode="asr",
+            family="sensevoice",
+            files=[
+                {"role": "main", "path": "model_quant.onnx"},
+                {"role": "tokenizer", "path": "tokens.json"},
+                {"role": "config", "path": "config.yaml"},
+                {"role": "other", "path": "am.mvn"},
+                {"role": "other", "path": "chn_jpn_yue_eng_ko_spectok.bpe.model"},
+            ],
+        )
+        helpers.FakeProcess.instances = []
+        sup = EngineSupervisor(self.store, helpers.FakeProcess, host_api=host, start_timeout=2.0)
+        snap = sup.start_instance("host-onnxruntime", ["sv-small"])
+        self.assertEqual(snap["status"], "ready")
+        self.assertEqual(snap["engine"], "onnxruntime")
+        self.assertEqual(snap["addresses"]["asr"], "http://127.0.0.1:9/api/asr")
+        self.assertEqual(host.loaded_onnx["sv-small"]["family"], "sensevoice")
+        self.assertTrue(host.loaded_onnx["sv-small"]["files"]["main"].endswith("model_quant.onnx"))
+        self.assertEqual(helpers.FakeProcess.instances, [])
+        stopped = sup.stop_instance(snap["id"])
+        self.assertEqual(stopped["status"], "stopped")
+        self.assertNotIn("sv-small", host.loaded_onnx)
 
 
 if __name__ == "__main__":
