@@ -73,6 +73,7 @@ import {
   mergeDictationPartial,
 } from "../lib/asr";
 import { transport } from "../transport";
+import { stopTts } from "../lib/ttsPlayer";
 import { withVoiceEnsure } from "../lib/voiceEnsure";
 import type { Translator } from "../locale/translate";
 
@@ -159,6 +160,7 @@ export function Composer({
   planActive,
   onEnterPlan,
   onExitPlan,
+  autoAsrSend = false,
   inputId = "input",
   sendButtonId = "send-button",
   placeholder,
@@ -203,6 +205,8 @@ export function Composer({
   onEnterPlan: () => void;
   /** Leave Plan mode by clicking the toolbar chip. */
   onExitPlan: () => void;
+  /** Send the transcript when voice input stops. */
+  autoAsrSend?: boolean;
   /** Input / send button ids so a portal composer never duplicates `#input`. */
   inputId?: string;
   sendButtonId?: string;
@@ -604,6 +608,7 @@ export function Composer({
       }
       dictationTail.current = tail;
       if (next !== current) onChange(next);
+      return next;
     },
     [onChange],
   );
@@ -653,9 +658,16 @@ export function Composer({
         flush: true,
       });
       if (gen !== captureGen.current) return;
-      applyStream({ ...result, partial: result.partial ?? "" });
+      const next = applyStream({ ...result, partial: result.partial ?? "" });
       if (!heardDictation.current) {
         toast.error(t("composer.dictationFailed"));
+      } else if (autoAsrSend) {
+        const body = next.trim();
+        if (body) {
+          const command =
+            planActive && !isComposerCommand(body) ? `/plan ${body}` : body;
+          onSend(false, command);
+        }
       }
     } catch (error) {
       if (gen !== captureGen.current) return;
@@ -668,7 +680,7 @@ export function Composer({
         setTranscribing(false);
       }
     }
-  }, [applyStream, clearMaxTimer, failDictation, t]);
+  }, [applyStream, autoAsrSend, clearMaxTimer, failDictation, onSend, planActive, t]);
 
   const startDictation = useCallback(async () => {
     if (capturing.current || ensuring.current) return;
@@ -676,37 +688,43 @@ export function Composer({
       toast.error(t("composer.dictationUnsupported"));
       return;
     }
+    stopTts();
     const gen = ++captureGen.current;
     ensuring.current = true;
     heardDictation.current = false;
     dictationTail.current = "";
     armedAt.current = Date.now();
     try {
-      await withVoiceEnsure(
+      const ensured = await withVoiceEnsure(
         () => transport.asrEnsure(),
         {
           preparing: t("composer.dictationPreparing"),
           ready: t("composer.dictationReady"),
         },
+        () => transport.asrStatus(),
       );
       if (gen !== captureGen.current) {
         void transport.dictationCancel();
         return;
       }
+      if (ensured.prepared) return;
+      ensuring.current = false;
       capturing.current = true;
+      setListening(true);
       await transport.dictationStart();
       if (gen !== captureGen.current) {
         capturing.current = false;
+        setListening(false);
         void transport.dictationCancel();
         return;
       }
       await transport.asrStream({ reset: true, language: "auto" });
       if (gen !== captureGen.current) {
         capturing.current = false;
+        setListening(false);
         void transport.dictationCancel();
         return;
       }
-      setListening(true);
       maxTimer.current = window.setTimeout(() => {
         void finishDictation();
       }, ASR_MAX_SECONDS * 1000);
@@ -716,7 +734,7 @@ export function Composer({
     } catch (error) {
       if (gen === captureGen.current) failDictation(error);
     } finally {
-      if (gen === captureGen.current) ensuring.current = false;
+      ensuring.current = false;
     }
   }, [failDictation, finishDictation, pollDictation, t]);
 
@@ -727,6 +745,7 @@ export function Composer({
       void finishDictation();
       return;
     }
+    stopTts();
     void startDictation();
   };
 
@@ -890,15 +909,11 @@ export function Composer({
         toggleDictation();
       }}
     >
-      {dictating ? (
-        <Square size={16} strokeWidth={1.75} fill="currentColor" aria-hidden="true" />
-      ) : (
-        <AudioLines
-          size={micPrimary ? 18 : 16}
-          strokeWidth={1.75}
-          aria-hidden="true"
-        />
-      )}
+      <AudioLines
+        size={micPrimary ? 18 : 16}
+        strokeWidth={1.75}
+        aria-hidden="true"
+      />
     </button>
   );
 

@@ -27,6 +27,7 @@ import { useLocale } from "../lib/locale";
 import { isRunningTaskStatus, taskListMarkStatus, taskStatusKey } from "../lib/taskStatus";
 import { taskRowTitle } from "../lib/taskTitle";
 import { TodoMark } from "./TodoListPanel";
+import { TaskListSkeleton } from "../lib/skeleton";
 
 /** Leave this much of the chat column when dragging the rail. */
 const CHAT_PANE_MIN = 280;
@@ -220,9 +221,7 @@ export function TaskSidebar({
         </label>
       ) : null}
       {loading && tasks.length === 0 ? (
-        <div className="task-sidebar-empty" role="status">
-          {t("tasklist.loading")}
-        </div>
+        <TaskListSkeleton label={t("tasklist.loading")} />
       ) : tasks.length === 0 ? (
         <div className="task-sidebar-empty">
           <ListChecks size={22} strokeWidth={1.5} aria-hidden="true" />
@@ -232,7 +231,7 @@ export function TaskSidebar({
       ) : visible.length === 0 ? (
         <div className="task-sidebar-empty" role="status">
           {hasMore || loadingOlder ? (
-            t("tasklist.loadingOlder")
+            <TaskListSkeleton label={t("tasklist.loadingOlder")} rows={3} compact />
           ) : (
             <>
               <Search size={22} strokeWidth={1.5} aria-hidden="true" />
@@ -298,7 +297,9 @@ export function TaskSidebar({
               role={loadingOlder ? "status" : undefined}
               aria-hidden={loadingOlder ? undefined : true}
             >
-              {loadingOlder ? t("tasklist.loadingOlder") : null}
+              {loadingOlder ? (
+                <TaskListSkeleton label={t("tasklist.loadingOlder")} rows={2} compact />
+              ) : null}
             </li>
           ) : null}
         </ul>

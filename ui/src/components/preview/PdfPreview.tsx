@@ -2,6 +2,7 @@ import { memo, useCallback, useEffect, useRef, useState } from "react";
 import type { RefObject } from "react";
 import type { PDFDocumentProxy, PDFPageProxy } from "pdfjs-dist";
 import { useLocale } from "../../lib/locale";
+import { LinesSkeleton, PreviewSkeleton } from "../../lib/skeleton";
 
 /** Render at most this many pages; a giant PDF stays responsive. */
 const MAX_PAGES = 300;
@@ -392,7 +393,7 @@ export function PdfPreview({ bytes }: { bytes: ArrayBuffer }) {
     return <div className="attachment-preview-note">{error}</div>;
   }
   if (!doc) {
-    return <div className="attachment-preview-note">{t("attachment.loading")}</div>;
+    return <PreviewSkeleton label={t("attachment.loading")} />;
   }
   return (
     <div className="attachment-preview-pdf">
@@ -429,7 +430,7 @@ export function PdfPreview({ bytes }: { bytes: ArrayBuffer }) {
               ))}
             </div>
           ) : outline === null ? (
-            <div className="attachment-preview-pdf-empty">{t("attachment.loading")}</div>
+            <LinesSkeleton label={t("attachment.loading")} lines={5} />
           ) : outline.length > 0 ? (
             <OutlineList items={outline} depth={0} onSelect={handleOutline} />
           ) : (

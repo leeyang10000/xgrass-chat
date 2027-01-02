@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { FileText, X } from "lucide-react";
 import { useLocale } from "../lib/locale";
+import { LinesSkeleton } from "../lib/skeleton";
 import {
   dialogPortalTarget,
   useDialogChrome,
@@ -130,7 +131,7 @@ export function KbPageModal({
           {error ? (
             <p className={css.error}>{error || t("citation.loadFailed")}</p>
           ) : !data ? (
-            <p className={css.loading}>{t("citation.loading")}</p>
+            <LinesSkeleton label={t("citation.loading")} lines={8} />
           ) : (
             <p className={css.text}>
               {range ? (

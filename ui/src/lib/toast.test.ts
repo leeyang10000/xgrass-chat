@@ -41,3 +41,15 @@ test("ignores blank messages and removes toasts after the timeout", async () => 
   await new Promise((resolve) => setTimeout(resolve, 30));
   assert.equal(store.getSnapshot().length, 0);
 });
+
+test("loading toasts stay until updated or dismissed", async () => {
+  const store = createToastStore({ durationMs: 10, max: 3 });
+  const id = store.show("loading", "preparing");
+  assert.ok(id);
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(store.getSnapshot()[0]?.kind, "loading");
+  assert.equal(store.update(id, { kind: "success", text: "ready" }), true);
+  assert.equal(store.getSnapshot()[0]?.text, "ready");
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(store.getSnapshot().length, 0);
+});

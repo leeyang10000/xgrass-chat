@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { File, Folder, Link2 } from "lucide-react";
 import { useLocale } from "../../lib/locale";
+import { PreviewSkeleton } from "../../lib/skeleton";
 import { HarnessError } from "../../harnessClient";
 import { archiveFormat } from "../../preview";
 import { transport } from "../../transport";
@@ -147,7 +148,7 @@ export function ArchivePreview({
     if (!path && !file) {
       return <div className="attachment-preview-note">{t("attachment.noSource")}</div>;
     }
-    return <div className="attachment-preview-note">{t("attachment.loading")}</div>;
+    return <PreviewSkeleton label={t("attachment.loading")} />;
   }
   if (listing.entries.length === 0) {
     return <div className="attachment-preview-note">{t("attachment.archiveEmpty")}</div>;

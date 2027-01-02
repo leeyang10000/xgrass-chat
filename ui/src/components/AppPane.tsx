@@ -44,6 +44,7 @@ import {
 import type { AppActivityEvent } from "../types";
 import { detectChatFontSize } from "../lib/chatFont";
 import { useLocale } from "../lib/locale";
+import { AppPaneSkeleton } from "../lib/skeleton";
 import { useTheme } from "../lib/theme";
 import { previewKind } from "../preview";
 import { isPreviewTabId, type PreviewTab } from "../lib/previewPane";
@@ -858,10 +859,8 @@ export function AppPane({
                   {t(`apps.phase.${proxyPhase}`)}
                 </div>
               ) : null}
-              {launch.loading ? (
-                <div className="app-pane-state" role="status">
-                  {t("apps.phase.requesting")}
-                </div>
+              {launch.loading && !frameSrc ? (
+                <AppPaneSkeleton label={t("apps.phase.requesting")} />
               ) : null}
               {reason ? (
                 <div className="app-pane-error" role="alert">
@@ -879,6 +878,16 @@ export function AppPane({
                 </div>
               ) : null}
               {frameSrc ? (
+                <div className="app-pane-stage">
+                  {launch.loading || (record.proxy && record.proxy.phase !== "loaded") ? (
+                    <AppPaneSkeleton
+                      label={
+                        launch.loading
+                          ? t("apps.phase.requesting")
+                          : t(`apps.phase.${proxyPhase ?? "loading"}`)
+                      }
+                    />
+                  ) : null}
                 <iframe
                   key={launchIframeKey(frameSrc, nonces[instanceId])}
                   ref={(node) => {
@@ -932,6 +941,7 @@ export function AppPane({
                     sendPendingNavigation(record, true);
                   }}
                 />
+                </div>
               ) : null}
             </div>
           );

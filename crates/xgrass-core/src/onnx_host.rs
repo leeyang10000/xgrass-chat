@@ -1,14 +1,50 @@
 //! Host ONNX Runtime: load/unload Local Models graphs and transcribe audio.
 
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use serde_json::{json, Value};
 use xgrass_app::{codes, AppError};
 use xgrass_onnx::{Engine, Family, LoadSpec, Mode};
 
+fn idle_onnx_status() -> Value {
+    json!({
+        "engine": "onnxruntime",
+        "ready": false,
+        "loaded": false,
+        "busy": false,
+        "modelId": Value::Null,
+        "family": Value::Null,
+        "backend": xgrass_onnx::preferred_backend(),
+        "vad": false,
+    })
+}
+
+fn onnx_status_json(status: &xgrass_onnx::Status) -> Value {
+    json!({
+        "engine": "onnxruntime",
+        "ready": status.ready,
+        "loaded": status.loaded,
+        "busy": false,
+        "modelId": status.model_id,
+        "family": status.family,
+        "backend": status.backend,
+        "vad": status.vad,
+        "sessions": status.sessions,
+    })
+}
+
+fn with_busy(mut status: Value) -> Value {
+    if let Some(object) = status.as_object_mut() {
+        object.insert("busy".into(), json!(true));
+    }
+    status
+}
+
 /// Shared ONNX session pool used by Host API and `/api/asr`.
 pub struct OnnxHost {
     engine: tokio::sync::Mutex<Engine>,
+    last_status: Mutex<Value>,
 }
 
 impl std::fmt::Debug for OnnxHost {
@@ -21,29 +57,38 @@ impl OnnxHost {
     pub fn new() -> Self {
         Self {
             engine: tokio::sync::Mutex::new(Engine::new()),
+            last_status: Mutex::new(idle_onnx_status()),
         }
     }
 
     pub async fn status_value(&self) -> Value {
-        let status = self.engine.lock().await.status();
-        json!({
-            "engine": "onnxruntime",
-            "ready": status.ready,
-            "loaded": status.loaded,
-            "modelId": status.model_id,
-            "family": status.family,
-            "backend": status.backend,
-            "vad": status.vad,
-            "sessions": status.sessions,
-        })
+        match self.engine.try_lock() {
+            Ok(engine) => {
+                let status = onnx_status_json(&engine.status());
+                if let Ok(mut last) = self.last_status.lock() {
+                    *last = status.clone();
+                }
+                status
+            }
+            Err(_) => with_busy(
+                self.last_status
+                    .lock()
+                    .map(|last| last.clone())
+                    .unwrap_or_else(|_| idle_onnx_status()),
+            ),
+        }
     }
 
     pub async fn load(&self, data_dir: &Path, body: &Value) -> Result<Value, AppError> {
         let spec = parse_load_spec(data_dir, body)?;
         let info = {
             let mut engine = self.engine.lock().await;
-            tokio::task::block_in_place(|| engine.load(spec))
-                .map_err(|error| AppError::new(codes::SERVICE_FAILED, error))?
+            let info = tokio::task::block_in_place(|| engine.load(spec))
+                .map_err(|error| AppError::new(codes::SERVICE_FAILED, error))?;
+            if let Ok(mut last) = self.last_status.lock() {
+                *last = onnx_status_json(&engine.status());
+            }
+            info
         };
         Ok(json!({
             "modelId": info.model_id,
@@ -61,7 +106,14 @@ impl OnnxHost {
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .ok_or_else(|| AppError::new(codes::INVALID_ARGUMENTS, "modelId is required"))?;
-        let removed = self.engine.lock().await.unload(model_id);
+        let removed = {
+            let mut engine = self.engine.lock().await;
+            let removed = engine.unload(model_id);
+            if let Ok(mut last) = self.last_status.lock() {
+                *last = onnx_status_json(&engine.status());
+            }
+            removed
+        };
         Ok(json!({ "modelId": model_id, "unloaded": removed }))
     }
 
@@ -271,7 +323,8 @@ fn optional_pcm(body: &Value) -> Result<Option<Vec<f32>>, AppError> {
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_under;
+    use super::{resolve_under, OnnxHost};
+    use serde_json::json;
     use std::fs;
 
     #[test]
@@ -288,5 +341,33 @@ mod tests {
         fs::write(&other, b"nope").unwrap();
         let err = resolve_under(root.path(), other.to_str().unwrap()).unwrap_err();
         assert_eq!(err.code, xgrass_app::codes::PATH_ESCAPE);
+    }
+
+    #[tokio::test]
+    async fn status_reports_busy_without_waiting_on_the_engine_lock() {
+        let host = OnnxHost::new();
+        let _guard = host.engine.lock().await;
+        let status = host.status_value().await;
+        assert_eq!(status["busy"], true);
+        assert_eq!(status["loaded"], false);
+        assert_eq!(status["ready"], false);
+    }
+
+    #[tokio::test]
+    async fn busy_status_keeps_last_loaded_snapshot() {
+        let host = OnnxHost::new();
+        *host.last_status.lock().unwrap() = json!({
+            "engine": "onnxruntime",
+            "ready": true,
+            "loaded": true,
+            "busy": false,
+            "modelId": "sv-1",
+        });
+        let _guard = host.engine.lock().await;
+        let status = host.status_value().await;
+        assert_eq!(status["busy"], true);
+        assert_eq!(status["loaded"], true);
+        assert_eq!(status["ready"], true);
+        assert_eq!(status["modelId"], "sv-1");
     }
 }

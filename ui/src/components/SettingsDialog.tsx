@@ -29,6 +29,7 @@ import {
 import type { ChatFontSize } from "../lib/chatFont";
 import { useLocale } from "../lib/locale";
 import { toast } from "../lib/toast";
+import { SettingsSkeleton } from "../lib/skeleton";
 import { dialogPortalTarget, useDialogChrome, useDialogFocus } from "../lib/useDialogChrome";
 import { PALETTES } from "../lib/palettes";
 import type { PaletteId } from "../lib/palettes";
@@ -305,7 +306,7 @@ export function SettingsDialog({
               </div>
             ) : null}
             {needsSettings && loading ? (
-              <div className="settings-loading">{t("settings.loading")}</div>
+              <SettingsSkeleton label={t("settings.loading")} />
             ) : needsSettings && !(view && providers) ? (
               <div className="settings-form">
                 <p className="settings-hint">{t("settings.error")}</p>

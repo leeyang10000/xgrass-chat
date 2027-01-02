@@ -15,6 +15,7 @@ import {
   TURN_RAIL_VISIBLE,
 } from "../lib/transcriptRounds";
 import { useLocale } from "../lib/locale";
+import { RailSkeleton } from "../lib/skeleton";
 import type { Entry } from "../types";
 
 /**
@@ -202,11 +203,7 @@ export function TurnRail({
           if (event.deltaY < 0) requestOlder();
         }}
       >
-        {loadingOlder ? (
-          <div className="turn-rail-loading" aria-live="polite">
-            {t("app.loadingOlder")}
-          </div>
-        ) : null}
+        {loadingOlder ? <RailSkeleton label={t("app.loadingOlder")} /> : null}
         {rounds.map((round, index) => {
           const label = round.label || t("app.turnRailUntitled", { index: index + 1 });
           const current = round.id === activeId;

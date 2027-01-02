@@ -33,6 +33,7 @@ import {
 } from "../apps";
 import { BuiltInAppIcon } from "./BuiltInAppIcon";
 import { useLocale } from "../lib/locale";
+import { AppGridSkeleton } from "../lib/skeleton";
 import { dialogPortalTarget, useDialogChrome, useDialogFocus } from "../lib/useDialogChrome";
 import { fileToBase64, transport } from "../transport";
 
@@ -491,7 +492,7 @@ export function AppsLaunchpad({
           ) : null}
 
           {loading && apps.length === 0 ? (
-            <div className="apps-state">{t("apps.loading")}</div>
+            <AppGridSkeleton label={t("apps.loading")} />
           ) : null}
 
           {!loading && apps.length === 0 && !error ? (

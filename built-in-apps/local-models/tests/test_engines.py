@@ -497,6 +497,68 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(stopped["status"], "stopped")
         self.assertNotIn("sv-small", host.loaded_onnx)
 
+    def test_onnxruntime_registers_starting_before_host_load_returns(self):
+        host = helpers.FakeHostApi()
+        host.onnx_load_hold = True
+        make_model(
+            self.store,
+            "sv-small",
+            engine="onnxruntime",
+            mode="asr",
+            family="sensevoice",
+            files=[
+                {"role": "main", "path": "model_quant.onnx"},
+                {"role": "tokenizer", "path": "tokens.json"},
+                {"role": "other", "path": "am.mvn"},
+                {"role": "vad", "path": "silero_vad.onnx"},
+            ],
+        )
+        sup = EngineSupervisor(self.store, helpers.FakeProcess, host_api=host, start_timeout=2.0)
+        result = {}
+        error = {}
+
+        def run():
+            try:
+                result["snap"] = sup.start_instance("host-onnxruntime", ["sv-small"])
+            except Exception as exc:  # noqa: BLE001
+                error["exc"] = exc
+
+        thread = threading.Thread(target=run)
+        thread.start()
+        self.assertTrue(host.onnx_load_entered.wait(2))
+        snaps = sup.snapshot()
+        self.assertEqual(len(snaps), 1)
+        self.assertEqual(snaps[0]["status"], "starting")
+        host.onnx_load_release.set()
+        thread.join(3)
+        self.assertFalse(thread.is_alive())
+        self.assertNotIn("exc", error)
+        self.assertEqual(result["snap"]["status"], "ready")
+
+    def test_onnxruntime_failed_host_load_marks_instance_failed(self):
+        host = helpers.FakeHostApi()
+        host.onnx_error = ("SERVICE_FAILED", "onnx missing")
+        make_model(
+            self.store,
+            "sv-small",
+            engine="onnxruntime",
+            mode="asr",
+            family="sensevoice",
+            files=[
+                {"role": "main", "path": "model_quant.onnx"},
+                {"role": "tokenizer", "path": "tokens.json"},
+                {"role": "other", "path": "am.mvn"},
+                {"role": "vad", "path": "silero_vad.onnx"},
+            ],
+        )
+        sup = EngineSupervisor(self.store, helpers.FakeProcess, host_api=host, start_timeout=2.0)
+        with self.assertRaises(StoreError) as raised:
+            sup.start_instance("host-onnxruntime", ["sv-small"])
+        self.assertEqual(raised.exception.code, "SERVICE_FAILED")
+        snaps = sup.snapshot()
+        self.assertEqual(len(snaps), 1)
+        self.assertEqual(snaps[0]["status"], "failed")
+
     def test_mili_tts_start_loads_host_session_without_child(self):
         host = helpers.FakeHostApi()
         make_model(

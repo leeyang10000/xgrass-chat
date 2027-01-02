@@ -1,7 +1,7 @@
 {
   "id": "local-models",
   "name": "Local Models",
-  "version": "0.1.26",
+  "version": "0.1.27",
   "description": "Manage local models on every desktop host: mili-tts and SenseVoice as catalog models, built-in host runtimes, official llama.cpp / audio.cpp / stable-diffusion.cpp packages, Hugging Face and ModelScope weights, and loopback inference services.",
   "i18n": {
     "zh": {

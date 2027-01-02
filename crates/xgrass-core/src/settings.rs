@@ -320,6 +320,8 @@ pub struct Settings {
     /// Speak assistant replies with on-device TTS when a turn finishes.
     /// Absent means false.
     pub auto_tts: Option<bool>,
+    /// Send the composer draft when voice input stops. Absent means false.
+    pub auto_asr_send: Option<bool>,
 }
 
 impl Settings {
@@ -442,6 +444,9 @@ impl Settings {
         }
         if let Some(value) = patch.auto_tts {
             self.auto_tts = Some(value);
+        }
+        if let Some(value) = patch.auto_asr_send {
+            self.auto_asr_send = Some(value);
         }
 
         // Search settings need their own merge: `off` must erase the stored key
@@ -761,6 +766,11 @@ impl Settings {
     /// Speak assistant replies automatically; absent means off.
     pub fn auto_tts(&self) -> bool {
         self.auto_tts.unwrap_or(false)
+    }
+
+    /// Send the transcript when voice input stops; absent means off.
+    pub fn auto_asr_send(&self) -> bool {
+        self.auto_asr_send.unwrap_or(false)
     }
 
     /// Whether local thinking length/time caps are lifted, defaulting to true.

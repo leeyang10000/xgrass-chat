@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { useLocale } from "../../lib/locale";
+import { PreviewSkeleton } from "../../lib/skeleton";
 
 /** Row/column caps keep a huge workbook inside one responsive preview. */
 const MAX_ROWS = 200;
@@ -112,7 +113,7 @@ export function SpreadsheetPreview({ bytes }: { bytes: ArrayBuffer }) {
 
   if (error) return <div className="attachment-preview-note">{error}</div>;
   if (sheets.length === 0) {
-    return <div className="attachment-preview-note">{t("attachment.loading")}</div>;
+    return <PreviewSkeleton label={t("attachment.loading")} />;
   }
   const sheet = sheets[Math.min(active, sheets.length - 1)];
   return (

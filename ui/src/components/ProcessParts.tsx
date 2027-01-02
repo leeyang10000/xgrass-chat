@@ -820,7 +820,7 @@ export function MessageActions({
           </button>
           <button
             type="button"
-            className="action-button action-icon"
+            className={`action-button action-icon${speaking ? " tts-speaking" : ""}`}
             aria-label={speakLabel}
             title={speakLabel}
             aria-pressed={speaking}
@@ -831,9 +831,9 @@ export function MessageActions({
             }}
           >
             <Icon
-              name={speakingBusy ? "loader" : speaking ? "stopSpeak" : "speak"}
+              name={speaking ? "stopSpeak" : "speak"}
               size={16}
-              className={speakingBusy ? "spin" : undefined}
+              className={speaking ? "tts-speaking-icon" : undefined}
             />
           </button>
         </>

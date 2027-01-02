@@ -12,7 +12,7 @@ import { ingestTaskQuote } from "../lib/taskQuoteSink";
  */
 
 const EXCLUDED_ANCESTOR_SELECTOR =
-  "[hidden], [inert], [data-text-interaction-exclude], .composer-wrap, [data-selection-action-bar]";
+  "[hidden], [inert], [data-text-interaction-exclude], .composer-wrap, [data-selection-action-bar], .turn-process, .turn-process-sticky";
 
 const PROJECTED_BLOCK_TAGS = new Set([
   "ADDRESS", "ARTICLE", "ASIDE", "BLOCKQUOTE", "DD", "DIV", "DL", "DT",
@@ -193,6 +193,56 @@ function sourceOf(node: Node): HTMLElement | null {
   return node.parentElement?.closest<HTMLElement>("[data-text-interaction-source]") ?? null;
 }
 
+function admittedSource(node: Node): HTMLElement | null {
+  const source = sourceOf(node);
+  if (source === null || source.closest(EXCLUDED_ANCESTOR_SELECTOR) !== null) {
+    return null;
+  }
+  return source;
+}
+
+/** Double/triple-click often lands the caret in chrome (quote mark, next fold). */
+function sourceForRange(range: Range): HTMLElement | null {
+  const startSource = admittedSource(range.startContainer);
+  if (startSource) return startSource;
+  const endSource = admittedSource(range.endContainer);
+  if (endSource) return endSource;
+  const ancestor =
+    range.commonAncestorContainer.nodeType === Node.ELEMENT_NODE
+      ? (range.commonAncestorContainer as Element)
+      : range.commonAncestorContainer.parentElement;
+  if (ancestor === null) return null;
+  if (
+    ancestor instanceof HTMLElement &&
+    ancestor.matches("[data-text-interaction-source]") &&
+    ancestor.closest(EXCLUDED_ANCESTOR_SELECTOR) === null
+  ) {
+    return ancestor;
+  }
+  for (const source of ancestor.querySelectorAll<HTMLElement>(
+    "[data-text-interaction-source]",
+  )) {
+    if (source.closest(EXCLUDED_ANCESTOR_SELECTOR) !== null) continue;
+    if (range.intersectsNode(source)) return source;
+  }
+  return null;
+}
+
+function clampRangeToSource(range: Range, source: HTMLElement): Range | null {
+  const next = range.cloneRange();
+  const bounds = source.ownerDocument.createRange();
+  bounds.selectNodeContents(source);
+  if (next.compareBoundaryPoints(Range.END_TO_START, bounds) <= 0) return null;
+  if (next.compareBoundaryPoints(Range.START_TO_END, bounds) >= 0) return null;
+  if (next.compareBoundaryPoints(Range.START_TO_START, bounds) < 0) {
+    next.setStart(bounds.startContainer, bounds.startOffset);
+  }
+  if (next.compareBoundaryPoints(Range.END_TO_END, bounds) > 0) {
+    next.setEnd(bounds.endContainer, bounds.endOffset);
+  }
+  return next.collapsed ? null : next;
+}
+
 interface ActiveSelection {
   source: HTMLElement;
   range: Range;
@@ -207,33 +257,21 @@ function readTextSelection(
     return null;
   }
   const selected = selection.getRangeAt(0);
-  const source = sourceOf(selected.startContainer);
-  if (
-    source === null ||
-    !root.contains(source) ||
-    source.closest(EXCLUDED_ANCESTOR_SELECTOR) !== null
-  ) {
-    return null;
-  }
-  // Triple-click at a paragraph's end can place the end just past the source;
-  // clamp it back when only whitespace lies between.
-  let range = selected;
-  if (!source.contains(selected.endContainer)) {
-    const tail = selected.cloneRange();
-    tail.setStart(source, source.childNodes.length);
-    if (tail.toString().trim() !== "") return null;
-    range = selected.cloneRange();
-    range.setEnd(source, source.childNodes.length);
-    if (range.collapsed) return null;
-  }
-  if (sourceOf(range.endContainer) !== source) return null;
+  const source = sourceForRange(selected);
+  if (source === null || !root.contains(source)) return null;
+  // Double-click / CJK select-all often overshoots into the next fold bar.
+  // Keep the overlapping quoteable text instead of dropping the whole range.
+  const range = clampRangeToSource(selected, source);
+  if (range === null) return null;
   const projection = projectedFragment(source);
   const start = projectedOffset(projection, range.startContainer, range.startOffset);
   const end = projectedOffset(projection, range.endContainer, range.endOffset);
   if (start === null || end === null) return null;
-  const text = projection.text.slice(start, end).trim();
+  const from = Math.min(start, end);
+  const to = Math.max(start, end);
+  const text = projection.text.slice(from, to).trim();
   if (text === "") return null;
-  return { source, range: range.cloneRange(), text };
+  return { source, range, text };
 }
 
 interface Bounds {
@@ -332,13 +370,18 @@ export function QuoteSelection({
 
     const pointerDown = (event: PointerEvent) => {
       if (insideSurface(event)) return;
-      dismiss();
+      // Click 2/3 of a double/triple-click creates the range; don't clear it.
+      if (event.detail < 2) dismiss();
       selectionChangedDuringGesture = false;
       pointerSelecting =
         event.button === 0 && root.contains(event.target as Node);
     };
     const pointerUp = () => {
       if (!pointerSelecting) return;
+      pointerSelecting = false;
+      updateSelection();
+    };
+    const doubleClick = () => {
       pointerSelecting = false;
       updateSelection();
     };
@@ -378,6 +421,7 @@ export function QuoteSelection({
     document.addEventListener("selectionchange", selectionChange);
     document.addEventListener("pointerdown", pointerDown, true);
     document.addEventListener("pointerup", pointerUp);
+    document.addEventListener("dblclick", doubleClick);
     document.addEventListener("pointercancel", cancel);
     document.addEventListener("keydown", keyDown);
     document.addEventListener("keyup", keyUp);
@@ -386,6 +430,7 @@ export function QuoteSelection({
       document.removeEventListener("selectionchange", selectionChange);
       document.removeEventListener("pointerdown", pointerDown, true);
       document.removeEventListener("pointerup", pointerUp);
+      document.removeEventListener("dblclick", doubleClick);
       document.removeEventListener("pointercancel", cancel);
       document.removeEventListener("keydown", keyDown);
       document.removeEventListener("keyup", keyUp);

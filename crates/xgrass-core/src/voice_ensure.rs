@@ -46,15 +46,36 @@ impl VoiceKind {
             Self::Asr => "SenseVoice",
         }
     }
+
+    fn family(self) -> &'static str {
+        match self {
+            Self::Tts => "mili",
+            Self::Asr => "sensevoice",
+        }
+    }
+
+    fn engine(self) -> &'static str {
+        match self {
+            Self::Tts => "mili-tts",
+            Self::Asr => "onnxruntime",
+        }
+    }
 }
 
 pub(crate) async fn ensure(service: &ChatService, kind: VoiceKind) -> Result<Value, String> {
+    let started = Instant::now();
     if voice_host_ready(service, kind).await {
-        return Ok(with_prepared(voice_status(service, kind).await, false));
+        return Ok(with_prepared(
+            voice_status(service, kind).await,
+            started.elapsed() > Duration::from_millis(300),
+        ));
     }
-    let _guard = service.voice_ensure_lock().lock().await;
+    let _guard = service.voice_ensure_lock(kind).lock().await;
     if voice_host_ready(service, kind).await {
-        return Ok(with_prepared(voice_status(service, kind).await, false));
+        return Ok(with_prepared(
+            voice_status(service, kind).await,
+            started.elapsed() > Duration::from_millis(300),
+        ));
     }
 
     start_local_models(service).await?;
@@ -62,7 +83,7 @@ pub(crate) async fn ensure(service: &ChatService, kind: VoiceKind) -> Result<Val
     let port = wait_gateway_port(service).await?;
     wait_app_state(&client, port).await?;
     let model_id = ensure_catalog_model(&client, port, kind).await?;
-    ensure_engine(&client, port, kind, &model_id).await?;
+    ensure_engine(service, &client, port, kind, &model_id).await?;
     wait_host_ready(service, kind).await?;
     Ok(with_prepared(voice_status(service, kind).await, true))
 }
@@ -74,10 +95,18 @@ fn with_prepared(mut status: Value, prepared: bool) -> Value {
     status
 }
 
-async fn voice_host_ready(service: &ChatService, kind: VoiceKind) -> bool {
-    let status = voice_status(service, kind).await;
+fn status_loaded(status: &Value) -> bool {
     status.get("loaded").and_then(Value::as_bool) == Some(true)
         || status.get("ready").and_then(Value::as_bool) == Some(true)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn status_busy(status: &Value) -> bool {
+    status.get("busy").and_then(Value::as_bool) == Some(true)
+}
+
+async fn voice_host_ready(service: &ChatService, kind: VoiceKind) -> bool {
+    status_loaded(&voice_status(service, kind).await)
 }
 
 async fn voice_status(service: &ChatService, kind: VoiceKind) -> Value {
@@ -128,7 +157,9 @@ async fn ensure_catalog_model(
     kind: VoiceKind,
 ) -> Result<String, String> {
     let catalog_id = kind.catalog_id();
-    if let Some(model_id) = ready_catalog_model_id(&state_models(client, port).await?, catalog_id) {
+    if let Some(model_id) =
+        ready_catalog_model_id(&state_models(client, port).await?, catalog_id, kind)
+    {
         return Ok(model_id);
     }
 
@@ -153,31 +184,40 @@ async fn ensure_catalog_model(
         DOWNLOAD_WAIT,
         &format!("{} download did not finish", kind.label()),
         || async {
-            ready_catalog_model_id(&state_models(client, port).await.ok()?, catalog_id)
+            ready_catalog_model_id(&state_models(client, port).await.ok()?, catalog_id, kind)
         },
     )
     .await
 }
 
 async fn ensure_engine(
+    service: &ChatService,
     client: &reqwest::Client,
     port: u16,
     kind: VoiceKind,
     model_id: &str,
 ) -> Result<(), String> {
     let runtime_id = kind.runtime_id();
-    if instance_ready(&engine_instances(client, port).await?, runtime_id, model_id) {
+    if instance_ready(&engine_instances(client, port).await?, runtime_id, model_id)
+        || voice_host_ready(service, kind).await
+    {
         return Ok(());
     }
     if let Some(instance) = matching_instance(&engine_instances(client, port).await?, runtime_id, model_id)
     {
         let status = instance.get("status").and_then(Value::as_str).unwrap_or("");
         if status == "starting" {
-            wait_instance_ready(client, port, runtime_id, model_id, kind.label()).await?;
+            wait_engine_ready(service, client, port, kind, model_id).await?;
             return Ok(());
         }
     }
 
+    tracing::info!(
+        runtime_id,
+        model_id,
+        "voice ensure starting {}",
+        kind.label()
+    );
     let started = rpc(
         client,
         port,
@@ -197,19 +237,30 @@ async fn ensure_engine(
         }
         Err(error) => return Err(format!("start {}: {error}", kind.label())),
     }
-    wait_instance_ready(client, port, runtime_id, model_id, kind.label()).await
+    wait_engine_ready(service, client, port, kind, model_id).await
 }
 
-async fn wait_instance_ready(
+async fn wait_engine_ready(
+    service: &ChatService,
     client: &reqwest::Client,
     port: u16,
-    runtime_id: &str,
+    kind: VoiceKind,
     model_id: &str,
-    label: &str,
 ) -> Result<(), String> {
+    let runtime_id = kind.runtime_id();
+    let label = kind.label();
     let deadline = Instant::now() + START_WAIT;
     loop {
-        let instances = engine_instances(client, port).await?;
+        if voice_host_ready(service, kind).await {
+            return Ok(());
+        }
+        let instances = match engine_instances(client, port).await {
+            Ok(value) => value,
+            Err(error) => {
+                warn!("{label} engine status: {error}");
+                json!([])
+            }
+        };
         if instance_ready(&instances, runtime_id, model_id) {
             return Ok(());
         }
@@ -406,11 +457,30 @@ pub(crate) fn catalog_model_id(models: &Value, catalog_id: &str) -> Option<Strin
     })
 }
 
-pub(crate) fn ready_catalog_model_id(models: &Value, catalog_id: &str) -> Option<String> {
+fn model_matches_catalog(model: &Value, catalog_id: &str, kind: VoiceKind) -> bool {
+    if model.get("catalog_id").and_then(Value::as_str) == Some(catalog_id) {
+        return true;
+    }
+    let id = model
+        .get("id")
+        .or_else(|| model.get("model_id"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if id == catalog_id || id.starts_with(&format!("{catalog_id}-")) {
+        return true;
+    }
+    model.get("family").and_then(Value::as_str) == Some(kind.family())
+        && model.get("engine").and_then(Value::as_str) == Some(kind.engine())
+}
+
+pub(crate) fn ready_catalog_model_id(
+    models: &Value,
+    catalog_id: &str,
+    kind: VoiceKind,
+) -> Option<String> {
     catalog_models(models).find_map(|model| {
-        let matches = model.get("catalog_id").and_then(Value::as_str) == Some(catalog_id);
         let ready = model.get("status").and_then(Value::as_str) == Some("ready");
-        (matches && ready)
+        (ready && model_matches_catalog(model, catalog_id, kind))
             .then(|| {
                 model
                     .get("id")
@@ -455,19 +525,57 @@ mod tests {
     }
 
     #[test]
+    fn busy_status_is_not_ready() {
+        assert!(status_loaded(&json!({"loaded": true})));
+        assert!(status_loaded(&json!({"ready": true, "loaded": false})));
+        assert!(!status_loaded(
+            &json!({"busy": true, "loaded": false, "ready": false})
+        ));
+        assert!(status_busy(&json!({"busy": true})));
+        assert!(!status_busy(&json!({"busy": false, "loaded": true})));
+    }
+
+    #[test]
     fn picks_ready_catalog_model() {
         let models = json!([
             {"id": "tts-1", "catalog_id": "mili-tts", "status": "ready"},
             {"id": "sv-1", "catalog_id": "sensevoice-small", "status": "downloading"}
         ]);
         assert_eq!(
-            ready_catalog_model_id(&models, "mili-tts").as_deref(),
+            ready_catalog_model_id(&models, "mili-tts", VoiceKind::Tts).as_deref(),
             Some("tts-1")
         );
-        assert_eq!(ready_catalog_model_id(&models, "sensevoice-small"), None);
+        assert_eq!(
+            ready_catalog_model_id(&models, "sensevoice-small", VoiceKind::Asr),
+            None
+        );
         assert_eq!(
             catalog_model_id(&models, "sensevoice-small").as_deref(),
             Some("sv-1")
+        );
+    }
+
+    #[test]
+    fn picks_ready_asr_model_without_catalog_id() {
+        let models = json!([{
+            "id": "sensevoice-small-abc123",
+            "engine": "onnxruntime",
+            "family": "sensevoice",
+            "status": "ready"
+        }]);
+        assert_eq!(
+            ready_catalog_model_id(&models, "sensevoice-small", VoiceKind::Asr).as_deref(),
+            Some("sensevoice-small-abc123")
+        );
+        let by_family = json!([{
+            "id": "sv-custom",
+            "engine": "onnxruntime",
+            "family": "sensevoice",
+            "status": "ready"
+        }]);
+        assert_eq!(
+            ready_catalog_model_id(&by_family, "sensevoice-small", VoiceKind::Asr).as_deref(),
+            Some("sv-custom")
         );
     }
 

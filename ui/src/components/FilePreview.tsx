@@ -14,6 +14,7 @@ import {
 import { HarnessError } from "../harnessClient";
 import { useLocale } from "../lib/locale";
 import { toast } from "../lib/toast";
+import { PreviewSkeleton } from "../lib/skeleton";
 import { useClipboardCopy } from "../lib/useClipboardCopy";
 import {
   grammarLoadCount,
@@ -493,7 +494,7 @@ export function FilePreview({
         }
         return <div className="attachment-preview-note">{error}</div>;
       }
-      if (!bytes) return <div className="attachment-preview-note">{t("attachment.loading")}</div>;
+      if (!bytes) return <PreviewSkeleton label={t("attachment.loading")} />;
       if (kind === "pdf") return <PdfPreview bytes={bytes} />;
       if (kind === "docx") return <DocxPreview bytes={bytes} />;
       if (kind === "xlsx") return <SpreadsheetPreview bytes={bytes} />;

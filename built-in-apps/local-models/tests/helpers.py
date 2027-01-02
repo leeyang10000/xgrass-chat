@@ -36,6 +36,9 @@ class FakeHostApi:
         self.loaded_tts = {}
         self.tts_voice = "suqing"
         self.onnx_error = None
+        self.onnx_load_hold = False
+        self.onnx_load_entered = threading.Event()
+        self.onnx_load_release = threading.Event()
 
     def asr_url(self):
         return "http://127.0.0.1:9/api/asr"
@@ -85,6 +88,9 @@ class FakeHostApi:
             raise HostApiError("UNSUPPORTED", f"unknown capability {capability}")
 
     def onnx_load(self, payload):
+        self.onnx_load_entered.set()
+        if self.onnx_load_hold:
+            self.onnx_load_release.wait(timeout=5)
         return self.request("onnx.load", "POST", payload, timeout=135.0)
 
     def onnx_unload(self, payload):

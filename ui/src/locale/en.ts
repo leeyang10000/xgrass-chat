@@ -11,6 +11,7 @@ export const en: Record<LocaleKey, string> = {
   "tts.needModel": "Start mili-tts in Local Models first, then try speaking again",
   "tts.preparing": "Downloading and starting the speech model, please wait",
   "tts.ready": "Speech model is ready",
+  "toast.close": "Dismiss notification",
   "connection.keychainReadFailed":
     "Could not read sign-in information from the keychain. Retry reading, or sign in again.",
   "connection.keychainCancelled":
@@ -167,6 +168,8 @@ export const en: Record<LocaleKey, string> = {
   "settings.nav.voice": "Voice",
   "settings.voice.autoTts.title": "Auto-speak replies",
   "settings.voice.autoTts.description": "Speak assistant replies with on-device TTS when a turn finishes",
+  "settings.voice.autoAsrSend.title": "Send after dictation",
+  "settings.voice.autoAsrSend.description": "When you stop voice input, send the transcript as a message",
   "settings.nav.auth": "Auth",
   "settings.authUnavailable": "Connect to a node to use this settings section",
   "settings.nav.proxy": "Proxy",

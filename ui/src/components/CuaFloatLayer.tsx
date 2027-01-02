@@ -25,6 +25,7 @@ import {
   pointerSourceSize,
 } from "../lib/cuaPreviewPointer";
 import { useLocale } from "../lib/locale";
+import { CuaPreviewSkeleton } from "../lib/skeleton";
 
 interface Placement {
   x: number;
@@ -435,9 +436,7 @@ export function CuaFloatLayer({
                   </div>
                 </div>
               ) : preview.state !== "live" || preview.revision === 0 ? (
-                <div className="cua-float-message" role="status">
-                  {t("cuaPreview.loading")}
-                </div>
+                <CuaPreviewSkeleton label={t("cuaPreview.loading")} />
               ) : (
                 <>
                   <img

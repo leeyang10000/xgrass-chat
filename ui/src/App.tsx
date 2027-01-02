@@ -99,6 +99,7 @@ import { detectPalette } from "./lib/palettes";
 import { detectTheme } from "./lib/theme";
 import { detectLocale } from "./locale/translate";
 import { useLocale } from "./lib/locale";
+import { TranscriptSkeleton } from "./lib/skeleton";
 import {
   detectTaskSidebarOpen,
   mergeTaskCards,
@@ -563,6 +564,7 @@ export default function App() {
   );
   const [previewMode, setPreviewMode] = useState<PreviewMode>(DEFAULT_PREVIEW_MODE);
   const [autoTts, setAutoTts] = useState(false);
+  const [autoAsrSend, setAutoAsrSend] = useState(false);
   const [dialogPreview, setDialogPreview] = useState<PreviewSource | null>(null);
   const [skills, setSkills] = useState<SkillInfo[]>([]);
   const [approvalQueue, setApprovalQueue] = useState<ApprovalAsk[]>([]);
@@ -665,6 +667,7 @@ export default function App() {
     setCodeBlockCollapsed(normalizeCodeBlockCollapsed(settings.codeBlockCollapsed));
     setPreviewMode(normalizePreviewMode(settings.previewMode));
     setAutoTts(settings.autoTts === true);
+    setAutoAsrSend(settings.autoAsrSend === true);
   }, []);
 
   // A 401 on a remembered LAN node behaves like a wrong Wi-Fi password:
@@ -3319,7 +3322,7 @@ export default function App() {
             </div>
           ) : null}
           {!loaded && !historyError ? (
-            <div className="loading">{t("app.loading")}</div>
+            <TranscriptSkeleton label={t("app.loading")} />
           ) : null}
           {loaded && historyError ? (
             <div className="transcript-error" role="alert">
@@ -3414,6 +3417,7 @@ export default function App() {
             closeTask();
             handleOpenLibraryTask(id);
           }}
+          autoAsrSend={autoAsrSend}
         />
       ) : (
         <>
@@ -3450,6 +3454,7 @@ export default function App() {
         planActive={mode.active}
         onEnterPlan={() => void changeMode(true)}
         onExitPlan={() => void changeMode(false)}
+        autoAsrSend={autoAsrSend}
       />
       </div>
       <CitationPanelHost />

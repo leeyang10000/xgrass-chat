@@ -1,4 +1,4 @@
-export type ToastKind = "success" | "error" | "info";
+export type ToastKind = "success" | "error" | "info" | "warning" | "loading";
 
 export interface ToastItem {
   id: number;
@@ -6,8 +6,15 @@ export interface ToastItem {
   text: string;
 }
 
+export interface ToastPatch {
+  kind?: ToastKind;
+  text?: string;
+  durationMs?: number;
+}
+
 export interface ToastStore {
   show(kind: ToastKind, text: string, durationMs?: number): number | null;
+  update(id: number, patch: ToastPatch): boolean;
   dismiss(id: number): void;
   subscribe(listener: () => void): () => void;
   getSnapshot(): ToastItem[];
@@ -15,6 +22,18 @@ export interface ToastStore {
 
 const DEFAULT_DURATION_MS = 2400;
 const DEFAULT_MAX = 3;
+
+function armTimer(
+  timers: Map<number, ReturnType<typeof setTimeout>>,
+  dismiss: (id: number) => void,
+  id: number,
+  durationMs: number,
+) {
+  if (durationMs <= 0) return;
+  const timer = setTimeout(() => dismiss(id), durationMs);
+  (timer as unknown as { unref?: () => void }).unref?.();
+  timers.set(id, timer);
+}
 
 /** A tiny in-memory toast queue: newest last, capped, auto-dismissing. */
 export function createToastStore(options?: {
@@ -56,15 +75,29 @@ export function createToastStore(options?: {
       clearTimer(dropped.id);
     }
     items = next;
-    const timer = setTimeout(() => dismiss(item.id), durationMs ?? duration);
-    (timer as unknown as { unref?: () => void }).unref?.();
-    timers.set(item.id, timer);
+    armTimer(timers, dismiss, item.id, durationMs ?? (kind === "loading" ? 0 : duration));
     emit();
     return item.id;
   };
 
+  const update = (id: number, patch: ToastPatch) => {
+    const current = items.find((item) => item.id === id);
+    if (!current) return false;
+    const text = patch.text ?? current.text;
+    if (!text.trim()) return false;
+    const kind = patch.kind ?? current.kind;
+    items = items.map((item) => (item.id === id ? { ...item, kind, text } : item));
+    clearTimer(id);
+    const nextDuration =
+      patch.durationMs ?? (kind === "loading" ? 0 : duration);
+    armTimer(timers, dismiss, id, nextDuration);
+    emit();
+    return true;
+  };
+
   return {
     show,
+    update,
     dismiss,
     subscribe(listener) {
       listeners.add(listener);
@@ -87,6 +120,16 @@ export const toast = {
   },
   info(text: string, durationMs?: number) {
     return toastStore.show("info", text, durationMs);
+  },
+  warning(text: string, durationMs?: number) {
+    return toastStore.show("warning", text, durationMs);
+  },
+  loading(text: string) {
+    return toastStore.show("loading", text, 0);
+  },
+  update(id: number | null | undefined, patch: ToastPatch) {
+    if (id == null) return false;
+    return toastStore.update(id, patch);
   },
   dismiss(id: number | null | undefined) {
     if (id == null) return;

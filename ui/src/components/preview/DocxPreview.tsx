@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { useLocale } from "../../lib/locale";
+import { PreviewSkeleton } from "../../lib/skeleton";
 
 const ALLOWED_TAGS = new Set([
   "A", "B", "BLOCKQUOTE", "BR", "CAPTION", "CODE", "DD", "DEL", "DIV", "DL", "DT",
@@ -94,7 +95,7 @@ export function DocxPreview({ bytes }: { bytes: ArrayBuffer }) {
   const rendered = useMemo(() => ({ __html: html }), [html]);
 
   if (error) return <div className="attachment-preview-note">{error}</div>;
-  if (!html) return <div className="attachment-preview-note">{t("attachment.loading")}</div>;
+  if (!html) return <PreviewSkeleton label={t("attachment.loading")} />;
   return (
     <div
       className="attachment-preview-docx"

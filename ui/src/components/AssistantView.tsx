@@ -15,6 +15,7 @@ import type {
 } from "../types";
 import { Chevron } from "../icons";
 import { useLocale } from "../lib/locale";
+import { ProcessSkeleton } from "../lib/skeleton";
 import { usePresentationPolicy } from "../lib/presentation-context";
 import { lastTextBlockIndex, textsOwnedByProcess } from "../lib/processOwnedText";
 import { formatCountBuckets, processCounts } from "../process-titles";
@@ -441,6 +442,7 @@ export const AssistantView = memo(function AssistantView({
   const processBar = showProcessBar ? (
     <div
       className="turn-process-sticky"
+      data-text-interaction-exclude=""
       data-open={
         policy.foldCompletedTurns ? processOpen || undefined : true
       }
@@ -498,7 +500,7 @@ export const AssistantView = memo(function AssistantView({
         {processOpen &&
         (processLoading || entry.processPending) &&
         lastProcessIndex === -1 ? (
-          <div className="attachment-preview-note">{t("task.loadingProcess")}</div>
+          <ProcessSkeleton label={t("task.loadingProcess")} />
         ) : null}
 
         {blocks.map((block, index) => {

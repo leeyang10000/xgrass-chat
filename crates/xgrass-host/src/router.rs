@@ -1068,6 +1068,7 @@ struct AppearanceRequest {
     preview_mode: Option<String>,
     link_open: Option<String>,
     auto_tts: Option<bool>,
+    auto_asr_send: Option<bool>,
 }
 
 async fn apply_appearance(
@@ -1096,10 +1097,10 @@ async fn apply_appearance(
         request.link_open,
     ) {
         Ok(value) => {
-            if request.auto_tts.is_none() {
+            if request.auto_tts.is_none() && request.auto_asr_send.is_none() {
                 (StatusCode::OK, Json(value))
             } else {
-                match state.service.save_voice(request.auto_tts) {
+                match state.service.save_voice(request.auto_tts, request.auto_asr_send) {
                     Ok(value) => (StatusCode::OK, Json(value)),
                     Err(error) => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))),
                 }

@@ -556,8 +556,10 @@ struct Inner {
     /// Serializes idle background writes with `flush_pending_log_idle` so two
     /// paths never open the same session log as writers at once.
     idle_write_lock: tokio::sync::Mutex<()>,
-    /// One Local Models download/start at a time for chat TTS/ASR auto-ensure.
-    voice_ensure_lock: tokio::sync::Mutex<()>,
+    /// One Local Models download/start at a time per voice kind. TTS and ASR
+    /// use different host engines, so a TTS wait must not block mic ensure.
+    tts_ensure_lock: tokio::sync::Mutex<()>,
+    asr_ensure_lock: tokio::sync::Mutex<()>,
 }
 
 #[derive(Clone)]
@@ -834,7 +836,8 @@ impl ChatService {
                 preview_cache: crate::task_preview::TaskPreviewCache::new(),
                 compaction_jobs: Mutex::new(CompactionJobsState::default()),
                 idle_write_lock: tokio::sync::Mutex::new(()),
-                voice_ensure_lock: tokio::sync::Mutex::new(()),
+                tts_ensure_lock: tokio::sync::Mutex::new(()),
+                asr_ensure_lock: tokio::sync::Mutex::new(()),
             }),
         };
         service.publish_host_settings();
@@ -1097,6 +1100,7 @@ impl ChatService {
             "linkOpen": stored.link_open_name(),
             "ttsVoice": stored.tts_voice_name(),
             "autoTts": stored.auto_tts(),
+            "autoAsrSend": stored.auto_asr_send(),
             "contextSizeK": stored.context_size_k(),
             "workerContextSizeK": stored.worker_context_size_k(),
             "appSplitRatio": stored.app_split_ratio_value(),
@@ -1140,8 +1144,14 @@ impl ChatService {
         }
     }
 
-    pub(crate) fn voice_ensure_lock(&self) -> &tokio::sync::Mutex<()> {
-        &self.inner.voice_ensure_lock
+    pub(crate) fn voice_ensure_lock(
+        &self,
+        kind: crate::voice_ensure::VoiceKind,
+    ) -> &tokio::sync::Mutex<()> {
+        match kind {
+            crate::voice_ensure::VoiceKind::Tts => &self.inner.tts_ensure_lock,
+            crate::voice_ensure::VoiceKind::Asr => &self.inner.asr_ensure_lock,
+        }
     }
 
     pub async fn tts_ensure(&self) -> Result<Value, String> {
@@ -1365,10 +1375,17 @@ impl ChatService {
         Ok(self.settings())
     }
 
-    pub fn save_voice(&self, auto_tts: Option<bool>) -> Result<Value, String> {
+    pub fn save_voice(
+        &self,
+        auto_tts: Option<bool>,
+        auto_asr_send: Option<bool>,
+    ) -> Result<Value, String> {
         let mut settings = self.inner.settings.read().expect("settings lock").clone();
         if let Some(value) = auto_tts {
             settings.auto_tts = Some(value);
+        }
+        if let Some(value) = auto_asr_send {
+            settings.auto_asr_send = Some(value);
         }
         Settings::save(&self.inner.db, &settings)?;
         *self.inner.settings.write().expect("settings lock") = settings;
@@ -13056,14 +13073,25 @@ mod tests {
         let (service, root) = test_service("auto-tts").await;
         assert_eq!(service.settings()["autoTts"], false);
 
-        let saved = service.save_voice(Some(true)).unwrap();
+        let saved = service.save_voice(Some(true), None).unwrap();
         assert_eq!(saved["autoTts"], true);
+        assert_eq!(saved["autoAsrSend"], false);
 
-        let saved = service.save_voice(None).unwrap();
+        let saved = service.save_voice(None, None).unwrap();
         assert_eq!(saved["autoTts"], true);
+        assert_eq!(saved["autoAsrSend"], false);
 
-        let saved = service.save_voice(Some(false)).unwrap();
+        let saved = service.save_voice(None, Some(true)).unwrap();
+        assert_eq!(saved["autoTts"], true);
+        assert_eq!(saved["autoAsrSend"], true);
+
+        let saved = service.save_voice(Some(false), None).unwrap();
         assert_eq!(saved["autoTts"], false);
+        assert_eq!(saved["autoAsrSend"], true);
+
+        let saved = service.save_voice(Some(false), Some(false)).unwrap();
+        assert_eq!(saved["autoTts"], false);
+        assert_eq!(saved["autoAsrSend"], false);
         let _ = std::fs::remove_dir_all(root);
     }
 

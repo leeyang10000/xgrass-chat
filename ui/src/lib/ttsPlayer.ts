@@ -136,14 +136,16 @@ export async function speakText(text: string, key: string) {
   }
   const token = ++generation;
   try {
-    await withVoiceEnsure(
+    const ensured = await withVoiceEnsure(
       () => transport.ttsEnsure(),
       {
         preparing: translate(detectLocale(), "tts.preparing"),
         ready: translate(detectLocale(), "tts.ready"),
       },
+      () => transport.ttsStatus(),
     );
     if (token !== generation) return;
+    if (ensured.prepared) return;
     busy = true;
     playing = false;
     activeKey = key;

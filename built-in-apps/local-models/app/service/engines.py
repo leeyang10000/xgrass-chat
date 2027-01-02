@@ -634,39 +634,45 @@ class EngineSupervisor:
             if engine in (ONNX_ENGINE, MILI_TTS_ENGINE):
                 if self.host_api is None:
                     raise StoreError("SERVICE_FAILED", "host API is not configured")
-                try:
-                    if engine == ONNX_ENGINE:
-                        files = sensevoice_host_files(self.store, model_ids[0], model_manifests[0][1])
-                        self.host_api.onnx_load(
-                            {
-                                "modelId": model_ids[0],
-                                "family": SENSEVOICE_FAMILY,
-                                "mode": "asr",
-                                "files": files,
-                            }
-                        )
-                        addresses = {"asr": asr_url, "primary": asr_url}
-                    else:
-                        files = mili_tts_host_files(self.store, model_ids[0], model_manifests[0][1])
-                        self.host_api.tts_load(
-                            {
-                                "modelId": model_ids[0],
-                                "files": files,
-                            }
-                        )
-                        addresses = {"tts": tts_url, "primary": tts_url}
-                except HostApiError as exc:
-                    raise StoreError(exc.code or "SERVICE_FAILED", exc.message or "host load failed") from None
-                except AttributeError:
-                    raise StoreError("SERVICE_FAILED", "host API cannot load this engine") from None
+                # Validate files before the instance is visible so a bad catalog
+                # never shows 启动中. Host load itself can take tens of seconds;
+                # register starting first so the UI and chat auto-ensure see it.
+                if engine == ONNX_ENGINE:
+                    files = sensevoice_host_files(self.store, model_ids[0], model_manifests[0][1])
+                    load_body = {
+                        "modelId": model_ids[0],
+                        "family": SENSEVOICE_FAMILY,
+                        "mode": "asr",
+                        "files": files,
+                    }
+                    addresses = {"asr": asr_url, "primary": asr_url}
+                else:
+                    files = mili_tts_host_files(self.store, model_ids[0], model_manifests[0][1])
+                    load_body = {"modelId": model_ids[0], "files": files}
+                    addresses = {"tts": tts_url, "primary": tts_url}
                 instance.load_mode = "eager"
-                instance.loaded = True
-                instance.status = "ready"
-                instance.ready_at = now_iso()
-                instance.addresses = addresses
+                instance.loaded = False
+                instance.status = "starting"
                 instance.proc = None
                 with self._lock:
                     self.instances[instance_id] = instance
+                self._persist(instance)
+                try:
+                    if engine == ONNX_ENGINE:
+                        self.host_api.onnx_load(load_body)
+                    else:
+                        self.host_api.tts_load(load_body)
+                except HostApiError as exc:
+                    self._fail_instance(instance, exc.code or "SERVICE_FAILED", exc.message or "host load failed")
+                    raise StoreError(exc.code or "SERVICE_FAILED", exc.message or "host load failed") from None
+                except AttributeError:
+                    self._fail_instance(instance, "SERVICE_FAILED", "host API cannot load this engine")
+                    raise StoreError("SERVICE_FAILED", "host API cannot load this engine") from None
+                with instance.state_lock:
+                    instance.loaded = True
+                    instance.status = "ready"
+                    instance.ready_at = now_iso()
+                    instance.addresses = addresses
                 self._persist(instance)
                 thread = threading.Thread(
                     target=self._monitor_host_session,
@@ -863,6 +869,17 @@ class EngineSupervisor:
                 addresses[key] = base + prefix
             return True, {"addresses": addresses, "load_mode": "eager", "loaded": True}
         raise EngineProbeFailure("MODEL_INCOMPATIBLE", "unsupported engine")
+
+    def _fail_instance(self, instance: Instance, code: str, message: str) -> None:
+        with instance.state_lock:
+            if instance.status in ("stopped", "failed"):
+                return
+            instance.status = "failed"
+            instance.error = {"code": code, "message": message}
+            instance.addresses = {}
+            instance.loaded = False
+            instance.stopped_at = now_iso()
+        self._persist(instance)
 
     def _monitor_host_session(self, instance: Instance) -> None:
         while not instance.stop_event.is_set():

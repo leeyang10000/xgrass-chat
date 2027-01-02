@@ -32,6 +32,7 @@ import { citationsFromDetails, mergeCitations } from "../citations";
 import { presentedFilesFrom, presentedFromDetails, stampPresentedTaskId } from "../present";
 import { useFollowScroll } from "../lib/useFollowScroll";
 import { useLocale } from "../lib/locale";
+import { TranscriptSkeleton } from "../lib/skeleton";
 import {
   dialogPortalTarget,
   useDialogChrome,
@@ -256,6 +257,7 @@ export function TaskPreview({
   approval = null,
   pendingApproval = null,
   onAnswerApproval = () => {},
+  autoAsrSend = false,
 }: {
   taskId: number;
   hint?: TaskPreviewHint;
@@ -265,6 +267,7 @@ export function TaskPreview({
   approval?: ApprovalAsk | null;
   pendingApproval?: ApprovalPending | null;
   onAnswerApproval?: (allowed: boolean, always?: boolean) => void;
+  autoAsrSend?: boolean;
 }) {
   const { t } = useLocale();
   const tRef = useRef(t);
@@ -1632,7 +1635,7 @@ export function TaskPreview({
             >
               <div className="task-preview-transcript" ref={messagesRef}>
                 {!full && !error ? (
-                  <div className="attachment-preview-note">{t("task.loading")}</div>
+                  <TranscriptSkeleton label={t("task.loading")} />
                 ) : full ? (
                   transcript ?? (
                     <div className="attachment-preview-note">
@@ -1717,6 +1720,7 @@ export function TaskPreview({
               })}
               enableSkills
               scope="task"
+              autoAsrSend={autoAsrSend}
             />
           )}
             </div>

@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { useLocale } from "../../lib/locale";
+import { PreviewSkeleton } from "../../lib/skeleton";
 
 const MAX_SLIDES = 300;
 const MAX_IMAGES_PER_SLIDE = 8;
@@ -138,7 +139,7 @@ export function SlidesPreview({ bytes }: { bytes: ArrayBuffer }) {
 
   if (error) return <div className="attachment-preview-note">{error}</div>;
   if (slides.length === 0) {
-    return <div className="attachment-preview-note">{t("attachment.loading")}</div>;
+    return <PreviewSkeleton label={t("attachment.loading")} />;
   }
   return (
     <div className="attachment-preview-slides">

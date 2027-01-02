@@ -44,6 +44,7 @@ pub struct TtsHost {
     engine: tokio::sync::Mutex<TtsEngine>,
     clips: Mutex<HashMap<String, Clip>>,
     streams: Mutex<HashMap<String, StreamJob>>,
+    last_status: Mutex<Value>,
     playback: TtsPlayback,
     settings: Arc<std::sync::RwLock<Settings>>,
     db: Db,
@@ -67,6 +68,13 @@ impl TtsHost {
             engine: tokio::sync::Mutex::new(TtsEngine::new(cache_dir)),
             clips: Mutex::new(HashMap::new()),
             streams: Mutex::new(HashMap::new()),
+            last_status: Mutex::new(json!({
+                "engine": "mili-tts",
+                "repo": xgrass_tts::HF_REPO,
+                "ready": false,
+                "loaded": false,
+                "busy": false,
+            })),
             playback: TtsPlayback::new(),
             settings,
             db,
@@ -75,18 +83,46 @@ impl TtsHost {
     }
 
     pub async fn status_value(&self) -> Value {
-        let status = self.engine.lock().await.status();
         let voice = self.current_voice();
-        json!({
-            "engine": "mili-tts",
-            "repo": xgrass_tts::HF_REPO,
-            "voice": voice,
-            "ready": status.ready,
-            "loaded": status.loaded,
-            "modelId": status.model_id,
-            "voices": status.voices,
-            "files": status.files,
-        })
+        match self.engine.try_lock() {
+            Ok(engine) => {
+                let status = engine.status();
+                let value = json!({
+                    "engine": "mili-tts",
+                    "repo": xgrass_tts::HF_REPO,
+                    "voice": voice,
+                    "ready": status.ready,
+                    "loaded": status.loaded,
+                    "busy": false,
+                    "modelId": status.model_id,
+                    "voices": status.voices,
+                    "files": status.files,
+                });
+                if let Ok(mut last) = self.last_status.lock() {
+                    *last = value.clone();
+                }
+                value
+            }
+            Err(_) => {
+                let mut value = self
+                    .last_status
+                    .lock()
+                    .map(|last| last.clone())
+                    .unwrap_or_else(|_| {
+                        json!({
+                            "engine": "mili-tts",
+                            "repo": xgrass_tts::HF_REPO,
+                            "ready": false,
+                            "loaded": false,
+                        })
+                    });
+                if let Some(object) = value.as_object_mut() {
+                    object.insert("voice".into(), json!(voice));
+                    object.insert("busy".into(), json!(true));
+                }
+                value
+            }
+        }
     }
 
     pub fn current_voice(&self) -> String {
@@ -130,6 +166,19 @@ impl TtsHost {
             let mut engine = self.engine.lock().await;
             tokio::task::block_in_place(|| engine.load_from(paths))
                 .map_err(|error| AppError::new(codes::SERVICE_FAILED, error))?;
+            if let Ok(mut last) = self.last_status.lock() {
+                let status = engine.status();
+                *last = json!({
+                    "engine": "mili-tts",
+                    "repo": xgrass_tts::HF_REPO,
+                    "ready": status.ready,
+                    "loaded": status.loaded,
+                    "busy": false,
+                    "modelId": status.model_id,
+                    "voices": status.voices,
+                    "files": status.files,
+                });
+            }
         }
         Ok(json!({
             "modelId": model_id,
@@ -153,6 +202,19 @@ impl TtsHost {
         };
         if matches {
             engine.unload();
+        }
+        if let Ok(mut last) = self.last_status.lock() {
+            let status = engine.status();
+            *last = json!({
+                "engine": "mili-tts",
+                "repo": xgrass_tts::HF_REPO,
+                "ready": status.ready,
+                "loaded": status.loaded,
+                "busy": false,
+                "modelId": status.model_id,
+                "voices": status.voices,
+                "files": status.files,
+            });
         }
         Ok(json!({
             "modelId": model_id,
@@ -676,7 +738,44 @@ mod tests {
         let status = host.status_value().await;
         assert_eq!(status["engine"], "mili-tts");
         assert_eq!(status["ready"], false);
+        assert_eq!(status["busy"], false);
         assert_eq!(status["voice"], xgrass_tts::DEFAULT_VOICE);
+    }
+
+    #[tokio::test]
+    async fn status_reports_busy_without_waiting_on_the_engine_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("xgrass.db")).unwrap();
+        let settings = Arc::new(std::sync::RwLock::new(Settings::default()));
+        let (events, _) = crate::events::ChatEventBus::channel(8);
+        let host = TtsHost::new(dir.path().join("tts"), settings, db, events);
+        let _guard = host.engine.lock().await;
+        let status = host.status_value().await;
+        assert_eq!(status["busy"], true);
+        assert_eq!(status["loaded"], false);
+        assert_eq!(status["ready"], false);
+    }
+
+    #[tokio::test]
+    async fn busy_status_keeps_last_loaded_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("xgrass.db")).unwrap();
+        let settings = Arc::new(std::sync::RwLock::new(Settings::default()));
+        let (events, _) = crate::events::ChatEventBus::channel(8);
+        let host = TtsHost::new(dir.path().join("tts"), settings, db, events);
+        *host.last_status.lock().unwrap() = json!({
+            "engine": "mili-tts",
+            "ready": true,
+            "loaded": true,
+            "busy": false,
+            "modelId": "mili-1",
+        });
+        let _guard = host.engine.lock().await;
+        let status = host.status_value().await;
+        assert_eq!(status["busy"], true);
+        assert_eq!(status["loaded"], true);
+        assert_eq!(status["ready"], true);
+        assert_eq!(status["modelId"], "mili-1");
     }
 
     #[test]
