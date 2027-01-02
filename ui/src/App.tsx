@@ -3562,7 +3562,11 @@ function WindowControls() {
   const { t } = useLocale();
   const [maximized, setMaximized] = useState(false);
   const [fullscreen, setFullscreen] = useState(false);
-  const [chrome, setChrome] = useState({ radius: 0, squareWhenMaximized: false });
+  const [chrome, setChrome] = useState({
+    radius: 0,
+    squareWhenMaximized: false,
+    nativeCaptionButtons: document.documentElement.classList.contains("tauri-macos"),
+  });
 
   // Rust owns the radius: DWM on Windows, AppKit generation on macOS, 0 on
   // Linux. Until the command resolves (or if it fails) both CSS variables stay
@@ -3570,10 +3574,15 @@ function WindowControls() {
   useEffect(() => {
     const root = document.documentElement;
     let disposed = false;
-    void invoke<{ radius: number; squareWhenMaximized: boolean }>("window_chrome")
+    void invoke<{
+      radius: number;
+      squareWhenMaximized: boolean;
+      nativeCaptionButtons: boolean;
+    }>("window_chrome")
       .then((value) => {
         if (disposed) return;
         root.style.setProperty("--window-chrome-radius", `${value.radius}px`);
+        root.classList.toggle("tauri-macos", value.nativeCaptionButtons);
         setChrome(value);
       })
       .catch(() => {});
@@ -3625,6 +3634,8 @@ function WindowControls() {
   }, []);
 
   const win = getCurrentWindow();
+
+  if (chrome.nativeCaptionButtons) return null;
 
   return (
     <div className="window-controls">

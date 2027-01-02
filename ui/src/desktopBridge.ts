@@ -230,6 +230,7 @@ export async function startScreenshot(): Promise<void> {
 export async function windowChrome(): Promise<{
   radius: number;
   squareWhenMaximized: boolean;
+  nativeCaptionButtons: boolean;
 }> {
   requireTauri();
   return invoke("window_chrome");

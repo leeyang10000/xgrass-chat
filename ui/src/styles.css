@@ -483,6 +483,12 @@ html.tauri .app {
   z-index: 1300;
 }
 
+/* Native traffic lights sit in the leading 80px; keep HTML controls clear of them. */
+html.tauri.tauri-macos .topbar {
+  padding-left: 80px;
+  padding-right: 16px;
+}
+
 .topbar-drag {
   flex: 1 1 auto;
   height: 100%;
@@ -584,7 +590,8 @@ html.tauri .app {
   box-shadow: var(--focus-ring);
 }
 
-html.tauri .topbar {
+/* Flush custom close to the window edge on Windows/Linux only. */
+html.tauri:not(.tauri-macos) .topbar {
   padding-right: 0;
 }
 

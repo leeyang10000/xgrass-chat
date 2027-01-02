@@ -182,15 +182,27 @@ fn create_main_window(
         .cloned()
         .ok_or_else(|| "main window config is missing".to_string())?;
     let handle = app.handle().clone();
-    Ok(
-        WebviewWindowBuilder::from_config(app.handle(), &window_config)?
-            .initialization_script_for_all_frames(WEBVIEW_LINK_NEW_TAB_SCRIPT)
-            .on_new_window(move |url, _features| {
-                emit_desktop_open_url(&handle, &url);
-                tauri::webview::NewWindowResponse::Deny
-            })
-            .build()?,
-    )
+    let builder = WebviewWindowBuilder::from_config(app.handle(), &window_config)?
+        .initialization_script_for_all_frames(WEBVIEW_LINK_NEW_TAB_SCRIPT)
+        .on_new_window(move |url, _features| {
+            emit_desktop_open_url(&handle, &url);
+            tauri::webview::NewWindowResponse::Deny
+        });
+    // Native traffic lights (and their hover tile menu) require a real
+    // Overlay title bar. Windows/Linux keep the custom HTML caption.
+    #[cfg(target_os = "macos")]
+    let builder = builder
+        .decorations(true)
+        .hidden_title(true)
+        .title_bar_style(tauri::TitleBarStyle::Overlay)
+        // wry sets titlebar container height to buttonHeight + y; 42 − 12
+        // matches `.topbar`. Button origin.y is centered in style_window.
+        .traffic_light_position(tauri::LogicalPosition::new(
+            MACOS_TRAFFIC_LIGHT_X,
+            MACOS_TOPBAR_HEIGHT - 12.0,
+        ))
+        .initialization_script("document.documentElement.classList.add('tauri-macos');");
+    Ok(builder.build()?)
 }
 
 /// Open an http(s) URL in the system browser. Local-only desktop IPC.
@@ -647,21 +659,84 @@ fn clip_macos_view(view: &objc2_app_kit::NSView, radius: f64) {
     }
 }
 
+/// HTML `.topbar` height, in points. Native traffic lights are centered in this.
+#[cfg(target_os = "macos")]
+const MACOS_TOPBAR_HEIGHT: f64 = 42.0;
+/// Leading inset of the close button, matching a standard macOS overlay title bar.
+#[cfg(target_os = "macos")]
+const MACOS_TRAFFIC_LIGHT_X: f64 = 16.0;
+
+/// Put close / miniaturize / zoom on the vertical center of the 42pt top bar.
+/// Tauri only grows the titlebar container (`buttonHeight + y`) and never
+/// moves `origin.y`, so a 28pt system titlebar sits too high in our chrome.
+#[cfg(target_os = "macos")]
+fn position_macos_caption_buttons(ns_window: &objc2_app_kit::NSWindow) {
+    use objc2_app_kit::NSWindowButton;
+    use objc2_foundation::NSPoint;
+
+    let Some(close) = ns_window.standardWindowButton(NSWindowButton::CloseButton) else {
+        return;
+    };
+    let Some(miniaturize) = ns_window.standardWindowButton(NSWindowButton::MiniaturizeButton)
+    else {
+        return;
+    };
+    let zoom = ns_window.standardWindowButton(NSWindowButton::ZoomButton);
+    // SAFETY: caption buttons are attached to the live titlebar view tree.
+    let Some(button_bar) = (unsafe { close.superview() }) else {
+        return;
+    };
+    let Some(title_bar) = (unsafe { button_bar.superview() }) else {
+        return;
+    };
+
+    let button_h = close.frame().size.height;
+    let mut title_bar_rect = title_bar.frame();
+    title_bar_rect.size.height = MACOS_TOPBAR_HEIGHT;
+    title_bar_rect.origin.y = ns_window.frame().size.height - MACOS_TOPBAR_HEIGHT;
+    title_bar.setFrame(title_bar_rect);
+
+    let space = miniaturize.frame().origin.x - close.frame().origin.x;
+    let origin_y = ((MACOS_TOPBAR_HEIGHT - button_h) / 2.0).max(0.0);
+    let mut buttons = vec![close, miniaturize];
+    if let Some(zoom) = zoom {
+        buttons.push(zoom);
+    }
+    for (index, button) in buttons.into_iter().enumerate() {
+        button.setFrameOrigin(NSPoint {
+            x: MACOS_TRAFFIC_LIGHT_X + index as f64 * space,
+            y: origin_y,
+        });
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn restyle_macos_caption(window: &tauri::Window) {
+    let Ok(ptr) = window.ns_window() else {
+        return;
+    };
+    // SAFETY: Tauri returns the live NSWindow for this labeled window.
+    let ns_window: &objc2_app_kit::NSWindow =
+        unsafe { &*ptr.cast::<objc2_app_kit::NSWindow>() };
+    position_macos_caption_buttons(ns_window);
+}
+
 /// Clip the content view to the same radius the OS draws so the rounded shape
 /// stays crisp and anti-aliased over the desktop.
 #[cfg(target_os = "macos")]
 fn style_window(window: &tauri::WebviewWindow) {
     use objc2_app_kit::{NSColor, NSWindow};
 
-    let radius = chrome_corner_radius(window);
-    if radius <= 0.0 {
-        return;
-    }
-
     let Ok(ptr) = window.ns_window() else { return };
     // SAFETY: Tauri returns the live NSWindow owned by this webview and setup
     // runs on the main thread, which NSWindow requires.
     let ns_window: &NSWindow = unsafe { &*ptr.cast::<NSWindow>() };
+    position_macos_caption_buttons(ns_window);
+
+    let radius = chrome_corner_radius(window);
+    if radius <= 0.0 {
+        return;
+    }
 
     // Let the desktop show through the rounded corners while keeping the
     // native window shadow.
@@ -698,6 +773,8 @@ struct WindowChrome {
     radius: f64,
     /// Whether maximizing drops the native rounded corners (Windows).
     square_when_maximized: bool,
+    /// macOS Overlay title bar draws close/min/zoom; skip the HTML caption.
+    native_caption_buttons: bool,
 }
 
 #[tauri::command]
@@ -705,6 +782,7 @@ fn window_chrome(window: tauri::WebviewWindow) -> WindowChrome {
     WindowChrome {
         radius: chrome_corner_radius(&window),
         square_when_maximized: cfg!(windows),
+        native_caption_buttons: cfg!(target_os = "macos"),
     }
 }
 
@@ -1754,6 +1832,16 @@ fn main() {
                 }
                 if let tauri::WindowEvent::Destroyed = event {
                     app_proxy::clear_all_from_app(window.app_handle());
+                }
+                #[cfg(target_os = "macos")]
+                match event {
+                    tauri::WindowEvent::Resized(_)
+                    | tauri::WindowEvent::ScaleFactorChanged { .. }
+                    | tauri::WindowEvent::ThemeChanged(_)
+                    | tauri::WindowEvent::Focused(_) => {
+                        restyle_macos_caption(window);
+                    }
+                    _ => {}
                 }
             }
             if window.label() == screenshot::WINDOW_LABEL {
