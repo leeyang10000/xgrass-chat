@@ -891,7 +891,71 @@ struct SearchSettingsPage: View {
     }
 }
 
-// MARK: - 5 General
+// MARK: - 5 Voice
+
+struct VoiceSettingsPage: View {
+    @ObservedObject var settings: SettingsRepository
+    var api: HarnessAPI?
+    var locale: String = "zh"
+    @Environment(\.xColors) private var c
+    @State private var saving = false
+
+    private var prefs: VoicePrefs { settings.voicePrefs }
+
+    var body: some View {
+        SettingsPageScroll {
+            Text("语音助手只保存在这台设备上，不会同步到其他客户端。")
+                .font(.system(size: 12))
+                .foregroundStyle(c.tertiary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 4)
+            SettingsGroup {
+                XSelectRow(
+                    label: "自动朗读回复",
+                    hint: "助手回复完成后，用节点上的 TTS 朗读。关闭则不自动朗读。识别和合成都在节点上运行。",
+                    options: [(VoiceCatalog.off, "关闭")] + VoiceCatalog.ttsIds.map { ($0, VoiceCatalog.ttsLabel($0)) },
+                    value: prefs.autoTtsModel,
+                    enabled: !saving
+                ) { next in
+                    save(VoicePrefs(autoTtsModel: next, autoAsrModel: prefs.autoAsrModel, autoAsrSend: prefs.autoAsrSend))
+                }
+                XDivider()
+                XSelectRow(
+                    label: "自动语音识别",
+                    hint: "点击麦克风时使用节点上的 ASR。关闭则需先在模型中心启动。",
+                    options: [(VoiceCatalog.off, "关闭")] + VoiceCatalog.asrIds.map { ($0, VoiceCatalog.asrLabel($0)) },
+                    value: prefs.autoAsrModel,
+                    enabled: !saving
+                ) { next in
+                    save(VoicePrefs(autoTtsModel: prefs.autoTtsModel, autoAsrModel: next, autoAsrSend: prefs.autoAsrSend))
+                }
+                XDivider()
+                XSelectRow(
+                    label: "停止识别后自动发送",
+                    hint: "结束语音输入后，把识别结果作为消息发出。",
+                    options: [("true", "自动发送"), ("false", "仅填入输入框")],
+                    value: prefs.autoAsrSend ? "true" : "false",
+                    enabled: !saving
+                ) { next in
+                    save(VoicePrefs(autoTtsModel: prefs.autoTtsModel, autoAsrModel: prefs.autoAsrModel, autoAsrSend: next == "true"))
+                }
+            }
+        }
+    }
+
+    private func save(_ next: VoicePrefs) {
+        if next == prefs { return }
+        settings.setVoicePrefs(next)
+        saving = true
+        Task {
+            defer { saving = false }
+            guard let api else { return }
+            await VoiceEnsure.autoStart(api: api, prefs: next, locale: locale)
+        }
+    }
+}
+
+// MARK: - 6 General
 
 struct GeneralSettingsPage: View {
     @ObservedObject var settings: SettingsRepository

@@ -13,7 +13,7 @@ class NodeSettingsTest {
     @Test
     fun onlyLocalPagesCanOpenWithoutANode() {
         assertEquals(
-            listOf("外观", "模型", "搜索", "通用", "鉴权", "浏览器", "桌面", "代理", "技能", "MCP", "后台提醒", "关于", "开源"),
+            listOf("外观", "模型", "搜索", "通用", "语音助手", "鉴权", "浏览器", "桌面", "代理", "技能", "MCP", "后台提醒", "关于", "开源"),
             SettingsPage.entries.map { it.title },
         )
         assertEquals(listOf("外观", "鉴权", "后台提醒", "关于", "开源"), SettingsPage.entries.filterNot { it.requiresNode }.map { it.title })

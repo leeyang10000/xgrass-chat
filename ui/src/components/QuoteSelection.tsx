@@ -1,6 +1,12 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useLocale } from "../lib/locale";
+import {
+  quoteBarMoved,
+  quoteBarPlacement,
+  sameQuoteSelection,
+  type QuoteBarSide,
+} from "../lib/quoteBar.ts";
 import { ingestTaskQuote } from "../lib/taskQuoteSink";
 
 /**
@@ -372,6 +378,7 @@ export function QuoteSelection({
   const surfaceRef = useRef<HTMLDivElement>(null);
   const activeRef = useRef<ActiveSelection | null>(null);
   const posRef = useRef<{ left: number; top: number } | null>(null);
+  const sideRef = useRef<QuoteBarSide>("above");
   const onQuoteRef = useRef(onQuote);
   const dismissTimerRef = useRef<number | undefined>(undefined);
   onQuoteRef.current = onQuote;
@@ -392,12 +399,26 @@ export function QuoteSelection({
     });
   }, []);
 
+  const commitSelection = useCallback((selection: ActiveSelection) => {
+    if (sameQuoteSelection(activeRef.current, selection)) {
+      activeRef.current = selection;
+      return false;
+    }
+    if (activeRef.current?.source !== selection.source) {
+      sideRef.current = "above";
+    }
+    activeRef.current = selection;
+    setActive(selection);
+    return true;
+  }, []);
+
   const dismiss = useCallback(() => {
     if (dismissTimerRef.current !== undefined) {
       window.clearTimeout(dismissTimerRef.current);
       dismissTimerRef.current = undefined;
     }
     activeRef.current = null;
+    sideRef.current = "above";
     updatePos(null);
     setActive(null);
     setArmed(false);
@@ -413,8 +434,7 @@ export function QuoteSelection({
         window.clearTimeout(dismissTimerRef.current);
         dismissTimerRef.current = undefined;
       }
-      activeRef.current = selection;
-      setActive(selection);
+      commitSelection(selection);
       return;
     }
     const current = activeRef.current;
@@ -432,15 +452,14 @@ export function QuoteSelection({
         document.getSelection(),
       );
       if (again !== null) {
-        activeRef.current = again;
-        setActive(again);
+        commitSelection(again);
         return;
       }
       const held = activeRef.current;
       if (held !== null && selectionCoversSource(held.source)) return;
       dismiss();
     }, 280);
-  }, [dismiss]);
+  }, [commitSelection, dismiss]);
 
   // Track selection gestures but only surface the pill once the gesture ends.
   useEffect(() => {
@@ -457,19 +476,29 @@ export function QuoteSelection({
       settleTimer = window.setTimeout(() => {
         settleTimer = undefined;
         updateSelection();
-      }, 32);
+      }, 80);
     };
     const pointerDown = (event: PointerEvent) => {
       if (insideSurface(event)) return;
-      // Click 2/3 of a double/triple-click creates the range; don't clear it.
+      selectionChangedDuringGesture = false;
+      pointerSelecting =
+        event.button === 0 && root.contains(event.target as Node);
+      const current = activeRef.current;
+      const target = event.target;
+      // Same bubble: keep the pill. Dismissing here is what made it blink
+      // while adjusting the native selection or continuing a double-click.
+      if (
+        current !== null &&
+        target instanceof Node &&
+        (current.source === target || current.source.contains(target))
+      ) {
+        return;
+      }
       if (event.detail < 2) {
         window.clearTimeout(settleTimer);
         settleTimer = undefined;
         dismiss();
       }
-      selectionChangedDuringGesture = false;
-      pointerSelecting =
-        event.button === 0 && root.contains(event.target as Node);
     };
     const endPointerGesture = (event: Event) => {
       if (!pointerSelecting) return;
@@ -515,7 +544,6 @@ export function QuoteSelection({
       if (insideSurface(event) || !root.contains(event.target as Node)) return;
       if (event.key === "Shift" || event.shiftKey) {
         keyboardSelecting = true;
-        dismiss();
       }
     };
     const keyUp = (event: KeyboardEvent) => {
@@ -580,30 +608,29 @@ export function QuoteSelection({
         return;
       }
       const anchor = firstLineBounds(current.range, current.source);
-      if (!anchor) {
-        updatePos(null);
-        return;
-      }
+      // A missing rect for one frame is common while WebKit rebuilds the
+      // range; keep the last spot instead of hiding and popping back.
+      if (!anchor) return;
       if (anchor.bottom <= 0 || anchor.top >= window.innerHeight) {
         updatePos(null);
         return;
       }
       const surface = surfaceRef.current;
-      const width = surface?.offsetWidth ?? 84;
-      const height = surface?.offsetHeight ?? 28;
-      const gap = 8;
-      const margin = 8;
-      const center =
-        (Math.max(anchor.left, 0) + Math.min(anchor.right, window.innerWidth)) / 2;
-      const left = Math.max(
-        margin,
-        Math.min(center - width / 2, window.innerWidth - width - margin),
-      );
-      let top = anchor.top - height - gap;
-      if (top < margin) top = Math.min(window.innerHeight - height - margin, anchor.bottom + gap);
-      updatePos({ left, top });
+      const placed = quoteBarPlacement({
+        anchor,
+        barWidth: surface?.offsetWidth || 84,
+        barHeight: surface?.offsetHeight || 28,
+        viewportWidth: window.innerWidth,
+        viewportHeight: window.innerHeight,
+        side: sideRef.current,
+      });
+      sideRef.current = placed.side;
+      if (!quoteBarMoved(posRef.current, placed.pos)) return;
+      updatePos(placed.pos);
     };
     place();
+    // Second pass after the portal knows its real width/height.
+    const measure = window.requestAnimationFrame(place);
     let frame: number | undefined;
     const schedule = () => {
       if (frame !== undefined) return;
@@ -617,6 +644,7 @@ export function QuoteSelection({
     return () => {
       window.removeEventListener("scroll", schedule, true);
       window.removeEventListener("resize", schedule);
+      window.cancelAnimationFrame(measure);
       if (frame !== undefined) window.cancelAnimationFrame(frame);
     };
   }, [active, dismiss, updatePos]);

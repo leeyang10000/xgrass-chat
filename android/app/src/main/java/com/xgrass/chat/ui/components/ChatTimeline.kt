@@ -141,7 +141,7 @@ fun ChatTimeline(
     onOpenPreview: (PreviewRequest) -> Unit,
     onOpenApp: (String) -> Unit = {},
     onQuote: (String) -> Unit = {},
-    onSpeak: (String) -> Unit = {},
+    onSpeak: (String, String) -> Unit = { _, _ -> },
     onRevealProcess: (AssistantEntry) -> Unit = {},
     onOpenCitation: (CitationSheetRequest) -> Unit = {},
     onSelectingChange: (Boolean) -> Unit = {},
@@ -564,7 +564,7 @@ private fun AssistantMessage(
     onOpenPreview: (PreviewRequest) -> Unit,
     @Suppress("UNUSED_PARAMETER") onOpenApp: (String) -> Unit,
     onQuote: (String) -> Unit = {},
-    onSpeak: (String) -> Unit = {},
+    onSpeak: (String, String) -> Unit = { _, _ -> },
     onRevealProcess: (AssistantEntry) -> Unit = {},
     onOpenCitation: (CitationSheetRequest) -> Unit = {},
 ) {
@@ -650,7 +650,7 @@ private fun AssistantMessage(
                     copyText = copyPayload,
                     quoteText = entry.text,
                     onQuote = onQuote,
-                    onSpeak = onSpeak,
+                    onSpeak = { onSpeak(it, entry.id) },
                     onSelect = onSelect,
                 )
             }

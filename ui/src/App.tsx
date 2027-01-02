@@ -94,7 +94,12 @@ import { Composer } from "./components/Composer";
 import { CuaFloatLayer } from "./components/CuaFloatLayer";
 import { QuoteSelection } from "./components/QuoteSelection";
 import { persistHostAppearance } from "./lib/hostAppearance";
-import { setVoiceCatalogPrefs } from "./lib/voiceCatalog";
+import { autoStartVoiceModels } from "./lib/voiceAutoStart";
+import {
+  loadVoicePrefs,
+  subscribeVoicePrefs,
+  voicePrefsAutoTts,
+} from "./lib/voicePrefs";
 import { detectChatFontSize } from "./lib/chatFont";
 import { detectPalette } from "./lib/palettes";
 import { detectTheme } from "./lib/theme";
@@ -564,8 +569,13 @@ export default function App() {
     normalizeCodeBlockCollapsed(undefined),
   );
   const [previewMode, setPreviewMode] = useState<PreviewMode>(DEFAULT_PREVIEW_MODE);
-  const [autoTts, setAutoTts] = useState(false);
-  const [autoAsrSend, setAutoAsrSend] = useState(false);
+  const voicePrefs = useSyncExternalStore(
+    subscribeVoicePrefs,
+    loadVoicePrefs,
+    loadVoicePrefs,
+  );
+  const autoTts = voicePrefsAutoTts(voicePrefs);
+  const autoAsrSend = voicePrefs.autoAsrSend;
   const [dialogPreview, setDialogPreview] = useState<PreviewSource | null>(null);
   const [skills, setSkills] = useState<SkillInfo[]>([]);
   const [approvalQueue, setApprovalQueue] = useState<ApprovalAsk[]>([]);
@@ -667,12 +677,6 @@ export default function App() {
     setFoldedReplies(normalizeFoldedReplies(settings.foldedReplies));
     setCodeBlockCollapsed(normalizeCodeBlockCollapsed(settings.codeBlockCollapsed));
     setPreviewMode(normalizePreviewMode(settings.previewMode));
-    setAutoTts(settings.autoTts === true);
-    setAutoAsrSend(settings.autoAsrSend === true);
-    setVoiceCatalogPrefs({
-      tts: settings.autoTtsModel ?? (settings.autoTts ? "mili-tts" : "off"),
-      asr: settings.autoAsrModel,
-    });
   }, []);
 
   // A 401 on a remembered LAN node behaves like a wrong Wi-Fi password:
@@ -877,6 +881,7 @@ export default function App() {
           locale: detectLocale(),
           fontSize: detectChatFontSize(),
         });
+        void autoStartVoiceModels();
       }
       if (metaResult.status === "fulfilled") {
         const meta = metaResult.value;
@@ -3042,9 +3047,12 @@ export default function App() {
       return;
     }
     if (historyStickRef.current) return;
+    // Empty/skeleton first paint is already at the fold; wait for rows so the
+    // jump consumes composer padding instead of sticking to a short scroller.
+    if (entries.length === 0) return;
     historyStickRef.current = true;
     return stickOnOpen();
-  }, [loaded, stickOnOpen]);
+  }, [loaded, entries.length, stickOnOpen]);
 
   const handleScroll = () => {
     if (handleFollowScroll() === "pin") return;
@@ -3124,6 +3132,7 @@ export default function App() {
   const unsignedLabel = locale === "en" ? "Not signed in" : "未登录";
   const triggerIdentity = connectionChromeIdentity({
     email: sessionState.user?.email,
+    deviceLabel: connection?.label,
     sourceText,
     unsignedLabel,
     disconnectedLabel,

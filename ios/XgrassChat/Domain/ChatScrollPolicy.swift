@@ -28,6 +28,13 @@ struct ChatFollowPolicy: Equatable {
         return distance >= viewportHeight * showBackViewportFraction
     }
 
+    /// Overlay header/composer sit on the scroll view; jump-control distance
+    /// should use the readable fold, not the full including-chrome height.
+    static func visibleViewportHeight(boundsHeight: CGFloat, topInset: CGFloat,
+                                      bottomInset: CGFloat) -> CGFloat {
+        max(1, boundsHeight - max(0, topInset) - max(0, bottomInset))
+    }
+
     /// Once shown, keep the jump control until the latest row — not only while idle.
     static func nextShowBack(following: Bool, atBottom: Bool, farFromBottom: Bool,
                              currentlyShown: Bool) -> Bool {

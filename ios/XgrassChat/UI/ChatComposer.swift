@@ -1,97 +1,11 @@
 import SwiftUI
-import Speech
-import AVFoundation
 import PhotosUI
 import UniformTypeIdentifiers
-
-@MainActor
-final class VoiceInputController: ObservableObject {
-    @Published var recording = false
-    @Published var error: String? = nil
-    private var engine: AVAudioEngine?
-    private var request: SFSpeechAudioBufferRecognitionRequest?
-    private var task: SFSpeechRecognitionTask?
-    private var onText: ((String) -> Void)?
-
-    static func isAvailable(locale: String) -> Bool {
-        SFSpeechRecognizer(locale: Locale(identifier: locale == "en" ? "en-US" : "zh-CN"))?.isAvailable ?? false
-    }
-
-    func toggle(locale: String, onText: @escaping (String) -> Void) {
-        if recording { stop() } else { Task { await start(locale: locale, onText: onText) } }
-    }
-
-    func start(locale: String, onText: @escaping (String) -> Void) async {
-        error = nil
-        let speechLocale = Locale(identifier: locale == "en" ? "en-US" : "zh-CN")
-        guard let recognizer = SFSpeechRecognizer(locale: speechLocale), recognizer.isAvailable else {
-            error = "当前设备的语音识别不可用"
-            return
-        }
-        let speechAuth = await withCheckedContinuation { (c: CheckedContinuation<SFSpeechRecognizerAuthorizationStatus, Never>) in
-            SFSpeechRecognizer.requestAuthorization { c.resume(returning: $0) }
-        }
-        guard speechAuth == .authorized else {
-            error = "未授予语音识别权限，无法使用语音输入"
-            return
-        }
-        let micGranted = await AVAudioApplication.requestRecordPermission()
-        guard micGranted else {
-            error = "未授予麦克风权限，无法使用语音输入"
-            return
-        }
-        do {
-            let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.record, mode: .measurement, options: .duckOthers)
-            try session.setActive(true, options: .notifyOthersOnDeactivation)
-            let engine = AVAudioEngine()
-            let request = SFSpeechAudioBufferRecognitionRequest()
-            request.shouldReportPartialResults = true
-            let input = engine.inputNode
-            let format = input.outputFormat(forBus: 0)
-            input.removeTap(onBus: 0)
-            input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
-                request.append(buffer)
-            }
-            engine.prepare()
-            try engine.start()
-            self.engine = engine
-            self.request = request
-            self.onText = onText
-            recording = true
-            task = recognizer.recognitionTask(with: request) { [weak self] result, error in
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    if let result {
-                        self.onText?(result.bestTranscription.formattedString)
-                    }
-                    if error != nil, self.recording {
-                        self.stop()
-                    }
-                }
-            }
-        } catch {
-            self.error = "语音输入启动失败：\(error.localizedDescription)"
-            stop()
-        }
-    }
-
-    func stop() {
-        engine?.stop()
-        if let engine { engine.inputNode.removeTap(onBus: 0) }
-        request?.endAudio()
-        task?.cancel()
-        engine = nil
-        request = nil
-        task = nil
-        recording = false
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-    }
-}
 
 struct ChatComposerView: View {
     @ObservedObject var chat: ChatController
     @ObservedObject var appearance: AppearanceController
+    @ObservedObject var settings: SettingsRepository
     var onPreviewAttachment: (PendingAttachment) -> Void
     var enableSkills: Bool = false
     var skills: [ComposerSkill] = []
@@ -104,7 +18,7 @@ struct ChatComposerView: View {
     var onHostedAbort: (() -> Void)? = nil
     var onHostedSkill: ((ComposerSkill) -> Void)? = nil
     @AppStorage("composerFocusTick") private var focusTick = 0
-    @StateObject private var voice = VoiceInputController()
+    @StateObject private var voice = HostDictation()
     @State private var showFiles = false
     @State private var showPhotos = false
     @State private var showCamera = false
@@ -119,6 +33,9 @@ struct ChatComposerView: View {
     @State private var mentionLoading = false
     @State private var editingQueueId: String? = nil
     @State private var editingQueueText = ""
+    @State private var voiceHoldMode = false
+    @State private var holding = false
+    @State private var cancelling = false
     @Environment(\.xColors) private var c
     @Environment(\.xChatFontScale) private var scale
     @Environment(\.xLocale) private var locale
@@ -153,7 +70,12 @@ struct ChatComposerView: View {
         return ComposerCommands.filterSkills(skills, query: slashQuery)
     }
     private var seats: ComposerSeats {
-        composerSeats(busy: uiState.busy, canSend: canSend, speechAvailable: speechAvailable, recording: voice.recording)
+        composerSeats(
+            busy: uiState.busy,
+            canSend: canSend,
+            speechAvailable: speechAvailable,
+            recording: holding || voice.recording || voice.transcribing
+        )
     }
     private var mentionRange: MentionQuery? {
         guard slashQuery == nil else { return nil }
@@ -172,25 +94,12 @@ struct ChatComposerView: View {
     private var busySendNow: Bool {
         appearance.stringPref("busy_send", AppearanceDefaults.busySend) == "now"
     }
-    private var speechAvailable: Bool {
-        VoiceInputController.isAvailable(locale: locale)
-    }
+    private var speechAvailable: Bool { HostDictation.isAvailable }
     private var showExpand: Bool {
         !uiState.draft.isEmpty && composerShowsExpand(lineCount: lineCount, expanded: expanded)
     }
     var body: some View {
         VStack(spacing: 6) {
-            if let error = uiState.submitError ?? voice.error ?? fileError {
-                HStack(spacing: 8) {
-                    Text(error).font(.system(size: 12 * scale)).foregroundStyle(c.red).lineLimit(3)
-                    Spacer()
-                    Button("关闭") { chat.clearSubmitError(); voice.error = nil; fileError = nil }
-                        .font(.system(size: 11 * scale)).foregroundStyle(c.tertiary)
-                }
-                .padding(.horizontal, 14).padding(.vertical, 6)
-                .background(c.red.opacity(0.08)).clipShape(RoundedRectangle(cornerRadius: 10))
-                .padding(.horizontal, 12)
-            }
             if !uiState.queued.isEmpty { queuePanel }
             if slashQuery != nil { slashMenu }
             if mentionRange != nil { mentionMenu }
@@ -200,6 +109,19 @@ struct ChatComposerView: View {
         }
         .frame(maxWidth: UiMetrics.composerMaxWidth)
         .padding(.bottom, UiMetrics.composerPadBottom)
+        .preference(
+            key: HoldSpeakChromeKey.self,
+            value: HoldSpeakChrome(
+                active: holding || voice.recording,
+                cancelling: cancelling,
+                level: voice.level
+            )
+        )
+        .onDisappear {
+            holding = false
+            cancelling = false
+            voice.stop()
+        }
         .task(id: mentionRange?.query) {
             guard let range = mentionRange else {
                 mentionItems = []
@@ -212,6 +134,12 @@ struct ChatComposerView: View {
         }
         .onChange(of: uiState.draft.isEmpty) { _, empty in
             if empty { expanded = false }
+        }
+        .onChange(of: uiState.submitError) { _, error in
+            if let error, !error.isEmpty { AppToastCenter.shared.error(error) }
+        }
+        .onChange(of: fileError) { _, error in
+            if let error, !error.isEmpty { AppToastCenter.shared.error(error) }
         }
         .fileImporter(isPresented: $showFiles, allowedContentTypes: [.item, .image, .movie], allowsMultipleSelection: true) { result in
             handleImport(result)
@@ -258,13 +186,17 @@ struct ChatComposerView: View {
         return VStack(spacing: 0) {
             draftAttachmentRow
             HStack(alignment: compactLine ? .center : .bottom, spacing: 4) {
-                if uiState.draft.isEmpty { addMenu }
-                composerField
-                    .padding(.leading, uiState.draft.isEmpty ? 0 : 12)
+                if uiState.draft.isEmpty || voiceHoldMode { addMenu }
+                if voiceHoldMode {
+                    holdSpeakPad
+                } else {
+                    composerField
+                        .padding(.leading, uiState.draft.isEmpty ? 0 : 12)
+                }
                 seatActions
             }
             .overlay(alignment: .topTrailing) {
-                if showExpand { expandButton }
+                if showExpand && !voiceHoldMode { expandButton }
             }
         }
         .padding(6)
@@ -286,6 +218,74 @@ struct ChatComposerView: View {
                           }
                       })
             .frame(maxWidth: .infinity)
+    }
+
+    private var holdSpeakPad: some View {
+        let label = locale == "en" ? "Hold to talk" : "按住说话"
+        return Text(label)
+            .font(.system(size: 16 * scale, weight: .medium))
+            .foregroundStyle(c.text)
+            .frame(maxWidth: .infinity, minHeight: UiMetrics.composerFieldMinHeight)
+            .contentShape(Rectangle())
+            .opacity(holding ? 0 : 1)
+            .gesture(holdSpeakGesture)
+            .accessibilityLabel(label)
+            .accessibilityHint(locale == "en" ? "Hold to record, swipe up to cancel" : "按住录音，上移取消")
+            .accessibilityAddTraits(.startsMediaSession)
+    }
+
+    private var holdSpeakGesture: some Gesture {
+        DragGesture(minimumDistance: 0, coordinateSpace: .local)
+            .onChanged { value in
+                if !holding {
+                    holding = true
+                    cancelling = false
+                    beginHoldSpeak()
+                }
+                cancelling = HoldSpeak.cancelling(translationY: value.translation.height)
+            }
+            .onEnded { _ in
+                let send = !cancelling
+                holding = false
+                cancelling = false
+                endHoldSpeak(send: send)
+            }
+    }
+
+    private func beginHoldSpeak() {
+        voice.begin(
+            api: chat.currentApi(),
+            prefs: settings.voicePrefs,
+            locale: locale,
+            currentDraft: { uiState.draft },
+            onText: { applyDraft($0) },
+            onSend: { applySend() }
+        )
+    }
+
+    private func endHoldSpeak(send: Bool) {
+        voice.complete(
+            send: send,
+            api: chat.currentApi(),
+            prefs: settings.voicePrefs,
+            locale: locale,
+            currentDraft: { uiState.draft },
+            onText: { applyDraft($0) },
+            onSend: { applySend() }
+        )
+    }
+
+    private func enterVoiceHoldMode() {
+        voiceHoldMode = true
+        fieldFocused = false
+        dismissKeyboard()
+    }
+
+    private func exitVoiceHoldMode() {
+        if holding || voice.recording { endHoldSpeak(send: false) }
+        holding = false
+        cancelling = false
+        voiceHoldMode = false
     }
 
     private var slashMenu: some View {
@@ -644,26 +644,20 @@ struct ChatComposerView: View {
     @ViewBuilder
     private var seatActions: some View {
         HStack(spacing: 2) {
-            if seats.showMic {
-                Button {
-                    voice.toggle(locale: locale) { text in applyDraft(text) }
-                } label: {
-                    if seats.micPrimary {
-                        actionCircle(systemName: voice.recording ? "stop.fill" : "waveform",
-                                     fill: voice.recording ? c.red : c.primary,
-                                     icon: voice.recording ? c.onDanger : c.primaryForeground,
-                                     font: .system(size: 16, weight: .medium),
-                                     accessibility: voice.recording ? "停止语音输入" : "语音输入")
-                    } else {
-                        Image(systemName: "waveform")
-                            .font(.system(size: 16, weight: .medium))
-                            .foregroundStyle(c.text)
-                            .frame(width: UiMetrics.composerActionSize, height: UiMetrics.composerActionSize)
-                            .frame(width: UiMetrics.touchTarget, height: UiMetrics.composerFieldMinHeight)
-                            .contentShape(Rectangle())
-                            .accessibilityLabel("语音输入")
+            if speechAvailable {
+                if voiceHoldMode {
+                    Button(action: exitVoiceHoldMode) {
+                        outlineCircle(systemName: "keyboard", accessibility: locale == "en" ? "Keyboard" : "键盘输入")
                     }
-                }.buttonStyle(.plain)
+                    .buttonStyle(.plain)
+                    .disabled(holding || voice.recording)
+                } else if seats.showMic {
+                    Button(action: enterVoiceHoldMode) {
+                        outlineCircle(systemName: "waveform", accessibility: locale == "en" ? "Voice input" : "语音输入")
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(voice.transcribing)
+                }
             }
             if seats.showSend {
                 let enabled = !seats.sendIsStop && composerSendEnabled(canSend: canSend, submitting: uiState.submitting) || seats.sendIsStop
@@ -686,6 +680,17 @@ struct ChatComposerView: View {
                 .disabled(seats.sendIsStop ? false : !composerSendEnabled(canSend: canSend, submitting: uiState.submitting))
             }
         }
+    }
+
+    private func outlineCircle(systemName: String, accessibility: String) -> some View {
+        Image(systemName: systemName)
+            .font(.system(size: 16, weight: .medium))
+            .foregroundStyle(c.text)
+            .frame(width: UiMetrics.composerActionSize, height: UiMetrics.composerActionSize)
+            .overlay(Circle().stroke(c.borderStrong, lineWidth: 1))
+            .frame(width: UiMetrics.touchTarget, height: UiMetrics.touchTarget)
+            .contentShape(Rectangle())
+            .accessibilityLabel(accessibility)
     }
 
     private func actionCircle(systemName: String, fill: Color, icon: Color,

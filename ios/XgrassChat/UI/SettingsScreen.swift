@@ -1,7 +1,7 @@
 import SwiftUI
 
 enum SettingsPage: String, CaseIterable, Identifiable {
-    case appearance, models, search, general, auth, browser, desktop, proxy, skills, mcp, notifications, about, opensource
+    case appearance, models, search, general, voice, auth, browser, desktop, proxy, skills, mcp, notifications, about, opensource
     var id: String { rawValue }
     var title: String {
         switch self {
@@ -10,6 +10,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         case .models: return "模型"
         case .search: return "搜索"
         case .general: return "通用"
+        case .voice: return "语音助手"
         case .browser: return "浏览器"
         case .desktop: return "桌面"
         case .proxy: return "代理"
@@ -27,6 +28,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         case .models: return "cpu"
         case .search: return "magnifyingglass"
         case .general: return "gearshape"
+        case .voice: return "waveform"
         case .browser: return "globe"
         case .desktop: return "desktopcomputer"
         case .proxy: return "link"
@@ -39,7 +41,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
     }
     var requiresNode: Bool {
         switch self {
-        case .auth, .appearance, .notifications, .about, .opensource: return false
+        case .auth, .appearance, .voice, .notifications, .about, .opensource: return false
         default: return true
         }
     }
@@ -109,7 +111,7 @@ struct SettingsScreen: View {
                     }
                     .background(c.surface).clipShape(RoundedRectangle(cornerRadius: UiRadius.group))
                     .overlay(RoundedRectangle(cornerRadius: UiRadius.group).stroke(c.border, lineWidth: 0.5))
-                    Text(session == nil ? "鉴权、外观、后台提醒与关于可离线查看；其余设置需要连接节点。" : "这些设置保存在节点「\(session?.label ?? "")」上，会影响使用同一节点的其他客户端。")
+                    Text(session == nil ? "鉴权、外观、语音助手、后台提醒与关于可离线查看；语音助手只保存在本机。其余设置需要连接节点。" : "节点设置保存在「\(session?.label ?? "")」上，会影响使用同一节点的其他客户端。语音助手只保存在本机，不会同步。")
                         .font(.system(size: 11 * scale)).foregroundStyle(c.tertiary)
                 }
                 .padding(16)
@@ -133,6 +135,7 @@ struct SettingsScreen: View {
                 case .models: ModelsSettingsPage(settings: settings)
                 case .search: SearchSettingsPage(settings: settings)
                 case .general: GeneralSettingsPage(settings: settings, appearance: appearance)
+                case .voice: VoiceSettingsPage(settings: settings, api: settings.currentApi(), locale: appearance.state.locale)
                 case .browser: BrowserSettingsPage(settings: settings)
                 case .desktop: DesktopSettingsPage(settings: settings)
                 case .proxy: ProxySettingsPage(settings: settings)

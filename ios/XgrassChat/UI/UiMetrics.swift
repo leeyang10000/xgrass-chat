@@ -499,6 +499,26 @@ enum ShowBackToBottomKey: PreferenceKey {
     }
 }
 
+enum HoldSpeakChromeKey: PreferenceKey {
+    static var defaultValue = HoldSpeakChrome()
+    static func reduce(value: inout HoldSpeakChrome, nextValue: () -> HoldSpeakChrome) {
+        let next = nextValue()
+        if next.active { value = next }
+        else if !value.active { value = next }
+    }
+}
+
+private struct ChatBottomInsetKey: EnvironmentKey {
+    static let defaultValue: CGFloat = 0
+}
+
+extension EnvironmentValues {
+    var chatBottomInset: CGFloat {
+        get { self[ChatBottomInsetKey.self] }
+        set { self[ChatBottomInsetKey.self] = newValue }
+    }
+}
+
 @MainActor
 struct ChatSafeArea {
     let insets: EdgeInsets

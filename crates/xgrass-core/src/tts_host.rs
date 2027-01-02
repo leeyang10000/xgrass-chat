@@ -1,7 +1,7 @@
 //! Host TTS engines: mili-tts GGUF plus 芝麻 / 绿豆 WASM, all running in the
 //! harness sidecar. Expose HTTP + host MCP for the Local Models app.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -36,7 +36,10 @@ struct Clip {
 
 struct StreamJob {
     utterance: PreparedUtterance,
-    parts: Vec<Option<Vec<u8>>>,
+    parts: Vec<Option<Speech>>,
+    cursor: usize,
+    inflight: HashSet<usize>,
+    error: Option<String>,
     created: Instant,
 }
 
@@ -263,9 +266,9 @@ impl TtsSlot {
 
 /// Shared host TTS engine used by `/api/tts`, Local Models catalog start, and MCP.
 pub struct TtsHost {
-    engine: tokio::sync::Mutex<TtsSlot>,
+    engine: Arc<tokio::sync::Mutex<TtsSlot>>,
     clips: Mutex<HashMap<String, Clip>>,
-    streams: Mutex<HashMap<String, StreamJob>>,
+    streams: Arc<Mutex<HashMap<String, StreamJob>>>,
     last_status: Mutex<Value>,
     playback: TtsPlayback,
     settings: Arc<std::sync::RwLock<Settings>>,
@@ -287,9 +290,9 @@ impl TtsHost {
         events: impl Into<crate::events::ChatEventBus>,
     ) -> Self {
         Self {
-            engine: tokio::sync::Mutex::new(TtsSlot::new(cache_dir)),
+            engine: Arc::new(tokio::sync::Mutex::new(TtsSlot::new(cache_dir))),
             clips: Mutex::new(HashMap::new()),
-            streams: Mutex::new(HashMap::new()),
+            streams: Arc::new(Mutex::new(HashMap::new())),
             last_status: Mutex::new(json!({
                 "engine": "mili-tts",
                 "repo": xgrass_tts::HF_REPO,
@@ -491,6 +494,7 @@ impl TtsHost {
 
     pub fn stop_playback(&self) {
         self.playback.stop();
+        self.streams.lock().expect("tts streams lock").clear();
     }
 
     async fn dispatch(
@@ -608,7 +612,10 @@ impl TtsHost {
         drop(engine);
         let parts = utterance.sentence_count();
         let id = self.store_clip(&first);
-        self.store_stream(id.clone(), utterance, first.wav.clone());
+        self.store_stream(id.clone(), utterance, first.clone());
+        if parts > 1 {
+            self.prefetch_stream(id.clone());
+        }
         Ok(speech_json(&id, &first, 0, parts, parts > 1))
     }
 
@@ -619,47 +626,49 @@ impl TtsHost {
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .ok_or_else(|| AppError::new(codes::INVALID_ARGUMENTS, "id is required"))?;
-        let (index, utterance) = {
-            let streams = self.streams.lock().expect("tts streams lock");
-            let job = streams.get(id).ok_or_else(|| {
-                AppError::new(codes::NOT_FOUND, format!("tts stream not found: {id}"))
-            })?;
-            let Some(index) = job.parts.iter().position(|part| part.is_none()) else {
-                return Ok(json!({
-                    "id": id,
-                    "done": true,
-                    "hasMore": false,
-                }));
-            };
-            (index, job.utterance.clone())
-        };
-        let engine = self.engine.lock().await;
-        let speech = tokio::task::block_in_place(|| -> Result<Speech, String> {
-            let pcm = engine.synthesize_prepared(&utterance, index)?;
-            Ok(speech_from_pcm(
-                &pcm,
-                utterance.sample_rate,
-                utterance.voice.clone(),
-            ))
-        })
-        .map_err(|error| AppError::new(codes::SERVICE_FAILED, error))?;
-        drop(engine);
-        {
-            let mut streams = self.streams.lock().expect("tts streams lock");
-            if let Some(job) = streams.get_mut(id) {
-                if index < job.parts.len() {
-                    job.parts[index] = Some(speech.wav.clone());
+        loop {
+            let (claimed, index, utterance) = {
+                let mut streams = self.streams.lock().expect("tts streams lock");
+                let job = streams.get_mut(id).ok_or_else(|| {
+                    AppError::new(codes::NOT_FOUND, format!("tts stream not found: {id}"))
+                })?;
+                if let Some(error) = job.error.clone() {
+                    return Err(AppError::new(codes::SERVICE_FAILED, error));
                 }
+                if job.cursor >= job.parts.len() {
+                    return Ok(json!({
+                        "id": id,
+                        "done": true,
+                        "hasMore": false,
+                    }));
+                }
+                let index = job.cursor;
+                if let Some(speech) = job.parts.get(index).and_then(|part| part.clone()) {
+                    job.cursor += 1;
+                    let parts = job.utterance.sentence_count();
+                    return Ok(speech_json(id, &speech, index, parts, index + 1 < parts));
+                }
+                let claimed = job.inflight.insert(index);
+                (claimed, index, job.utterance.clone())
+            };
+            if claimed {
+                match self.synthesize_part(&utterance, index).await {
+                    Ok(speech) => self.finish_part(id, index, Ok(speech)),
+                    Err(error) => {
+                        self.finish_part(id, index, Err(error.clone()));
+                        return Err(AppError::new(codes::SERVICE_FAILED, error));
+                    }
+                }
+                continue;
             }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        let parts = utterance.sentence_count();
-        Ok(speech_json(id, &speech, index, parts, index + 1 < parts))
     }
 
-    fn store_stream(&self, id: String, utterance: PreparedUtterance, first_wav: Vec<u8>) {
+    fn store_stream(&self, id: String, utterance: PreparedUtterance, first: Speech) {
         let mut parts = vec![None; utterance.sentence_count().max(1)];
         if let Some(slot) = parts.get_mut(0) {
-            *slot = Some(first_wav);
+            *slot = Some(first);
         }
         let mut streams = self.streams.lock().expect("tts streams lock");
         evict_oldest(&mut streams, MAX_CLIPS);
@@ -668,9 +677,92 @@ impl TtsHost {
             StreamJob {
                 utterance,
                 parts,
+                cursor: 1,
+                inflight: HashSet::new(),
+                error: None,
                 created: Instant::now(),
             },
         );
+    }
+
+    fn prefetch_stream(&self, id: String) {
+        let engine = Arc::clone(&self.engine);
+        let streams = Arc::clone(&self.streams);
+        tokio::spawn(async move {
+            loop {
+                let work = {
+                    let mut jobs = streams.lock().expect("tts streams lock");
+                    let Some(job) = jobs.get_mut(&id) else { return };
+                    if job.error.is_some() {
+                        return;
+                    }
+                    match job.parts.iter().enumerate().find_map(|(index, part)| {
+                        if part.is_none() && job.inflight.insert(index) {
+                            Some((index, job.utterance.clone()))
+                        } else {
+                            None
+                        }
+                    }) {
+                        Some(work) => Some(work),
+                        None if job.parts.iter().all(Option::is_some) => return,
+                        None => None,
+                    }
+                };
+                let Some((index, utterance)) = work else {
+                    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+                    continue;
+                };
+                let result = synthesize_part_with(&engine, &utterance, index).await;
+                finish_part_on(&streams, &id, index, result);
+            }
+        });
+    }
+
+    async fn synthesize_part(
+        &self,
+        utterance: &PreparedUtterance,
+        index: usize,
+    ) -> Result<Speech, String> {
+        synthesize_part_with(&self.engine, utterance, index).await
+    }
+
+    fn finish_part(&self, id: &str, index: usize, result: Result<Speech, String>) {
+        finish_part_on(&self.streams, id, index, result);
+    }
+}
+
+async fn synthesize_part_with(
+    engine: &Arc<tokio::sync::Mutex<TtsSlot>>,
+    utterance: &PreparedUtterance,
+    index: usize,
+) -> Result<Speech, String> {
+    let engine = engine.lock().await;
+    tokio::task::block_in_place(|| {
+        let pcm = engine.synthesize_prepared(utterance, index)?;
+        Ok(speech_from_pcm(
+            &pcm,
+            utterance.sample_rate,
+            utterance.voice.clone(),
+        ))
+    })
+}
+
+fn finish_part_on(
+    streams: &Arc<Mutex<HashMap<String, StreamJob>>>,
+    id: &str,
+    index: usize,
+    result: Result<Speech, String>,
+) {
+    let mut jobs = streams.lock().expect("tts streams lock");
+    let Some(job) = jobs.get_mut(id) else { return };
+    job.inflight.remove(&index);
+    match result {
+        Ok(speech) => {
+            if index < job.parts.len() {
+                job.parts[index] = Some(speech);
+            }
+        }
+        Err(error) => job.error = Some(error),
     }
 }
 

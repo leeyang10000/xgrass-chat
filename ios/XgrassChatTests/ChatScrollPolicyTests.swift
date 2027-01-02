@@ -299,6 +299,15 @@ final class ChatFollowPolicyTests: XCTestCase {
                                                     farFromBottom: true, currentlyShown: true))
         XCTAssertFalse(ChatFollowPolicy.nextShowBack(following: false, atBottom: true,
                                                     farFromBottom: false, currentlyShown: true))
+        XCTAssertEqual(ChatFollowPolicy.visibleViewportHeight(boundsHeight: 800, topInset: 100,
+                                                              bottomInset: 140), 560, accuracy: 0.001)
+        XCTAssertEqual(ChatFollowPolicy.visibleViewportHeight(boundsHeight: 100, topInset: 80,
+                                                              bottomInset: 80), 1, accuracy: 0.001)
+        XCTAssertTrue(ChatFollowPolicy.shouldShowBack(
+            distance: 280,
+            viewportHeight: ChatFollowPolicy.visibleViewportHeight(boundsHeight: 800, topInset: 80,
+                                                                   bottomInset: 160)
+        ))
     }
 }
 

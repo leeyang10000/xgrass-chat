@@ -247,6 +247,21 @@ class ChatFollowController internal constructor(
         state = ChatFollowPolicy.onViewport(state, lastAtBottom, farFromBottom, drawerActiveProvider())
     }
 
+    /** Cold start / restored history: pin to the last row after overlay padding lands. */
+    fun requestInitialPin() {
+        if (!state.following || state.userActive) return
+        jumpJob?.cancel()
+        reconcileJob?.cancel()
+        jumpJob = scope.launch {
+            withFrameNanos { }
+            alignIfNeeded(pinToEnd = true)
+            withFrameNanos { }
+            alignIfNeeded(pinToEnd = true)
+            withFrameNanos { }
+            alignIfNeeded(pinToEnd = true)
+        }
+    }
+
     /** Explicit user request: cancels inertia, restores follow and aligns once. */
     fun requestBackToBottom() {
         jumpJob?.cancel()
@@ -298,7 +313,10 @@ fun rememberChatFollowController(
             val info = listState.layoutInfo
             val lastIndex = info.totalItemsCount - 1
             val last = info.visibleItemsInfo.lastOrNull()
-            val viewportHeight = (info.viewportEndOffset - info.viewportStartOffset).coerceAtLeast(1)
+            val viewportHeight = (
+                info.viewportEndOffset - info.viewportStartOffset -
+                    info.beforeContentPadding - info.afterContentPadding
+                ).coerceAtLeast(1)
             val distance = if (lastIndex < 0) {
                 0
             } else if (last == null || last.index != lastIndex) {

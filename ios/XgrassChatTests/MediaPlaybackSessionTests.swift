@@ -15,5 +15,6 @@ final class MediaPlaybackSessionTests: XCTestCase {
         let start = CFAbsoluteTimeGetCurrent()
         MediaPlaybackSession.deactivateAfterCurrentFrame()
         XCTAssertLessThan(CFAbsoluteTimeGetCurrent() - start, 0.05)
+        MediaPlaybackSession.cancelPendingDeactivate()
     }
 }

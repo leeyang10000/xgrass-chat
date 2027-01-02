@@ -20,12 +20,14 @@ struct ChatScreen: View {
     var onPreviewInline: (String, String) -> Void
 
     @Environment(\.xColors) private var c
-    @Environment(\.xFontScale) private var scale
+    @Environment(\.xLocale) private var locale
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var composerOverlayHeight: CGFloat = 0
     @State private var headerOverlayHeight: CGFloat = 0
     @State private var showBackToBottom = false
     @State private var jumpEpoch = 0
     @State private var selectingMessage = false
+    @State private var holdSpeak = HoldSpeakChrome()
 
     var body: some View {
         GeometryReader { geo in
@@ -81,7 +83,7 @@ struct ChatScreen: View {
                          onOpenPreview: onOpenNodePreview,
                          onPreviewFence: { name, code in onPreviewInline(name, code) },
                          onQuote: { chat.addQuote($0) },
-                         onSpeak: { chat.speakReply($0) },
+                         onSpeak: { chat.speakReply($0, key: $1) },
                          onRetryHistory: { chat.retryHistory() },
                          onLoadOlder: { retry in chat.loadOlder(retryAfterFailure: retry) },
                          loadImage: { path in await chat.fetchAttachmentBytes(path: path) },
@@ -90,7 +92,8 @@ struct ChatScreen: View {
                          },
                          topReserve: headerOverlayHeight,
                          bottomReserve: composerOverlayHeight,
-                         jumpEpoch: jumpEpoch)
+                         jumpEpoch: jumpEpoch,
+                         showBackToBottom: $showBackToBottom)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .transaction { $0.animation = nil }
             .overlay(alignment: .top) {
@@ -114,18 +117,6 @@ struct ChatScreen: View {
                     ChatOverlayVeil(edge: .bottom)
                     VStack(spacing: 0) {
                         Color.clear.frame(height: UiMetrics.headerVeilPad)
-                        if let notice = chat.state.notice {
-                            HStack(spacing: 8) {
-                                Text(notice).font(.system(size: 12 * scale)).foregroundStyle(c.secondary)
-                                Spacer()
-                                Button { chat.setNotice(nil) } label: { Image(systemName: "xmark").font(.system(size: 11)).foregroundStyle(c.tertiary) }
-                                    .buttonStyle(.plain)
-                            }
-                            .padding(.horizontal, 14).padding(.vertical, 8)
-                            .background(c.bgSoft.opacity(0.92)).clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                            .padding(.horizontal, 12)
-                            .padding(.bottom, 6)
-                        }
                         promptOrComposer
                     }
                     .padding(.bottom, bottomInset)
@@ -138,16 +129,33 @@ struct ChatScreen: View {
                 }
                 .fixedSize(horizontal: false, vertical: true)
             }
+            .overlay(alignment: .bottom) {
+                if holdSpeak.active {
+                    HoldSpeakOverlay(
+                        cancelling: holdSpeak.cancelling,
+                        level: holdSpeak.level,
+                        locale: locale,
+                        reduceMotion: reduceMotion,
+                        bottomBleed: bottomInset
+                    )
+                    .frame(maxWidth: .infinity)
+                    .frame(height: CGFloat(HoldSpeak.overlayHeight) + bottomInset)
+                    .allowsHitTesting(false)
+                    .transition(reduceMotion ? .opacity : .opacity)
+                }
+            }
             .overlay(alignment: .bottomTrailing) {
                 if showBackToBottom {
                     BackToBottomButton { jumpEpoch += 1 }
                         .padding(.trailing, UiMetrics.readingGutter)
                         .padding(.bottom, composerOverlayHeight + UiMetrics.transcriptBottomGap)
+                        .zIndex(20)
                 }
             }
             .onPreferenceChange(HeaderOverlayHeightKey.self) { headerOverlayHeight = $0 }
             .onPreferenceChange(ComposerOverlayHeightKey.self) { composerOverlayHeight = $0 }
-            .onPreferenceChange(ShowBackToBottomKey.self) { showBackToBottom = $0 }
+            .onPreferenceChange(HoldSpeakChromeKey.self) { holdSpeak = $0 }
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: holdSpeak.active)
             .padding(.leading, leadingInset)
             .padding(.trailing, trailingInset)
     }
@@ -176,7 +184,7 @@ struct ChatScreen: View {
                 chat.answerPlanReview(requestId: review.requestId, approved: approved, feedback: feedback)
             }
         } else {
-            ChatComposerView(chat: chat, appearance: appearance, onPreviewAttachment: onPreviewLocal)
+            ChatComposerView(chat: chat, appearance: appearance, settings: settings, onPreviewAttachment: onPreviewLocal)
         }
     }
 }
@@ -415,11 +423,11 @@ func connectionChromeIdentity(email: String?, deviceLabel: String, route: String
     let mail = email?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     let device = deviceLabel.trimmingCharacters(in: .whitespacesAndNewlines)
     let method = route.trimmingCharacters(in: .whitespacesAndNewlines)
-    if !mail.isEmpty {
-        return ConnectionChromeIdentity(primary: mail, secondary: method, secondaryIsStatus: !method.isEmpty)
-    }
     if !device.isEmpty {
         return ConnectionChromeIdentity(primary: device, secondary: method, secondaryIsStatus: !method.isEmpty)
+    }
+    if !mail.isEmpty {
+        return ConnectionChromeIdentity(primary: mail, secondary: method, secondaryIsStatus: !method.isEmpty)
     }
     return ConnectionChromeIdentity(primary: method, secondary: "", secondaryIsStatus: false)
 }

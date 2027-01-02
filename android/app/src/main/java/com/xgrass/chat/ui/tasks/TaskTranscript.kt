@@ -48,7 +48,7 @@ internal fun TaskDetailState.toChatState(transcript: List<ChatEntry>): ChatState
         draft = draft,
         historyError = if (payload != null) error else null,
         loadingHistory = loadingTranscript,
-        notice = retryText,
+        notice = null,
     )
 }
 

@@ -253,8 +253,8 @@ class HarnessApi(
 
     suspend fun getJson(path: String): JsonObject? = requestJson("GET", path)
 
-    suspend fun postJson(path: String, body: JsonObject = JsonObject()): JsonObject? =
-        requestJson("POST", path, body)
+    suspend fun postJson(path: String, body: JsonObject = JsonObject(), readTimeoutSeconds: Long? = null): JsonObject? =
+        requestJson("POST", path, body, readTimeoutSeconds = readTimeoutSeconds)
 
     suspend fun requestJson(
         method: String,
@@ -263,6 +263,7 @@ class HarnessApi(
         tokenOverride: String? = null,
         extraHeaders: Map<String, String> = emptyMap(),
         phase: RequestPhase = RequestPhase.BUSINESS,
+        readTimeoutSeconds: Long? = null,
     ): JsonObject? {
         val url = urlFor(path)
         val builder = Request.Builder().url(url).header("Accept", "application/json")
@@ -280,7 +281,15 @@ class HarnessApi(
             .method(method, requestBody)
             .build()
         val response = try {
-            val client = if (method == "GET" || method == "HEAD") okHttpClient else writeClient
+            val base = if (method == "GET" || method == "HEAD") okHttpClient else writeClient
+            val client = if (readTimeoutSeconds != null) {
+                base.newBuilder()
+                    .readTimeout(readTimeoutSeconds, TimeUnit.SECONDS)
+                    .callTimeout(readTimeoutSeconds + 15, TimeUnit.SECONDS)
+                    .build()
+            } else {
+                base
+            }
             awaitCall(client.newCall(request))
         } catch (e: IOException) {
             throw networkError(e, phase)

@@ -214,7 +214,11 @@ private final class TimelineCoordinator: NSObject, ObservableObject, UIGestureRe
 
     private func refreshDerivedState() {
         guard let scroll = scroller.scrollView else { return }
-        let viewport = scroll.bounds.height
+        let viewport = ChatFollowPolicy.visibleViewportHeight(
+            boundsHeight: scroll.bounds.height,
+            topInset: overlays.top,
+            bottomInset: overlays.bottom
+        )
         let scrollTop = max(0, scroll.contentOffset.y)
         let zone = needsOlderHistoryBuffer(contentMinY: -scrollTop, viewportHeight: viewport)
         if zone != inPrefetchZone { inPrefetchZone = zone }
@@ -233,8 +237,12 @@ private final class TimelineCoordinator: NSObject, ObservableObject, UIGestureRe
     private var overlays = EdgeInsets()
 
     func updateOverlays(_ insets: EdgeInsets) {
+        let changed = abs(overlays.top - insets.top) > 0.5 || abs(overlays.bottom - insets.bottom) > 0.5
         overlays = insets
         scheduleRefresh()
+        if changed, policy.following, !scroller.userScrolling {
+            requestAlignment(.autoFollow)
+        }
     }
 
     // MARK: Scroll observation
@@ -446,16 +454,26 @@ private final class TimelineCoordinator: NSObject, ObservableObject, UIGestureRe
     }
 
     private func scheduleInitialRetryCheck(_ request: TimelineAlignmentRequest) {
-        DispatchQueue.main.async { [weak self] in
+        let delay: TimeInterval
+        switch initialAttempts {
+        case 0: delay = 0.08
+        case 1: delay = 0.24
+        case 2: delay = 0.5
+        case 3: delay = 1.0
+        default: return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self else { return }
             guard self.policy.generation == request.generation,
                   self.policy.epoch == request.epoch,
                   self.policy.following,
                   !self.policy.userScrolling,
                   !self.scroller.userScrolling else { return }
-            guard self.initialAttempts < 3 else { return }
-            guard let scroll = self.scroller.scrollView,
-                  scroll.contentSize.height > scroll.bounds.height + 1 else { return }
+            guard self.scroller.scrollView != nil else {
+                self.initialAttempts += 1
+                self.scheduleInitialRetryCheck(request)
+                return
+            }
             guard let delta = self.scroller.bottomDelta(), abs(delta) > 1 else { return }
             self.initialAttempts += 1
             guard let next = self.policy.request(.initial, generation: request.generation,
@@ -629,6 +647,7 @@ private struct ScrollViewLocator: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: UIView, context: Context) {
+        coordinator.bind(from: uiView)
         if coordinator.scroller.scrollView == nil {
             DispatchQueue.main.async { coordinator.bind(from: uiView) }
         }
@@ -723,7 +742,7 @@ struct ChatTimelineView: View {
     var onOpenPreview: (String, String, String) -> Void
     var onPreviewFence: (String, String) -> Void
     var onQuote: (String) -> Void = { _ in }
-    var onSpeak: (String) -> Void = { _ in }
+    var onSpeak: (String, String) -> Void = { _, _ in }
     var onRetryHistory: () -> Void
     var onLoadOlder: (Bool) -> Bool
     var loadImage: ((String) async -> Data?)? = nil
@@ -735,6 +754,7 @@ struct ChatTimelineView: View {
     var topReserve: CGFloat = 0
     var bottomReserve: CGFloat = 0
     var jumpEpoch: Int = 0
+    @Binding var showBackToBottom: Bool
 
     @StateObject private var coordinator = TimelineCoordinator()
     @State private var metrics: [String: AssistantMetrics] = [:]
@@ -792,6 +812,14 @@ struct ChatTimelineView: View {
                         guard epoch > 0 else { return }
                         coordinator.requestExplicitBackToBottom()
                     }
+                    .onChange(of: coordinator.showBackToBottom, initial: true) { _, show in
+                        let next = show && !state.entries.isEmpty
+                        if showBackToBottom != next { showBackToBottom = next }
+                    }
+                    .onChange(of: state.entries.isEmpty, initial: true) { _, empty in
+                        let next = coordinator.showBackToBottom && !empty
+                        if showBackToBottom != next { showBackToBottom = next }
+                    }
                     .onAppear {
                         configureOnAppear(reader: reader, snapshot: snapshot)
                     }
@@ -817,31 +845,29 @@ struct ChatTimelineView: View {
     private func configureOnAppear(reader: ScrollViewProxy, snapshot: TimelineSnapshot) {
         let coordinator = self.coordinator
         let bottomId = self.bottomId
-        coordinator.alignmentHandler = { [weak coordinator] request, animated in
+        coordinator.alignmentHandler = { [weak coordinator] request, _ in
             guard let coordinator else { return }
             let scroller = coordinator.scroller
             // SwiftUI `scrollTo(..., .bottom)` pins the last row to the visible
-            // fold, which is behind the composer overlay. Explicit jumps must
-            // use the UIKit max offset so padding below the last row is consumed.
-            if request.kind == .explicit {
-                scroller.toBottom(animated: false)
-                DispatchQueue.main.async { _ = scroller.toBottom(animated: false) }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+            // fold, which is behind the composer overlay. All pins must use the
+            // UIKit max offset so padding below the last row is consumed.
+            func pin() {
+                if scroller.scrollView != nil {
                     _ = scroller.toBottom(animated: false)
+                    return
                 }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.24) {
-                    _ = scroller.toBottom(animated: false)
-                }
-                return
+                reader.scrollTo(bottomId, anchor: .bottom)
             }
-            if request.kind != .initial {
+            if request.kind == .explicit { scroller.stop() }
+            if request.kind != .initial, request.kind != .explicit {
                 guard let delta = scroller.bottomDelta(), abs(delta) > 1 else { return }
             }
-            if let lastId = coordinator.lastEntryId {
-                reader.scrollTo(lastId, anchor: .bottom)
+            pin()
+            DispatchQueue.main.async { pin() }
+            if request.kind == .explicit || request.kind == .initial {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { pin() }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.24) { pin() }
             }
-            reader.scrollTo(bottomId, anchor: .bottom)
-            scroller.toBottom(animated: animated)
         }
         coordinator.start(generation: state.streamGeneration)
         coordinator.setEntryIds(firstOfLastTurn: snapshot.lastTurnStartId, last: snapshot.lastEntryId)
@@ -1195,7 +1221,7 @@ private struct ReplyCopyButton: View {
             Image(systemName: copied ? "checkmark" : "doc.on.doc")
                 .font(.system(size: 13 * scale, weight: .medium))
                 .foregroundStyle(c.tertiary)
-                .frame(minWidth: 44, minHeight: 44)
+                .frame(width: 28, height: 44, alignment: .center)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -1206,7 +1232,7 @@ private struct ReplyCopyButton: View {
 @ViewBuilder
 private func messageTextActions(copyText: String, quoteText: String, locale: String,
                                 onQuote: @escaping (String) -> Void,
-                                onSpeak: ((String) -> Void)? = nil,
+                                onSpeak: ((String, String) -> Void)? = nil,
                                 onSelect: @escaping () -> Void) -> some View {
     let en = locale == "en"
     Button(action: onSelect) {
@@ -1218,7 +1244,7 @@ private func messageTextActions(copyText: String, quoteText: String, locale: Str
         Label(en ? "Copy" : "复制", systemImage: "doc.on.doc")
     }
     if let onSpeak, !copyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-        Button { onSpeak(copyText) } label: {
+        Button { onSpeak(copyText, copyText) } label: {
             Label(en ? "Speak" : "朗读", systemImage: "speaker.wave.2")
         }
     }
@@ -1229,25 +1255,37 @@ private func messageTextActions(copyText: String, quoteText: String, locale: Str
 
 private struct ReplySpeakButton: View {
     let text: String
+    var speakKey: String = ""
     var locale: String = "zh"
-    var onSpeak: (String) -> Void
+    var onSpeak: (String, String) -> Void
+    @ObservedObject private var player = TtsPlayer.shared
     @Environment(\.xColors) private var c
     @Environment(\.xChatFontScale) private var scale
 
+    private var key: String { TtsSpeak.key(entryId: speakKey, text: text) }
+    private var speaking: Bool { player.activeKey == key }
+
     var body: some View {
         let en = locale == "en"
-        let label = en ? "Speak" : "朗读"
+        let label = speaking
+            ? (player.busy ? (en ? "Speaking" : "正在朗读") : (en ? "Stop speaking" : "停止朗读"))
+            : (en ? "Speak" : "朗读")
         Button {
-            onSpeak(text)
+            if speaking {
+                TtsPlayer.shared.stop()
+            } else {
+                onSpeak(text, speakKey)
+            }
         } label: {
-            Image(systemName: "speaker.wave.2")
+            Image(systemName: speaking ? "stop.fill" : "speaker.wave.2")
                 .font(.system(size: 13 * scale, weight: .medium))
-                .foregroundStyle(c.tertiary)
-                .frame(minWidth: 44, minHeight: 44)
+                .foregroundStyle(speaking ? c.red : c.tertiary)
+                .frame(width: 28, height: 44, alignment: .center)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(label)
+        .accessibilityAddTraits(speaking ? .isSelected : [])
     }
 }
 
@@ -1295,7 +1333,7 @@ struct AssistantRow: View {
     var onOpenPreview: (String, String, String) -> Void
     var onPreviewFence: (String, String) -> Void
     var onQuote: (String) -> Void = { _ in }
-    var onSpeak: (String) -> Void = { _ in }
+    var onSpeak: (String, String) -> Void = { _, _ in }
     var onUsage: (AssistantMetrics, Int64) -> Void
     var showWorkerSummary: Bool = true
     var loadingProcess: Set<Int> = []
@@ -1379,7 +1417,7 @@ struct AssistantRow: View {
                     .contextMenu {
                         messageTextActions(copyText: payload.isEmpty ? assistant.text : payload,
                                            quoteText: assistant.text, locale: locale, onQuote: onQuote,
-                                           onSpeak: onSpeak,
+                                           onSpeak: { text, _ in onSpeak(text, assistant.id) },
                                            onSelect: onSelectText)
                     }
             } else if !leftoverMentions.isEmpty {
@@ -1481,10 +1519,10 @@ struct AssistantRow: View {
                                    onOpen: onOpenCitation)
             }
             if let footer {
-                HStack(spacing: 4) {
+                HStack(spacing: 8) {
                     if !footer.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         ReplyCopyButton(text: footer.text, locale: locale)
-                        ReplySpeakButton(text: footer.text, locale: locale, onSpeak: onSpeak)
+                        ReplySpeakButton(text: footer.text, speakKey: footer.entryId, locale: locale, onSpeak: onSpeak)
                     }
                     if footer.timestamp > 0 {
                         TimestampToggle(milliseconds: footer.timestamp, locale: locale)
@@ -1505,6 +1543,7 @@ struct AssistantRow: View {
                 .padding(.top, 2)
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private var mentions: [TaskMentionRef] {
@@ -2462,11 +2501,11 @@ private struct RunningStatusView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 1)) { context in
-            let now = Int64(context.date.timeIntervalSince1970 * 1000)
-            let label = ProcessPresentation.runningStatusLabel(assistant, now: now, locale: locale)
-            HStack(spacing: 7) {
-                RunningGlyph(reduceMotion: reduceMotion, color: c.blue)
+        HStack(spacing: 7) {
+            RunningGlyph(reduceMotion: reduceMotion, color: c.blue)
+            TimelineView(.periodic(from: .now, by: 1)) { context in
+                let now = Int64(context.date.timeIntervalSince1970 * 1000)
+                let label = ProcessPresentation.runningStatusLabel(assistant, now: now, locale: locale)
                 RunningShimmerText(
                     text: label,
                     color: c.blue,
@@ -2474,22 +2513,36 @@ private struct RunningStatusView: View {
                     fontSize: 12.5 * scale,
                     reduceMotion: reduceMotion
                 )
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(label)
+                .accessibilityAddTraits(.updatesFrequently)
             }
-            .frame(minHeight: 28, alignment: .leading)
-            .padding(.top, 8)
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel(label)
-            .accessibilityAddTraits(.updatesFrequently)
         }
+        .frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
+        .padding(.top, 8)
     }
 }
 
 private struct RunningGlyph: View {
     let reduceMotion: Bool
     let color: Color
-    @State private var spinning = false
 
     var body: some View {
+        Group {
+            if reduceMotion {
+                ring(angle: -90)
+            } else {
+                TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: false)) { context in
+                    let period = 0.76
+                    let turns = context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: period) / period
+                    ring(angle: -90 + turns * 360)
+                }
+            }
+        }
+        .accessibilityHidden(true)
+    }
+
+    private func ring(angle: Double) -> some View {
         Circle()
             .trim(from: 0, to: 0.25)
             .stroke(color, style: StrokeStyle(lineWidth: 1.4, lineCap: .round))
@@ -2497,13 +2550,7 @@ private struct RunningGlyph: View {
                 Circle().stroke(color.opacity(0.26), lineWidth: 1.4)
             )
             .frame(width: 13, height: 13)
-            .rotationEffect(.degrees(-90 + (reduceMotion ? 0 : (spinning ? 360 : 0))))
-            .onAppear {
-                guard !reduceMotion else { return }
-                withAnimation(.linear(duration: 0.76).repeatForever(autoreverses: false)) {
-                    spinning = true
-                }
-            }
+            .rotationEffect(.degrees(angle))
     }
 }
 

@@ -28,7 +28,7 @@ final class AppContainer: ObservableObject {
         self.chatController = chat
         let connection = ConnectionController(store: store, nodeManager: manager, previewRepository: preview)
         self.connections = connection
-        self.settingsRepository = SettingsRepository(nodeManager: manager)
+        self.settingsRepository = SettingsRepository(nodeManager: manager, store: store)
         self.taskRepository = TaskRepository(nodeManager: manager)
         let appearanceController = AppearanceController(store: store)
         self.appearance = appearanceController
@@ -64,13 +64,21 @@ final class AppContainer: ObservableObject {
             self.appsController.onSessionReset(generation: generation)
             self.appLogoLoader.reset()
             self.settingsRepository.onSessionReset()
-            if self.nodeManager.current != nil {
-                Task { _ = try? await self.settingsRepository.getSettings() }
+            if let session = self.nodeManager.current {
+                Task {
+                    _ = try? await self.settingsRepository.getSettings()
+                    await VoiceEnsure.autoStart(
+                        api: session.api,
+                        prefs: self.settingsRepository.voicePrefs,
+                        locale: self.appearance.state.locale
+                    )
+                }
             }
         }
         manager.onNodeAuthFailure = { [weak self] session, status in
             self?.connections.handleNodeAuthFailure(session, status: status)
         }
+        chat.voicePrefs = { [weak self] in self?.settingsRepository.voicePrefs ?? VoicePrefs() }
         chat.onNotification = { [weak self] kind, harnessId, eventId in
             self?.pushManager.handleLocalEvent(kind: kind, harnessId: harnessId, eventId: eventId)
         }

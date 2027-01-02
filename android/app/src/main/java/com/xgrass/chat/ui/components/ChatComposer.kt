@@ -3,6 +3,9 @@ package com.xgrass.chat.ui.components
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.drag
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -37,6 +40,7 @@ import androidx.compose.material.icons.outlined.FormatQuote
 import androidx.compose.material.icons.outlined.Fullscreen
 import androidx.compose.material.icons.outlined.FullscreenExit
 import androidx.compose.material.icons.outlined.GraphicEq
+import androidx.compose.material.icons.outlined.Keyboard
 import androidx.compose.material.icons.outlined.CameraAlt
 import androidx.compose.material.icons.outlined.PhoneInTalk
 import androidx.compose.material.icons.outlined.PhotoLibrary
@@ -60,6 +64,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalDensity
@@ -84,7 +89,10 @@ import com.xgrass.chat.data.WorkspaceEntry
 import com.xgrass.chat.domain.ChatState
 import com.xgrass.chat.domain.ComposerCommands
 import com.xgrass.chat.domain.ComposerSkill
+import com.xgrass.chat.domain.HoldSpeak
+import com.xgrass.chat.domain.HoldSpeakChrome
 import com.xgrass.chat.domain.QueuedMessage
+import com.xgrass.chat.ui.HoldSpeakHandle
 import com.xgrass.chat.ui.LocalAppLocale
 import com.xgrass.chat.ui.LocalXColors
 import com.xgrass.chat.ui.PreviewRequest
@@ -100,9 +108,8 @@ internal fun composerShowsExpand(lineCount: Int, expanded: Boolean): Boolean = e
 fun ChatComposer(
     chat: ChatState,
     container: AppContainer,
-    recording: Boolean,
+    holdSpeak: HoldSpeakHandle,
     onPickFiles: () -> Unit,
-    onSpeech: () -> Unit,
     onOpenPreview: (PreviewRequest) -> Unit,
     onPickMedia: () -> Unit,
     onPickCamera: () -> Unit = {},
@@ -112,6 +119,7 @@ fun ChatComposer(
     skills: List<ComposerSkill> = emptyList(),
     onChooseSkill: (ComposerSkill) -> Unit = {},
     onCompact: () -> Unit = { container.chatController.compact() },
+    onHoldOverlay: (HoldSpeakChrome) -> Unit = {},
     onSetMode: (Boolean) -> Unit = { container.chatController.setMode(it) },
     onSend: () -> Boolean = { container.chatController.sendCurrentDraft() },
     onAbort: () -> Unit = { container.chatController.abort() },
@@ -124,7 +132,21 @@ fun ChatComposer(
     val controller = container.chatController
     val canSend = chat.draft.isNotBlank() || chat.draftAttachments.isNotEmpty() ||
         chat.draftMentions.isNotEmpty() || chat.draftQuotes.isNotEmpty()
-    val seats = composerSeats(chat.busy, canSend, speechAvailable = true, recording = recording)
+    var voiceHoldMode by rememberSaveable(chat.streamGeneration) { mutableStateOf(false) }
+    var holding by remember { mutableStateOf(false) }
+    var cancelling by remember { mutableStateOf(false) }
+    val holdChrome = HoldSpeakChrome(
+        active = holding || holdSpeak.recording,
+        cancelling = cancelling,
+        level = holdSpeak.level,
+    )
+    LaunchedEffect(holdChrome) { onHoldOverlay(holdChrome) }
+    val seats = composerSeats(
+        chat.busy,
+        canSend,
+        speechAvailable = true,
+        recording = holding || holdSpeak.recording || holdSpeak.transcribing,
+    )
     var inputFocused by remember { mutableStateOf(false) }
     var fieldValue by remember(chat.streamGeneration) { mutableStateOf(TextFieldValue(chat.draft)) }
     val composing = fieldValue.composition != null
@@ -346,6 +368,7 @@ fun ChatComposer(
         val glow = inputFocused && !reduceMotion
         val shadowAlpha = if (glow) 0.28f else UiMetrics.composerShadowAlpha(c.dark)
         val shadowTint = if (glow) c.green else androidx.compose.ui.graphics.Color.Black
+        Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.BottomCenter) {
         Column(
             Modifier.fillMaxWidth()
                 .shadow(
@@ -385,7 +408,7 @@ fun ChatComposer(
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                 verticalAlignment = if (compactLine) Alignment.CenterVertically else Alignment.Bottom,
             ) {
-                if (chat.draft.isEmpty()) {
+                if (chat.draft.isEmpty() || voiceHoldMode) {
                     ComposerAddMenu(
                         onPickFiles = onPickFiles,
                         onPickMedia = onPickMedia,
@@ -397,6 +420,27 @@ fun ChatComposer(
                         en = en,
                     )
                 }
+                if (voiceHoldMode) {
+                    HoldSpeakPad(
+                        modifier = Modifier.weight(1f),
+                        holding = holding,
+                        en = en,
+                        onBegin = {
+                            holding = true
+                            cancelling = false
+                            holdSpeak.begin()
+                        },
+                        onMove = { translationY ->
+                            cancelling = HoldSpeak.cancelling(translationY)
+                        },
+                        onEnd = {
+                            val send = !cancelling
+                            holding = false
+                            cancelling = false
+                            holdSpeak.complete(send)
+                        },
+                    )
+                } else {
                 BasicTextField(
                     value = fieldValue,
                     onValueChange = { next ->
@@ -429,8 +473,9 @@ fun ChatComposer(
                         }
                     },
                 )
+                }
                 Column {
-                    if (showExpand) {
+                    if (showExpand && !voiceHoldMode) {
                         XInlineIconButton(
                             icon = if (expanded) Icons.Outlined.FullscreenExit else Icons.Outlined.Fullscreen,
                             contentDescription = if (expanded) (if (en) "Collapse input" else "收起输入框") else (if (en) "Expand input" else "展开输入框"),
@@ -444,7 +489,7 @@ fun ChatComposer(
                     val busyNow = chat.busy && container.store.getPref(ChatController.KEY_BUSY_SEND, "queue") == "now"
                     ComposerSeatActions(
                         seats = seats,
-                        recording = recording,
+                        voiceHoldMode = voiceHoldMode,
                         sendEnabled = composerSendEnabled(canSend, chat.submitting),
                         sendLabel = when {
                             seats.sendIsStop -> if (en) "Stop" else "停止"
@@ -452,7 +497,19 @@ fun ChatComposer(
                             busyNow -> if (en) "Steer now" else "插话"
                             else -> if (en) "Add to queue" else "排队"
                         },
-                        onMic = onSpeech,
+                        holdLocked = holding || holdSpeak.recording,
+                        onEnterVoice = {
+                            voiceHoldMode = true
+                            inputFocused = false
+                            focusManager.clearFocus()
+                            keyboard?.hide()
+                        },
+                        onExitVoice = {
+                            if (holding || holdSpeak.recording) holdSpeak.complete(false)
+                            holding = false
+                            cancelling = false
+                            voiceHoldMode = false
+                        },
                         onSend = {
                             if (composing) return@ComposerSeatActions
                             if (seats.sendIsStop) {
@@ -466,6 +523,7 @@ fun ChatComposer(
                     )
                 }
             }
+        }
         }
     }
 }
@@ -694,44 +752,83 @@ private fun ComposerAddMenu(
 }
 
 @Composable
+private fun HoldSpeakPad(
+    modifier: Modifier,
+    holding: Boolean,
+    en: Boolean,
+    onBegin: () -> Unit,
+    onMove: (Float) -> Unit,
+    onEnd: () -> Unit,
+) {
+    val c = LocalXColors.current
+    val label = if (en) "Hold to talk" else "按住说话"
+    Box(
+        modifier
+            .heightIn(min = 48.dp)
+            .pointerInput(Unit) {
+                awaitEachGesture {
+                    val down = awaitFirstDown()
+                    onBegin()
+                    drag(down.id) { change ->
+                        onMove(change.position.y - down.position.y)
+                        change.consume()
+                    }
+                    onEnd()
+                }
+            }
+            .semantics { contentDescription = label },
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            label,
+            color = c.text.copy(alpha = if (holding) 0f else 1f),
+            style = XType.chatBody(1f),
+            fontWeight = FontWeight.Medium,
+        )
+    }
+}
+
+@Composable
 private fun ComposerSeatActions(
     seats: com.xgrass.chat.ui.ComposerSeats,
-    recording: Boolean,
+    voiceHoldMode: Boolean,
     sendEnabled: Boolean,
     sendLabel: String,
-    onMic: () -> Unit,
+    holdLocked: Boolean,
+    onEnterVoice: () -> Unit,
+    onExitVoice: () -> Unit,
     onSend: () -> Unit,
 ) {
     val c = LocalXColors.current
     val en = LocalAppLocale.current == "en"
     Row(verticalAlignment = Alignment.CenterVertically) {
-        if (seats.showMic) {
-            val micLabel = if (recording) (if (en) "Stop voice input" else "停止语音输入") else (if (en) "Voice input" else "语音输入")
+        if (voiceHoldMode) {
+            val keyboardLabel = if (en) "Keyboard" else "键盘输入"
             Box(
-                Modifier.size(48.dp).clip(CircleShape).clickable(role = Role.Button, onClick = onMic)
+                Modifier.size(48.dp).clip(CircleShape)
+                    .clickable(enabled = !holdLocked, role = Role.Button, onClick = onExitVoice)
+                    .semantics { contentDescription = keyboardLabel },
+                contentAlignment = Alignment.Center,
+            ) {
+                Box(
+                    Modifier.size(UiMetrics.composerKey.dp).border(1.dp, c.borderStrong, CircleShape),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(Icons.Outlined.Keyboard, contentDescription = null, tint = c.text, modifier = Modifier.size(18.dp))
+                }
+            }
+        } else if (seats.showMic) {
+            val micLabel = if (en) "Voice input" else "语音输入"
+            Box(
+                Modifier.size(48.dp).clip(CircleShape).clickable(role = Role.Button, onClick = onEnterVoice)
                     .semantics { contentDescription = micLabel },
                 contentAlignment = Alignment.Center,
             ) {
-                if (seats.micPrimary) {
-                    Box(
-                        Modifier.size(UiMetrics.composerKey.dp)
-                            .background(if (recording) c.red else c.primary, CircleShape),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            if (recording) Icons.Outlined.Stop else Icons.Outlined.GraphicEq,
-                            contentDescription = null,
-                            tint = if (recording) c.onDanger else c.primaryForeground,
-                            modifier = Modifier.size(20.dp),
-                        )
-                    }
-                } else {
-                    Box(
-                        Modifier.size(UiMetrics.composerKey.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(Icons.Outlined.GraphicEq, contentDescription = null, tint = c.text, modifier = Modifier.size(18.dp))
-                    }
+                Box(
+                    Modifier.size(UiMetrics.composerKey.dp).border(1.dp, c.borderStrong, CircleShape),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(Icons.Outlined.GraphicEq, contentDescription = null, tint = c.text, modifier = Modifier.size(18.dp))
                 }
             }
         }

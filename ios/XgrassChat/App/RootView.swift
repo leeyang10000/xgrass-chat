@@ -62,6 +62,9 @@ struct RootView: View {
             }
             overlays
         }
+        .overlay {
+            AppToastHost()
+        }
         .background(WindowKeyboardDismissTap())
         .environment(\.xColors, colors)
         .environment(\.xFontScale, fontScale)

@@ -481,11 +481,12 @@ final class ChatDomainTests: XCTestCase {
     func testConnectionChromeShowsAccountThenHarnessDevice() {
         let signedIn = connectionChromeIdentity(
             email: "you@example.com", deviceLabel: "macos", route: "局域网", connected: true)
-        XCTAssertEqual(signedIn.primary, "you@example.com")
+        XCTAssertEqual(signedIn.primary, "macos")
         XCTAssertEqual(signedIn.secondary, "局域网")
         XCTAssertTrue(signedIn.secondaryIsStatus)
         let offline = connectionChromeIdentity(
             email: "you@example.com", deviceLabel: "macos", route: "局域网", connected: false)
+        XCTAssertEqual(offline.primary, "macos")
         XCTAssertEqual(offline.secondary, "局域网")
         XCTAssertTrue(offline.secondaryIsStatus)
         let guest = connectionChromeIdentity(
@@ -497,6 +498,10 @@ final class ChatDomainTests: XCTestCase {
         XCTAssertEqual(lanGuest.primary, "4060ti")
         XCTAssertEqual(lanGuest.secondary, "局域网")
         XCTAssertTrue(lanGuest.secondaryIsStatus)
+        let accountOnly = connectionChromeIdentity(
+            email: "you@example.com", deviceLabel: "", route: "局域网", connected: true)
+        XCTAssertEqual(accountOnly.primary, "you@example.com")
+        XCTAssertEqual(accountOnly.secondary, "局域网")
     }
 
     func testKeyboardDismissSkipsTextFieldsNotHostingAncestors() {

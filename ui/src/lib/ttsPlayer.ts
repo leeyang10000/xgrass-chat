@@ -154,7 +154,6 @@ export async function speakText(text: string, key: string) {
       () => transport.ttsStatus(),
     );
     if (token !== generation) return;
-    if (ensured.prepared) return;
     busy = true;
     playing = false;
     activeKey = key;
@@ -169,25 +168,27 @@ export async function speakText(text: string, key: string) {
     });
     if (token !== generation) return;
     let totalMs = spoken.durationMs || 0;
-    await playClipBytes(spoken.id, token, totalMs, spoken.wavBase64);
+    const playFirst = playClipBytes(spoken.id, token, totalMs, spoken.wavBase64);
+    let nextPromise = spoken.hasMore ? transport.ttsSpeakNext(spoken.id) : null;
+    await playFirst;
     if (token !== generation) return;
     const playStarted = Date.now();
     const bumpTimer = () =>
       armEndTimer(token, Math.max(50, totalMs - (Date.now() - playStarted) + 280));
-    let hasMore = Boolean(spoken.hasMore);
-    while (hasMore) {
-      const next = await transport.ttsSpeakNext(spoken.id);
+    while (nextPromise) {
+      const next = await nextPromise;
       if (token !== generation) return;
       if (!next || next.done || !next.wavBase64) break;
       const bytes = bytesFromBase64(next.wavBase64);
       if (!isRiffWav(bytes)) {
         throw new Error(ttsErrorCopy());
       }
-      await ttsEnqueueWav(bytes);
-      if (token !== generation) return;
+      const enqueue = ttsEnqueueWav(bytes);
       totalMs += next.durationMs || 0;
       bumpTimer();
-      hasMore = Boolean(next.hasMore);
+      nextPromise = next.hasMore ? transport.ttsSpeakNext(spoken.id) : null;
+      await enqueue;
+      if (token !== generation) return;
     }
     if (token === generation) await ttsFinish();
   } catch (error) {

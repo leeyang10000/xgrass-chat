@@ -421,6 +421,7 @@ private fun XgrassRoot(container: AppContainer, recreated: Boolean) {
                     }
                 }
             }
+            com.xgrass.chat.ui.components.AppToastHost()
         }
         }
     }

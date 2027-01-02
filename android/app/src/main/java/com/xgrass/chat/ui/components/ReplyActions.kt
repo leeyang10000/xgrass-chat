@@ -23,6 +23,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.outlined.Stop
 import androidx.compose.material.icons.outlined.Storage
 import androidx.compose.material.icons.outlined.VolumeUp
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -33,6 +34,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -52,7 +54,9 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.xgrass.chat.data.AssistantMetrics
+import com.xgrass.chat.data.TtsPlayer
 import com.xgrass.chat.domain.SessionStats
+import com.xgrass.chat.domain.TtsSpeak
 import com.xgrass.chat.domain.TurnFooterTarget
 import com.xgrass.chat.domain.TurnMetrics
 import com.xgrass.chat.domain.replyTimestamp
@@ -67,12 +71,15 @@ import kotlinx.coroutines.delay
 fun ReplyActionRow(
     target: TurnFooterTarget,
     modifier: Modifier = Modifier,
-    onSpeak: (String) -> Unit = {},
+    onSpeak: (String, String) -> Unit = { _, _ -> },
 ) {
     val c = LocalXColors.current
     val locale = LocalAppLocale.current
     val en = locale == "en"
     val clipboard = LocalClipboardManager.current
+    val playback by TtsPlayer.playback.collectAsState()
+    val speakKey = TtsSpeak.key(target.entryId, target.text)
+    val speaking = playback.activeKey == speakKey
     var usageOpen by rememberSaveable(target.entryId) { mutableStateOf(false) }
     var exact by rememberSaveable(target.entryId) { mutableStateOf(false) }
     var copied by remember(target.entryId) { mutableStateOf(false) }
@@ -82,7 +89,11 @@ fun ReplyActionRow(
             copied = false
         }
     }
-    Row(modifier.fillMaxWidth().padding(top = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+    Row(
+        modifier.fillMaxWidth().padding(top = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
         if (target.text.isNotBlank()) {
             XInlineIconButton(
                 icon = if (copied) Icons.Outlined.Check else Icons.Outlined.ContentCopy,
@@ -93,15 +104,24 @@ fun ReplyActionRow(
                 },
                 visualSize = 28.dp,
                 iconSize = 16.dp,
+                touchSize = 28.dp,
                 tint = c.tertiary,
             )
             XInlineIconButton(
-                icon = Icons.Outlined.VolumeUp,
-                contentDescription = if (en) "Speak" else "朗读",
-                onClick = { onSpeak(target.text) },
+                icon = if (speaking) Icons.Outlined.Stop else Icons.Outlined.VolumeUp,
+                contentDescription = when {
+                    speaking && playback.busy -> if (en) "Speaking" else "正在朗读"
+                    speaking -> if (en) "Stop speaking" else "停止朗读"
+                    else -> if (en) "Speak" else "朗读"
+                },
+                onClick = {
+                    if (speaking) TtsPlayer.stop()
+                    else onSpeak(target.text, target.entryId)
+                },
                 visualSize = 28.dp,
                 iconSize = 16.dp,
-                tint = c.tertiary,
+                touchSize = 28.dp,
+                tint = if (speaking) c.red else c.tertiary,
             )
         }
         Box(Modifier.weight(1f)) {

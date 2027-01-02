@@ -9,6 +9,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -26,12 +27,14 @@ import com.xgrass.chat.data.AppearanceDefaults
 import com.xgrass.chat.data.ChatController
 import com.xgrass.chat.data.Json
 import com.xgrass.chat.data.SessionInfo
+import com.xgrass.chat.data.VoiceEnsure
 import com.xgrass.chat.data.bool
 import com.xgrass.chat.data.str
 import com.xgrass.chat.ui.components.ErrorBanner
 import com.xgrass.chat.ui.components.NoticeBanner
 import com.xgrass.chat.ui.components.XCardRowDivider
 import com.xgrass.chat.ui.components.showAppToast
+import com.xgrass.chat.domain.VoiceCatalog
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
@@ -314,6 +317,76 @@ private val generalChoices = listOf(
         "final",
     ),
 )
+
+@Composable
+@Composable
+internal fun VoicePage(container: AppContainer, session: SessionInfo?, onBack: () -> Unit) {
+    val prefs by container.settingsRepository.voicePrefs.collectAsState()
+    val scope = rememberCoroutineScope()
+    val en = LocalAppLocale.current == "en"
+    var busy by remember { mutableStateOf(false) }
+    SettingsSubScaffold("语音助手", session, onBack) {
+        Text(
+            "语音助手只保存在这台设备上，不会同步到其他客户端。",
+            color = LocalXColors.current.tertiary,
+            style = XType.caption(),
+            modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp),
+        )
+        SettingsGroup {
+            SelectRow(
+                "自动朗读回复",
+                listOf(VoiceCatalog.OFF to "关闭") + VoiceCatalog.ttsIds.map { it to VoiceCatalog.ttsLabel(it) },
+                prefs.autoTtsModel,
+                !busy,
+                hint = "助手回复完成后，用节点上的 TTS 朗读。关闭则不自动朗读。识别和合成都在节点上运行。",
+            ) { next ->
+                val nextPrefs = prefs.copy(autoTtsModel = next)
+                container.settingsRepository.setVoicePrefs(nextPrefs)
+                busy = true
+                scope.launch {
+                    try {
+                        container.chatController.currentApi()?.let { api ->
+                            VoiceEnsure.autoStart(api, nextPrefs, en)
+                        }
+                    } finally {
+                        busy = false
+                    }
+                }
+            }
+            XCardRowDivider(14.dp)
+            SelectRow(
+                "自动语音识别",
+                listOf(VoiceCatalog.OFF to "关闭") + VoiceCatalog.asrIds.map { it to VoiceCatalog.asrLabel(it) },
+                prefs.autoAsrModel,
+                !busy,
+                hint = "点击麦克风时使用节点上的 ASR。关闭则需先在模型中心启动。",
+            ) { next ->
+                val nextPrefs = prefs.copy(autoAsrModel = next)
+                container.settingsRepository.setVoicePrefs(nextPrefs)
+                busy = true
+                scope.launch {
+                    try {
+                        container.chatController.currentApi()?.let { api ->
+                            VoiceEnsure.autoStart(api, nextPrefs, en)
+                        }
+                    } finally {
+                        busy = false
+                    }
+                }
+            }
+            XCardRowDivider(14.dp)
+            SelectRow(
+                "停止识别后自动发送",
+                listOf("true" to "自动发送", "false" to "仅填入输入框"),
+                if (prefs.autoAsrSend) "true" else "false",
+                !busy,
+                hint = "结束语音输入后，把识别结果作为消息发出。",
+            ) { next ->
+                container.settingsRepository.setVoicePrefs(prefs.copy(autoAsrSend = next == "true"))
+            }
+        }
+    }
+}
 
 @Composable
 internal fun GeneralPage(container: AppContainer, session: SessionInfo?, onBack: () -> Unit) {

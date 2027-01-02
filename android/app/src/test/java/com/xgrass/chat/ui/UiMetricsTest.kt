@@ -351,10 +351,11 @@ class UiMetricsTest {
     @Test
     fun connectionChromeShowsAccountThenHarnessDevice() {
         val signedIn = connectionChromeIdentity("you@example.com", "macos", "局域网", true)
-        assertEquals("you@example.com", signedIn.primary)
+        assertEquals("macos", signedIn.primary)
         assertEquals("局域网", signedIn.secondary)
         assertTrue(signedIn.secondaryIsStatus)
         val offline = connectionChromeIdentity("you@example.com", "macos", "局域网", false)
+        assertEquals("macos", offline.primary)
         assertEquals("局域网", offline.secondary)
         assertTrue(offline.secondaryIsStatus)
         val guest = connectionChromeIdentity(null, "macos", "本机", true)
@@ -364,6 +365,9 @@ class UiMetricsTest {
         assertEquals("4060ti", lanGuest.primary)
         assertEquals("局域网", lanGuest.secondary)
         assertTrue(lanGuest.secondaryIsStatus)
+        val accountOnly = connectionChromeIdentity("you@example.com", "", "局域网", true)
+        assertEquals("you@example.com", accountOnly.primary)
+        assertEquals("局域网", accountOnly.secondary)
     }
 
     @Test

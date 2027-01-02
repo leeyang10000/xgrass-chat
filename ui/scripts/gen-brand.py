@@ -15,14 +15,14 @@ Outputs
   ui/src/brand/mark.svg        source SVG
   ui/src/brand/markPath.ts     path constants consumed by BrandMark.tsx
   ui/public/favicon.svg        web favicon (same SVG)
-  src-tauri/icons/icon.png     512x512 app icon
+  src-tauri/icons/icon.png     1024x1024 app icon (Apple 100pt inset)
   src-tauri/icons/icon.ico     16..256 multi-size app icon
   src-tauri/icons/32x32.png    Linux .deb
   src-tauri/icons/128x128.png  Linux .deb
   src-tauri/icons/128x128@2x.png  Linux .deb (256px)
   src-tauri/icons/tray.png     32x32 tray icon
   src-tauri/icons/tray.ico     16..48 multi-size tray icon
-  icon.icns                    generate with `npx tauri icon src-tauri/icons/icon.png`
+  src-tauri/icons/icon.icns    macOS (iconutil; same inset as icon.png)
   android/app/src/main/res/drawable/ic_launcher_foreground.xml
   android/app/src/main/res/drawable/ic_stat_brand.xml
 
@@ -41,6 +41,9 @@ GREEN_RGB = (0x07, 0xC1, 0x60)
 VIEW = 32.0
 HALF = 16.0                # full-bleed superellipse, no inner margin
 N = 5.0                    # superellipse exponent (iOS / Xiaomi-like squircle)
+# Apple macOS 11+ app-icon grid: 1024 canvas, 824pt squircle, 100pt inset.
+# A 3% inset made Dock / Cmd+Tab icons read a size larger than Safari/Finder.
+MACOS_ICON_MARGIN = 100 / 1024
 
 # Path ops: ("M", p) ("L", p) ("C", c1, c2, end) ("Z",)
 # The stem is a constant-width ribbon around a centre line that bows to the
@@ -297,8 +300,8 @@ def render(size, margin=0.0):
     return out
 
 
-def save_ico(path, sizes):
-    frames = {s: render(s) for s in sizes}
+def save_ico(path, sizes, margin=0.0):
+    frames = {s: render(s, margin=margin) for s in sizes}
     base = frames[max(sizes)]
     base.save(
         path,
@@ -306,6 +309,36 @@ def save_ico(path, sizes):
         sizes=[(s, s) for s in sizes],
         append_images=[frames[s] for s in sizes if s != max(sizes)],
     )
+
+
+def save_icns(path, margin):
+    """Write a macOS .icns via iconutil. No-op when iconutil is unavailable."""
+    import shutil
+    import subprocess
+    import tempfile
+
+    iconutil = shutil.which("iconutil")
+    if not iconutil:
+        print("iconutil not found; skipped icon.icns (install Xcode CLT or run on macOS)")
+        return
+    names = [
+        ("icon_16x16.png", 16),
+        ("icon_16x16@2x.png", 32),
+        ("icon_32x32.png", 32),
+        ("icon_32x32@2x.png", 64),
+        ("icon_128x128.png", 128),
+        ("icon_128x128@2x.png", 256),
+        ("icon_256x256.png", 256),
+        ("icon_256x256@2x.png", 512),
+        ("icon_512x512.png", 512),
+        ("icon_512x512@2x.png", 1024),
+    ]
+    with tempfile.TemporaryDirectory() as td:
+        iconset = Path(td) / "AppIcon.iconset"
+        iconset.mkdir()
+        for name, size in names:
+            render(size, margin=margin).save(iconset / name)
+        subprocess.check_call([iconutil, "-c", "icns", str(iconset), "-o", str(path)])
 
 
 def main():
@@ -334,15 +367,14 @@ def main():
         print("brand vector assets written")
         return
 
-    render(512, margin=0.03).save(icons / "icon.png")
+    render(1024, margin=MACOS_ICON_MARGIN).save(icons / "icon.png")
     save_ico(icons / "icon.ico", [16, 24, 32, 48, 64, 128, 256])
-    # Sizes required by the Linux .deb bundle. `npx tauri icon` writes these
-    # too, but keeping them here means re-running the brand script alone does
-    # not leave stale small icons behind. icon.icns still comes from
-    # `npx tauri icon` (it needs the full macOS iconset).
-    render(32, margin=0.03).save(icons / "32x32.png")
-    render(128, margin=0.03).save(icons / "128x128.png")
-    render(256, margin=0.03).save(icons / "128x128@2x.png")
+    save_icns(icons / "icon.icns", MACOS_ICON_MARGIN)
+    # Sizes required by the Linux .deb bundle. Same Apple-grid inset as the
+    # macOS icns so desktop launchers match Dock / Cmd+Tab scale.
+    render(32, margin=MACOS_ICON_MARGIN).save(icons / "32x32.png")
+    render(128, margin=MACOS_ICON_MARGIN).save(icons / "128x128.png")
+    render(256, margin=MACOS_ICON_MARGIN).save(icons / "128x128@2x.png")
     render(32).save(icons / "tray.png")
     save_ico(icons / "tray.ico", [16, 20, 24, 32, 48])
 

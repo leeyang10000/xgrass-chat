@@ -117,16 +117,18 @@ final class HarnessAPI: @unchecked Sendable {
         try await requestJSON("GET", path, body: nil, tokenOverride: nil, extraHeaders: [:], phase: phase)
     }
 
-    func postJSON(_ path: String, body: JSONValue = .object([:]), extraHeaders: [String: String] = [:]) async throws -> JSONValue? {
-        try await requestJSON("POST", path, body: body, tokenOverride: nil, extraHeaders: extraHeaders, phase: .business)
+    func postJSON(_ path: String, body: JSONValue = .object([:]), extraHeaders: [String: String] = [:],
+                  timeout: TimeInterval? = nil) async throws -> JSONValue? {
+        try await requestJSON("POST", path, body: body, tokenOverride: nil, extraHeaders: extraHeaders, phase: .business, timeout: timeout)
     }
 
     func requestJSON(_ method: String, _ path: String, body: JSONValue? = nil,
                      tokenOverride: String? = nil, extraHeaders: [String: String] = [:],
-                     phase: RequestPhase = .business) async throws -> JSONValue? {
+                     phase: RequestPhase = .business, timeout: TimeInterval? = nil) async throws -> JSONValue? {
         let url = try urlFor(path)
         var request = URLRequest(url: url)
         request.httpMethod = method
+        if let timeout { request.timeoutInterval = timeout }
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         if let tokenOverride {
             request.setValue("Bearer \(tokenOverride)", forHTTPHeaderField: "Authorization")
@@ -148,7 +150,8 @@ final class HarnessAPI: @unchecked Sendable {
         }
         let response: HTTPResponseData
         do {
-            response = try await http.send(request)
+            let client = (timeout ?? 0) > 20 ? streamHttp : http
+            response = try await client.send(request)
         } catch let error as XgrassError {
             var mapped = error
             if error.network || error.certificate { mapped.phase = phase }

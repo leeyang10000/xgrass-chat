@@ -480,7 +480,7 @@ export function deviceConnectErrorCopy(
       };
 }
 
-/** Account + current harness for chrome that used to show only the node label. */
+/** Current harness name for chrome, with account email only as a fallback. */
 export function connectionChromeIdentity(input: {
   email?: string | null;
   deviceLabel?: string | null;
@@ -493,23 +493,23 @@ export function connectionChromeIdentity(input: {
   const device = input.deviceLabel?.trim() || null;
   const source = input.sourceText?.trim() || null;
   const unsigned = input.unsignedLabel?.trim() || null;
+  if (device) {
+    return {
+      primary: device,
+      secondary: source || (input.connected ? null : input.disconnectedLabel),
+      secondaryIsStatus: Boolean(source) || !input.connected,
+    };
+  }
   if (email) {
     return {
       primary: email,
-      secondary: source || (input.connected ? device : input.disconnectedLabel),
+      secondary: source || input.disconnectedLabel,
       secondaryIsStatus: true,
     };
   }
   if (unsigned) {
     return {
       primary: unsigned,
-      secondary: source || (input.connected ? device : input.disconnectedLabel),
-      secondaryIsStatus: true,
-    };
-  }
-  if (device) {
-    return {
-      primary: device,
       secondary: source || (input.connected ? null : input.disconnectedLabel),
       secondaryIsStatus: Boolean(source) || !input.connected,
     };

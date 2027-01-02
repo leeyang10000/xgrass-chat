@@ -12,13 +12,14 @@ struct TaskDetailScreen: View {
     var onPreviewFence: (String, String) -> Void
 
     @Environment(\.xColors) private var c
-    @Environment(\.xFontScale) private var scale
     @Environment(\.xLocale) private var locale
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
     @State private var composerOverlayHeight: CGFloat = 0
     @State private var headerOverlayHeight: CGFloat = 0
     @State private var showBackToBottom = false
     @State private var jumpEpoch = 0
+    @State private var holdSpeak = HoldSpeakChrome()
 
     init(repository: TaskRepository, chat: ChatController, nodeManager: NodeSessionManager,
          store: SecureStore, settings: SettingsRepository, appearance: AppearanceController,
@@ -96,7 +97,7 @@ struct TaskDetailScreen: View {
                     onOpenPreview: onOpenPreview,
                     onPreviewFence: onPreviewFence,
                     onQuote: { _ in },
-                    onSpeak: { chat.speakReply($0) },
+                    onSpeak: { chat.speakReply($0, key: $1) },
                     onRetryHistory: { controller.retry() },
                     onLoadOlder: { _ in false },
                     loadImage: { path in await chat.fetchAttachmentBytes(path: path) },
@@ -109,7 +110,8 @@ struct TaskDetailScreen: View {
                     },
                     topReserve: headerOverlayHeight,
                     bottomReserve: composerOverlayHeight,
-                    jumpEpoch: jumpEpoch
+                    jumpEpoch: jumpEpoch,
+                    showBackToBottom: $showBackToBottom
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .transaction { $0.animation = nil }
@@ -130,17 +132,6 @@ struct TaskDetailScreen: View {
                         ChatOverlayVeil(edge: .bottom)
                         VStack(spacing: 0) {
                             Color.clear.frame(height: UiMetrics.headerVeilPad)
-                            if let notice = chatUi.notice {
-                                Text(notice)
-                                    .font(.system(size: 12 * scale))
-                                    .foregroundStyle(c.secondary)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .padding(.horizontal, 14).padding(.vertical, 8)
-                                    .background(c.bgSoft.opacity(0.92))
-                                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                    .padding(.horizontal, 12)
-                                    .padding(.bottom, 6)
-                            }
                             if !chatUi.awaitingSessionData {
                                 if let question = chatUi.questions.first {
                                     QuestionPromptView(
@@ -152,6 +143,7 @@ struct TaskDetailScreen: View {
                                     ChatComposerView(
                                         chat: chat,
                                         appearance: appearance,
+                                        settings: settings,
                                         onPreviewAttachment: { _ in },
                                         enableSkills: true,
                                         skills: payload?.skills ?? [],
@@ -181,17 +173,32 @@ struct TaskDetailScreen: View {
                     }
                     .fixedSize(horizontal: false, vertical: true)
                 }
+                .overlay(alignment: .bottom) {
+                    if holdSpeak.active {
+                        HoldSpeakOverlay(
+                            cancelling: holdSpeak.cancelling,
+                            level: holdSpeak.level,
+                            locale: locale,
+                            reduceMotion: reduceMotion,
+                            bottomBleed: safeArea.bottom
+                        )
+                        .frame(maxWidth: .infinity)
+                        .frame(height: CGFloat(HoldSpeak.overlayHeight) + safeArea.bottom)
+                        .allowsHitTesting(false)
+                    }
+                }
                 .overlay(alignment: .bottomTrailing) {
                     if showBackToBottom {
                         BackToBottomButton { jumpEpoch += 1 }
                             .padding(.trailing, UiMetrics.readingGutter)
                             .padding(.bottom, composerOverlayHeight + UiMetrics.transcriptBottomGap)
+                            .zIndex(20)
                     }
                 }
             }
             .onPreferenceChange(HeaderOverlayHeightKey.self) { headerOverlayHeight = $0 }
             .onPreferenceChange(ComposerOverlayHeightKey.self) { composerOverlayHeight = $0 }
-            .onPreferenceChange(ShowBackToBottomKey.self) { showBackToBottom = $0 }
+            .onPreferenceChange(HoldSpeakChromeKey.self) { holdSpeak = $0 }
         }
         .ignoresSafeArea(.container, edges: .vertical)
     }

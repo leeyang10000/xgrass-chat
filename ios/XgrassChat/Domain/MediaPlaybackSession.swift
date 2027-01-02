@@ -6,6 +6,8 @@ enum MediaPlaybackSession {
     static let category: AVAudioSession.Category = .playback
     static let options: AVAudioSession.CategoryOptions = [.allowBluetoothA2DP, .allowAirPlay]
 
+    private static var deactivateToken = 0
+
     static func mode(audioOnly: Bool) -> AVAudioSession.Mode {
         audioOnly ? .default : .moviePlayback
     }
@@ -20,10 +22,19 @@ enum MediaPlaybackSession {
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 
+    /// Drop a queued `deactivateAfterCurrentFrame` so a new recording session
+    /// is not torn down on the next run-loop turn.
+    static func cancelPendingDeactivate() {
+        deactivateToken += 1
+    }
+
     /// Audio hardware teardown can stall the current frame for seconds. Leave
     /// the preview first, then drop the session on the next turn of the run loop.
     static func deactivateAfterCurrentFrame() {
+        deactivateToken += 1
+        let token = deactivateToken
         DispatchQueue.main.async {
+            guard token == deactivateToken else { return }
             deactivate()
         }
     }

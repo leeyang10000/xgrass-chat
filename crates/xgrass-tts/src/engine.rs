@@ -20,7 +20,7 @@ use crate::wav::encode_pcm16_wav;
 
 const MIN_FILE_BYTES: u64 = 1024;
 const MAX_TEXT_CHARS: usize = 8_000;
-const SENTENCE_GAP_SECS: f32 = 0.12;
+const SENTENCE_GAP_SECS: f32 = 0.08;
 const PEAK_LIMIT: f32 = 0.99;
 
 /// Files needed to load the host engine from Local Models (not `$XGRASS_HOME/tts`).

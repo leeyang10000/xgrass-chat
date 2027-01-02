@@ -152,7 +152,7 @@ npm run tauri:build          # Windows → NSIS
 
 Windows 安装包按 per-machine 安装：需要管理员权限，默认装到 `C:\Program Files\xgrass-chat`，开始菜单文件夹为 `Xgrass Chat`；安装向导里也可以改路径。不在本机交叉编译：Windows 只打 NSIS，macOS 和 Linux 脚本要在对应系统上运行。发新版本时先改 `src-tauri/tauri.conf.json` 的 `version`（可同步 Cargo workspace 的 `version`）。
 
-图标由 `ui/scripts/gen-brand.py` 生成，Tauri 需要的 `icon.icns` 等整套尺寸用 `npx tauri icon src-tauri/icons/icon.png` 重新生成；`tray.ico` / `tray.png` 供托盘使用，不要删除。
+图标由 `ui/scripts/gen-brand.py` 生成（桌面图标按 Apple 1024 画布 100pt 内缩，避免 Dock / Cmd+Tab 比系统应用大一圈；iOS 仍全出血由系统蒙版裁切）。`tray.ico` / `tray.png` 供托盘使用，不要删除。
 
 ### 电脑操作（CUA）运行时
 

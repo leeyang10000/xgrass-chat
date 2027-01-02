@@ -134,7 +134,7 @@ jobs:
           assert info['NSLocalNetworkUsageDescription'].strip()
           assert info['NSCameraUsageDescription'].strip()
           assert info['NSMicrophoneUsageDescription'].strip()
-          assert info['NSSpeechRecognitionUsageDescription'].strip()
+          assert 'NSSpeechRecognitionUsageDescription' not in info
           assert info['ITSAppUsesNonExemptEncryption'] is False
           assert 'remote-notification' in info['UIBackgroundModes']
           debug_info = plistlib.loads(pathlib.Path('ios/Config/Info-Debug.plist').read_bytes())

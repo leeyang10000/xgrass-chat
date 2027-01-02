@@ -10,12 +10,16 @@ import com.xgrass.chat.domain.normalizeCollapseTiming
 import com.xgrass.chat.domain.normalizeFoldedReplies
 import com.xgrass.chat.domain.normalizeTranscriptView
 import com.xgrass.chat.domain.presentationPolicyFor
+import com.xgrass.chat.domain.VoicePrefs
 import java.util.Base64
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 
 /** Node settings / providers / skills / MCP / capabilities API facade. */
-class SettingsRepository(private val nodeManager: NodeSessionManager) {
+class SettingsRepository(
+    private val nodeManager: NodeSessionManager,
+    private val store: SecureStore? = null,
+) {
 
     private val _codeBlockCollapsed = MutableStateFlow(true)
     /** Latest node `codeBlockCollapsed` seen from /api/settings or /api/appearance. */
@@ -23,6 +27,9 @@ class SettingsRepository(private val nodeManager: NodeSessionManager) {
 
     private val _presentationPolicy = MutableStateFlow(presentationPolicyFor())
     val presentationPolicy: StateFlow<PresentationPolicy> = _presentationPolicy
+
+    private val _voicePrefs = MutableStateFlow(VoicePrefsStore.load(store))
+    val voicePrefs: StateFlow<VoicePrefs> = _voicePrefs
 
     private var transcriptView = DEFAULT_TRANSCRIPT_VIEW
     private var collapseTiming = DEFAULT_COLLAPSE_TIMING
@@ -47,6 +54,11 @@ class SettingsRepository(private val nodeManager: NodeSessionManager) {
         collapseTiming = DEFAULT_COLLAPSE_TIMING
         foldedReplies = DEFAULT_FOLDED_REPLIES
         publishPolicy()
+    }
+
+    fun setVoicePrefs(prefs: VoicePrefs) {
+        _voicePrefs.value = prefs
+        VoicePrefsStore.save(store, prefs)
     }
 
     private suspend fun <T> call(block: suspend (NodeSession, HarnessApi) -> T): T {

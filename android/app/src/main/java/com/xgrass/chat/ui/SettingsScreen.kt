@@ -34,6 +34,7 @@ import androidx.compose.material.icons.outlined.Computer
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Dns
 import androidx.compose.material.icons.outlined.Extension
+import androidx.compose.material.icons.outlined.GraphicEq
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Key
 import androidx.compose.material.icons.outlined.Language
@@ -88,6 +89,7 @@ internal enum class SettingsPage(val title: String, val icon: ImageVector, val r
     Models("模型", Icons.Outlined.Memory),
     Search("搜索", Icons.Outlined.Search),
     General("通用", Icons.Outlined.Settings),
+    Voice("语音助手", Icons.Outlined.GraphicEq, false),
     Auth("鉴权", Icons.Outlined.Key, false),
     Browser("浏览器", Icons.Outlined.Language),
     Desktop("桌面", Icons.Outlined.Computer),
@@ -151,8 +153,8 @@ fun SettingsScreen(container: AppContainer, onClose: () -> Unit) {
                         }
                     }
                     Text(
-                        session?.let { "节点设置保存在「${it.label}」上，会影响使用同一节点的其他客户端。" }
-                            ?: "鉴权、外观、后台提醒与关于可离线查看；其余设置需要连接节点。",
+                        session?.let { "节点设置保存在「${it.label}」上，会影响使用同一节点的其他客户端。语音助手只保存在本机，不会同步。" }
+                            ?: "鉴权、外观、语音助手、后台提醒与关于可离线查看；语音助手只保存在本机。其余设置需要连接节点。",
                         color = c.tertiary, style = MaterialTheme.typography.labelSmall,
                     )
                 }
@@ -163,6 +165,7 @@ fun SettingsScreen(container: AppContainer, onClose: () -> Unit) {
             SettingsPage.Models -> ModelsPage(container, session, back)
             SettingsPage.Search -> SearchPage(container, session, back)
             SettingsPage.General -> GeneralPage(container, session, back)
+            SettingsPage.Voice -> VoicePage(container, session, back)
             SettingsPage.Browser -> BrowserPage(container, session, back)
             SettingsPage.Desktop -> DesktopPage(container, session, back)
             SettingsPage.Proxy -> ProxyPage(container, session, back)

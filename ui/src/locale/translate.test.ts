@@ -13,6 +13,7 @@ test("new interface keys reach both dictionaries", () => {
   assert.equal(translate("en", "settings.nav.general"), "General");
   assert.equal(translate("zh", "settings.nav.voice"), "语音助手");
   assert.equal(translate("en", "settings.nav.voice"), "Voice");
+  assert.equal(translate("zh", "settings.voice.localHint"), "语音助手只保存在这台设备上，不会同步到其他客户端。");
   assert.equal(translate("zh", "settings.voice.autoTts.title"), "自动朗读回复");
   assert.equal(translate("zh", "settings.voice.off"), "关闭");
   assert.equal(translate("zh", "settings.voice.autoAsr.title"), "自动语音识别");

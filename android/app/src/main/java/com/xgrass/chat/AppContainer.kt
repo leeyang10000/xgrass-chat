@@ -66,6 +66,7 @@ import com.xgrass.chat.data.NodeSessionManager
 import com.xgrass.chat.data.PreviewRepository
 import com.xgrass.chat.data.SecureStore
 import com.xgrass.chat.data.SettingsRepository
+import com.xgrass.chat.data.VoiceEnsure
 import com.xgrass.chat.data.TaskRepository
 import com.xgrass.chat.node.NativeHostBridge
 import com.xgrass.chat.node.NodeControlHandler
@@ -371,15 +372,21 @@ class AppContainer(private val application: Application) {
             appsController.onSessionReset(generation)
             appLogoLoader.reset()
             settingsRepository.onSessionReset()
-            if (nodeManager.current() != null) {
-                scope.launch { runCatching { settingsRepository.getSettings() } }
+            val session = nodeManager.current()
+            if (session != null) {
+                scope.launch {
+                    runCatching { settingsRepository.getSettings() }
+                    val en = appearance.state.value.locale == "en"
+                    VoiceEnsure.autoStart(session.api, settingsRepository.voicePrefs.value, en)
+                }
             }
         }
         appLogoLoader = createAppLogoLoader(nodeManager)
         previewRepository = PreviewRepository(application, store, nodeManager)
         chatController = ChatController(nodeManager, store)
         lanDiscovery = LanDiscoveryManager(application)
-        settingsRepository = SettingsRepository(nodeManager)
+        settingsRepository = SettingsRepository(nodeManager, store)
+        chatController.voicePrefs = { settingsRepository.voicePrefs.value }
         taskRepository = TaskRepository(nodeManager)
         appearance = AppearanceController(store)
         voiceWorker = VoiceWorkerHost(this, scope)

@@ -15,6 +15,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import android.Manifest
 import android.content.pm.PackageManager
+import android.provider.Settings
 import java.io.File
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -37,8 +38,6 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.layout.LazyLayoutCacheWindow
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -64,7 +63,6 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 import androidx.lifecycle.Lifecycle
@@ -73,8 +71,11 @@ import com.xgrass.chat.AppContainer
 import com.xgrass.chat.data.PendingAttachment
 import com.xgrass.chat.data.PreviewSource
 import com.xgrass.chat.domain.CitationSheetRequest
+import com.xgrass.chat.ui.components.AppToast
 import com.xgrass.chat.ui.components.ApprovalCardView
+import com.xgrass.chat.domain.HoldSpeakChrome
 import com.xgrass.chat.ui.components.ChatComposer
+import com.xgrass.chat.ui.components.HoldSpeakOverlay
 import com.xgrass.chat.ui.components.ChatDrawer
 import com.xgrass.chat.ui.components.ChatCodeBlockState
 import com.xgrass.chat.ui.components.ChatTimeline
@@ -91,13 +92,13 @@ import com.xgrass.chat.ui.components.LoadingChatState
 import com.xgrass.chat.ui.components.ErrorBanner
 import com.xgrass.chat.ui.components.PlanReviewCardView
 import com.xgrass.chat.ui.components.QuestionCardView
-import com.xgrass.chat.ui.components.XInlineIconButton
 import com.xgrass.chat.ui.components.rememberChatFollowController
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
 @Composable
 fun ChatScreen(
     container: AppContainer,
@@ -143,6 +144,13 @@ fun ChatScreen(
         generation = chat.streamGeneration,
         drawerActive = drawerActive,
     )
+    var didPinHistory by remember(chat.streamGeneration) { mutableStateOf(false) }
+    LaunchedEffect(chat.entries.size, chat.loadingHistory, chat.streamGeneration) {
+        if (!didPinHistory && chat.entries.isNotEmpty() && !chat.loadingHistory) {
+            didPinHistory = true
+            follow.requestInitialPin()
+        }
+    }
     val defaultCollapsed by container.settingsRepository.codeBlockCollapsed.collectAsState()
     val codeBlockState = remember(session?.generation) { ChatCodeBlockState() }
     var citationSheet by remember(session?.generation) { mutableStateOf<CitationSheetRequest?>(null) }
@@ -150,13 +158,16 @@ fun ChatScreen(
         val active = citationSheet
         if (active != null && chat.entries.none { it.id == active.answerId }) citationSheet = null
     }
+    LaunchedEffect(chat.submitError) {
+        val message = chat.submitError ?: return@LaunchedEffect
+        if (message.isNotBlank()) AppToast.error(message)
+    }
     LaunchedEffect(defaultCollapsed) { codeBlockState.defaultCollapsed = defaultCollapsed }
     DisposableEffect(session?.generation) {
         MarkdownRenderCache.clear()
         onDispose { MarkdownRenderCache.clear() }
     }
 
-    var attachError by remember(session?.generation) { mutableStateOf<String?>(null) }
     var composerOverlayHeightPx by remember { mutableStateOf(0) }
     var headerOverlayHeightPx by remember { mutableStateOf(0) }
     // Suppress local notifications while the chat for this node is actually focused.
@@ -235,17 +246,16 @@ fun ChatScreen(
         pickingFor = null
         if (uris.isEmpty() || generation != chat.streamGeneration) return
         scope.launch {
-            attachError = null
             for (uri in uris) {
                 val current = container.chatController.stateFlow.value
                 if (current.streamGeneration != generation) return@launch
                 if (current.draftAttachments.size >= 8) {
-                    attachError = L("最多添加 8 个附件", "Up to 8 attachments")
+                    AppToast.error(L("最多添加 8 个附件", "Up to 8 attachments"))
                     break
                 }
                 val result = withContext(Dispatchers.IO) { readAttachment(context, uri) }
                 result.onSuccess { container.chatController.addAttachment(it, generation) }
-                    .onFailure { attachError = it.message ?: L("读取附件失败", "Unable to read attachment") }
+                    .onFailure { AppToast.error(it.message ?: L("读取附件失败", "Unable to read attachment")) }
             }
         }
     }
@@ -259,7 +269,7 @@ fun ChatScreen(
     }
     val cameraPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (!granted) {
-            attachError = L("未授予相机权限", "Camera permission denied")
+            AppToast.error(L("未授予相机权限", "Camera permission denied"))
             return@rememberLauncherForActivityResult
         }
         val dir = File(context.cacheDir, "camera").apply { mkdirs() }
@@ -277,11 +287,24 @@ fun ChatScreen(
             cameraPermission.launch(Manifest.permission.CAMERA)
         }
     }
-    val (recording, toggleVoice) = rememberVoiceInput(
+    val voicePrefs by container.settingsRepository.voicePrefs.collectAsState()
+    var holdChrome by remember { mutableStateOf(HoldSpeakChrome()) }
+    val reduceMotion = remember(context) {
+        Settings.Global.getFloat(context.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f
+    }
+    val holdSpeak = rememberVoiceInput(
         generation = chat.streamGeneration,
         enabled = focused && !voiceCall.active && chat.approvals.isEmpty() && chat.questions.isEmpty() && chat.planReviews.isEmpty(),
+        api = container.chatController.currentApi(),
+        prefs = voicePrefs,
+        currentDraft = { container.chatController.stateFlow.value.draft },
         onText = { container.chatController.updateDraft(it, chat.streamGeneration) },
-        onError = { attachError = it },
+        onSend = {
+            val sent = container.chatController.sendCurrentDraft()
+            if (sent) follow.requestBackToBottom()
+            sent
+        },
+        onError = { AppToast.error(it) },
     )
 
     ChatDrawer(
@@ -326,7 +349,7 @@ fun ChatScreen(
                             onOpenPreview = onOpenPreview,
                             onOpenApp = { key -> container.appsController.openApp(key) },
                             onQuote = { container.chatController.addQuote(it) },
-                            onSpeak = { container.chatController.speakReply(it) },
+                            onSpeak = { text, key -> container.chatController.speakReply(text, key) },
                             onOpenCitation = { citationSheet = it },
                             onSelectingChange = { selectingMessage = it },
                             topReserve = headerOverlayDp,
@@ -383,31 +406,8 @@ fun ChatScreen(
                             )
                         }
                     }
-                    chat.notice?.let { message ->
-                        Row(
-                            Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp)
-                                .background(c.bgSoft.copy(alpha = 0.92f), RoundedCornerShape(UiRadius.sm))
-                                .padding(start = 14.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(message, modifier = Modifier.weight(1f), color = c.secondary, style = XType.caption(LocalXFontScale.current))
-                            XInlineIconButton(Icons.Outlined.Close, L("关闭", "Close"), { container.chatController.setNotice(null) }, iconSize = 16.dp)
-                        }
-                    }
                     if (!chat.awaitingSessionData) {
                         Column(Modifier.widthIn(max = UiMetrics.composerMaxWidth.dp).fillMaxWidth()) {
-                            (chat.submitError ?: attachError)?.let { message ->
-                                Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)
-                                    .background(c.red.copy(alpha = 0.08f), RoundedCornerShape(UiRadius.sm)).padding(start = 14.dp),
-                                    verticalAlignment = Alignment.CenterVertically) {
-                                    Text(message, color = c.red, style = XType.caption(LocalXFontScale.current),
-                                        maxLines = 3, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                                    XInlineIconButton(Icons.Outlined.Close, L("关闭", "Close"), {
-                                        container.chatController.clearSubmitError()
-                                        attachError = null
-                                    }, iconSize = 16.dp)
-                                }
-                            }
                             when {
                                 approval != null -> {
                                     Box(Modifier.padding(horizontal = 12.dp)) {
@@ -444,14 +444,14 @@ fun ChatScreen(
                                 else -> ChatComposer(
                                     chat = chat,
                                     container = container,
-                                    recording = recording,
+                                    holdSpeak = holdSpeak,
+                                    onHoldOverlay = { holdChrome = it },
                                     onPickFiles = { pickingFor = chat.streamGeneration; pickFiles.launch(arrayOf("*/*")) },
                                     onPickMedia = {
                                         pickingFor = chat.streamGeneration
                                         pickMedia.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
                                     },
                                     onPickCamera = { launchCamera() },
-                                    onSpeech = { attachError = null; toggleVoice() },
                                     onOpenLiveAssist = onOpenLiveAssist,
                                     onOpenVoiceCall = onOpenVoiceCall,
                                     onOpenPreview = onOpenPreview,
@@ -474,6 +474,17 @@ fun ChatScreen(
                 ) {
                     ChatTopBar(session, chat, onOpenDrawer, account.user?.email)
                 }
+                if (holdChrome.active) {
+                    HoldSpeakOverlay(
+                        cancelling = holdChrome.cancelling,
+                        level = holdChrome.level,
+                        reduceMotion = reduceMotion,
+                        fillBottom = true,
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth(),
+                    )
+                }
                 if (follow.showBackToBottom && chat.entries.isNotEmpty() && !chat.awaitingSessionData) {
                     BackToBottomButton(
                         onClick = { follow.requestBackToBottom() },
@@ -483,7 +494,7 @@ fun ChatScreen(
                                 end = UiMetrics.readingGutter.dp,
                                 bottom = reserve + UiMetrics.transcriptBottomGap.dp,
                             )
-                            .zIndex(8f),
+                            .zIndex(20f),
                     )
                 }
             }

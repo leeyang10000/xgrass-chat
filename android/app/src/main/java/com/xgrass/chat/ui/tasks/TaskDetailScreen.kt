@@ -2,6 +2,7 @@
 
 package com.xgrass.chat.ui.tasks
 
+import android.provider.Settings
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -25,7 +26,6 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.layout.LazyLayoutCacheWindow
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.StopCircle
@@ -43,6 +43,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.unit.dp
@@ -53,6 +54,7 @@ import com.xgrass.chat.AppContainer
 import com.xgrass.chat.data.SessionInfo
 import com.xgrass.chat.data.TaskPreviewPayload
 import com.xgrass.chat.domain.CitationSheetRequest
+import com.xgrass.chat.domain.HoldSpeakChrome
 import com.xgrass.chat.ui.DividerLine
 import com.xgrass.chat.ui.LocalAppLocale
 import com.xgrass.chat.ui.LocalOpenPreview
@@ -64,11 +66,12 @@ import com.xgrass.chat.ui.components.BackToBottomButton
 import com.xgrass.chat.ui.components.ChatSurface
 import com.xgrass.chat.ui.components.ChatViewport
 import com.xgrass.chat.ui.components.chatSurface
-import com.xgrass.chat.ui.UiRadius
 import com.xgrass.chat.ui.XButton
 import com.xgrass.chat.ui.XType
 import com.xgrass.chat.ui.components.ChatCodeBlockState
 import com.xgrass.chat.ui.components.ChatComposer
+import com.xgrass.chat.ui.components.AppToast
+import com.xgrass.chat.ui.components.HoldSpeakOverlay
 import com.xgrass.chat.ui.components.ChatTimeline
 import com.xgrass.chat.ui.components.CitationBottomSheet
 import com.xgrass.chat.ui.components.EmptyChatState
@@ -79,6 +82,7 @@ import com.xgrass.chat.ui.components.QuestionCardView
 import com.xgrass.chat.ui.components.XInlineIconButton
 import com.xgrass.chat.ui.components.rememberChatFollowController
 import com.xgrass.chat.ui.components.taskStatusLabel
+import com.xgrass.chat.ui.rememberVoiceInput
 
 @Composable
 fun TaskDetailScreen(
@@ -201,8 +205,35 @@ private fun TaskChatPane(
         entries = chat.entries,
         generation = state.generation,
     )
+    var didPinHistory by remember(state.generation) { mutableStateOf(false) }
+    LaunchedEffect(chat.entries.size, chat.loadingHistory, state.generation) {
+        if (!didPinHistory && chat.entries.isNotEmpty() && !chat.loadingHistory) {
+            didPinHistory = true
+            follow.requestInitialPin()
+        }
+    }
 
     var composerOverlayHeightPx by remember { mutableStateOf(0) }
+    val voicePrefs by container.settingsRepository.voicePrefs.collectAsState()
+    var holdChrome by remember { mutableStateOf(HoldSpeakChrome()) }
+    val context = LocalContext.current
+    val reduceMotion = remember(context) {
+        Settings.Global.getFloat(context.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f
+    }
+    val holdSpeak = rememberVoiceInput(
+        generation = state.generation,
+        enabled = chat.questions.isEmpty(),
+        api = container.chatController.currentApi(),
+        prefs = voicePrefs,
+        currentDraft = { controller.stateFlow.value.draft },
+        onText = controller::updateDraft,
+        onSend = {
+            val sent = controller.sendDraft()
+            if (sent) follow.requestBackToBottom()
+            sent
+        },
+        onError = { AppToast.error(it) },
+    )
     val density = LocalDensity.current
     val reserve = with(density) { composerOverlayHeightPx.toDp() }
     val headerOverlayDp = with(density) { headerOverlayHeightPx.toDp() }
@@ -220,7 +251,7 @@ private fun TaskChatPane(
                         onOpenPreview = onOpenPreview,
                         onOpenApp = { key -> container.appsController.openApp(key) },
                         onQuote = { },
-                        onSpeak = { container.chatController.speakReply(it) },
+                        onSpeak = { text, key -> container.chatController.speakReply(text, key) },
                         onRevealProcess = { controller.revealProcess(it) },
                         onOpenCitation = onOpenCitation,
                         topReserve = headerOverlayDp,
@@ -256,16 +287,6 @@ private fun TaskChatPane(
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
                     Spacer(Modifier.height(UiMetrics.headerVeilPad.dp))
-                    chat.notice?.let { message ->
-                    Row(
-                        Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp)
-                            .background(c.bgSoft.copy(alpha = 0.92f), RoundedCornerShape(UiRadius.sm))
-                            .padding(start = 14.dp, top = 8.dp, bottom = 8.dp, end = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(message, modifier = Modifier.weight(1f), color = c.secondary, style = XType.caption())
-                    }
-                }
                 if (!chat.awaitingSessionData) {
                     Column(Modifier.widthIn(max = UiMetrics.composerMaxWidth.dp).fillMaxWidth()) {
                         val pending = chat.questions.firstOrNull()
@@ -282,11 +303,11 @@ private fun TaskChatPane(
                             ChatComposer(
                                 chat = chat,
                                 container = container,
-                                recording = false,
+                                holdSpeak = holdSpeak,
+                                onHoldOverlay = { holdChrome = it },
                                 onPickFiles = {},
                                 onPickMedia = {},
                                 onPickCamera = {},
-                                onSpeech = {},
                                 onOpenPreview = onOpenPreview,
                                 enableSkills = true,
                                 skills = payload.skills,
@@ -310,6 +331,17 @@ private fun TaskChatPane(
                     }
                 }
             }
+            if (holdChrome.active) {
+                HoldSpeakOverlay(
+                    cancelling = holdChrome.cancelling,
+                    level = holdChrome.level,
+                    reduceMotion = reduceMotion,
+                    fillBottom = true,
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth(),
+                )
+            }
             if (follow.showBackToBottom && chat.entries.isNotEmpty() && !chat.awaitingSessionData) {
                 BackToBottomButton(
                     onClick = { follow.requestBackToBottom() },
@@ -319,7 +351,7 @@ private fun TaskChatPane(
                             end = UiMetrics.readingGutter.dp,
                             bottom = reserve + UiMetrics.transcriptBottomGap.dp,
                         )
-                        .zIndex(8f),
+                        .zIndex(20f),
                 )
             }
         }

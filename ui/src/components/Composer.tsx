@@ -720,7 +720,6 @@ export function Composer({
           void transport.dictationCancel();
           return;
         }
-        if (ensured.prepared) return;
       }
       ensuring.current = false;
       capturing.current = true;

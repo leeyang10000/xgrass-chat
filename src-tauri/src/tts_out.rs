@@ -100,7 +100,7 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 #[tauri::command]
-pub fn tts_play(state: State<'_, TtsOut>, data: String) -> Result<(), String> {
+pub async fn tts_play(state: State<'_, TtsOut>, data: String) -> Result<(), String> {
     let wav = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, data.trim())
         .map_err(|error| format!("tts clip is not valid base64: {error}"))?;
     if wav.len() < 16 {
@@ -108,25 +108,19 @@ pub fn tts_play(state: State<'_, TtsOut>, data: String) -> Result<(), String> {
     }
     let epoch = state.epoch.fetch_add(1, Ordering::SeqCst) + 1;
     let (ack_tx, ack_rx) = mpsc::sync_channel(1);
-    let guard = lock(&state.tx);
-    let sender = guard
-        .as_ref()
-        .ok_or_else(|| "tts playback is unavailable".to_string())?;
-    sender
-        .send(Cmd::Play {
+    send_cmd(
+        &state,
+        Cmd::Play {
             wav,
             epoch,
             ack: ack_tx,
-        })
-        .map_err(|_| "tts playback thread exited".to_string())?;
-    drop(guard);
-    ack_rx
-        .recv()
-        .unwrap_or_else(|_| Err("tts playback thread exited".into()))
+        },
+    )?;
+    wait_ack(ack_rx).await
 }
 
 #[tauri::command]
-pub fn tts_enqueue(state: State<'_, TtsOut>, data: String) -> Result<(), String> {
+pub async fn tts_enqueue(state: State<'_, TtsOut>, data: String) -> Result<(), String> {
     let wav = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, data.trim())
         .map_err(|error| format!("tts clip is not valid base64: {error}"))?;
     if wav.len() < 16 {
@@ -134,42 +128,52 @@ pub fn tts_enqueue(state: State<'_, TtsOut>, data: String) -> Result<(), String>
     }
     let epoch = state.epoch.load(Ordering::SeqCst);
     if epoch == 0 {
-        return tts_play(state, data);
+        return tts_play(state, data).await;
     }
     let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+    send_cmd(
+        &state,
+        Cmd::Enqueue {
+            wav,
+            epoch,
+            ack: ack_tx,
+        },
+    )?;
+    wait_ack(ack_rx).await
+}
+
+async fn wait_ack(ack_rx: std::sync::mpsc::Receiver<Result<(), String>>) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        ack_rx
+            .recv()
+            .unwrap_or_else(|_| Err("tts playback thread exited".into()))
+    })
+    .await
+    .unwrap_or_else(|_| Err("tts playback thread exited".into()))
+}
+
+#[tauri::command]
+pub async fn tts_finish(state: State<'_, TtsOut>) -> Result<(), String> {
+    let epoch = state.epoch.load(Ordering::SeqCst);
+    let _ = send_cmd(&state, Cmd::Finish { epoch });
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn tts_stop(state: State<'_, TtsOut>) -> Result<(), String> {
+    state.epoch.fetch_add(1, Ordering::SeqCst);
+    let _ = send_cmd(&state, Cmd::Stop);
+    Ok(())
+}
+
+fn send_cmd(state: &TtsOut, cmd: Cmd) -> Result<(), String> {
     let guard = lock(&state.tx);
     let sender = guard
         .as_ref()
         .ok_or_else(|| "tts playback is unavailable".to_string())?;
     sender
-        .send(Cmd::Enqueue {
-            wav,
-            epoch,
-            ack: ack_tx,
-        })
-        .map_err(|_| "tts playback thread exited".to_string())?;
-    drop(guard);
-    ack_rx
-        .recv()
-        .unwrap_or_else(|_| Err("tts playback thread exited".into()))
-}
-
-#[tauri::command]
-pub fn tts_finish(state: State<'_, TtsOut>) -> Result<(), String> {
-    let epoch = state.epoch.load(Ordering::SeqCst);
-    if let Some(sender) = lock(&state.tx).as_ref() {
-        let _ = sender.send(Cmd::Finish { epoch });
-    }
-    Ok(())
-}
-
-#[tauri::command]
-pub fn tts_stop(state: State<'_, TtsOut>) -> Result<(), String> {
-    state.epoch.fetch_add(1, Ordering::SeqCst);
-    if let Some(sender) = lock(&state.tx).as_ref() {
-        let _ = sender.send(Cmd::Stop);
-    }
-    Ok(())
+        .send(cmd)
+        .map_err(|_| "tts playback thread exited".to_string())
 }
 
 fn worker(rx: Receiver<Cmd>, epoch: Arc<AtomicU64>) {
@@ -242,7 +246,7 @@ fn play_until(
                 ack: next_ack,
             }) => {
                 if next_epoch == play_epoch {
-                    let _ = next_ack.send(live.enqueue(next));
+                    let _ = next_ack.send(live.enqueue(next, epoch, play_epoch));
                 } else {
                     let _ = next_ack.send(Ok(()));
                 }
@@ -269,9 +273,15 @@ fn play_until(
                             next: Some((next, next_epoch, next_ack)),
                         };
                     }
-                    Ok(Cmd::Enqueue { ack: next_ack, .. }) => {
-                        let _ = next_ack.send(Ok(()));
-                        break;
+                    Ok(Cmd::Enqueue {
+                        wav: next,
+                        epoch: next_epoch,
+                        ack: next_ack,
+                    }) => {
+                        drop(live);
+                        return PlayOutcome::Continue {
+                            next: Some((next, next_epoch, next_ack)),
+                        };
                     }
                     Ok(Cmd::Finish { .. } | Cmd::Stop) | Err(RecvTimeoutError::Timeout) => break,
                     Err(RecvTimeoutError::Disconnected) => return PlayOutcome::Exit,
@@ -332,12 +342,12 @@ impl Live {
         self.finished.store(true, Ordering::Relaxed);
     }
 
-    fn enqueue(&mut self, wav: Vec<u8>) -> Result<(), String> {
+    fn enqueue(&mut self, wav: Vec<u8>, epoch: &AtomicU64, play_epoch: u64) -> Result<(), String> {
         let (pcm, src_rate) = decode_pcm(wav)?;
         let samples = resample_linear(&pcm, src_rate, self.dst_rate);
         for sample in samples {
             while self.producer.push(sample).is_err() {
-                if self.done.load(Ordering::Relaxed) {
+                if self.done.load(Ordering::Relaxed) || play_epoch != epoch.load(Ordering::SeqCst) {
                     return Ok(());
                 }
                 std::thread::sleep(Duration::from_millis(5));

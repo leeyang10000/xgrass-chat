@@ -15,19 +15,25 @@ function isUsable(status: VoiceEnsureStatus | null | undefined): boolean {
   return status?.loaded === true || status?.ready === true;
 }
 
-function shouldAnnounce(status: VoiceEnsureStatus, waited: number): boolean {
-  return waited >= PREPARING_DELAY_MS || status.prepared === true;
+function shouldAnnounce(
+  status: VoiceEnsureStatus,
+  waited: number,
+  immediate: boolean,
+): boolean {
+  return immediate || waited >= PREPARING_DELAY_MS || status.prepared === true;
 }
 
 export async function withVoiceEnsure<T extends VoiceEnsureStatus>(
   run: () => Promise<T>,
   copy: { preparing: string; ready: string },
   probe?: () => Promise<VoiceEnsureStatus>,
+  options?: { immediate?: boolean },
 ): Promise<T> {
   let preparingId: number | null = null;
   let readyShown = false;
   let settled = false;
   const started = Date.now();
+  const immediate = options?.immediate === true;
 
   const showReady = () => {
     if (readyShown) return;
@@ -41,10 +47,13 @@ export async function withVoiceEnsure<T extends VoiceEnsureStatus>(
     toast.success(copy.ready);
   };
 
-  const slow = setTimeout(() => {
-    if (readyShown || settled) return;
-    preparingId = toast.loading(copy.preparing);
-  }, PREPARING_DELAY_MS);
+  const slow = setTimeout(
+    () => {
+      if (readyShown || settled) return;
+      preparingId = toast.loading(copy.preparing);
+    },
+    immediate ? 0 : PREPARING_DELAY_MS,
+  );
 
   let polling = true;
 
@@ -61,7 +70,7 @@ export async function withVoiceEnsure<T extends VoiceEnsureStatus>(
 
     void run().then(
       (result) => {
-        finish(result, shouldAnnounce(result, Date.now() - started));
+        finish(result, shouldAnnounce(result, Date.now() - started, immediate));
       },
       (error) => {
         if (settled) return;

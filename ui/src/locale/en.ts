@@ -166,6 +166,7 @@ export const en: Record<LocaleKey, string> = {
   "settings.nav.search": "Search",
   "settings.nav.general": "General",
   "settings.nav.voice": "Voice",
+  "settings.voice.localHint": "Voice assistant settings stay on this device and are not synced to other clients.",
   "settings.voice.off": "Off",
   "settings.voice.autoTts.title": "Auto-speak replies",
   "settings.voice.autoTts.description": "Speak assistant replies with the selected on-device TTS when a turn finishes. Off skips auto-speak.",

@@ -6,15 +6,28 @@ import Combine
 @MainActor
 final class SettingsRepository: ObservableObject {
     private let nodeManager: NodeSessionManager
+    private let store: SecureStore?
     private(set) var codeBlockCollapsed = true
     @Published private(set) var presentationPolicy = PresentationPolicy.default
+    @Published private(set) var voicePrefs = VoicePrefs()
 
-    init(nodeManager: NodeSessionManager) { self.nodeManager = nodeManager }
+    init(nodeManager: NodeSessionManager, store: SecureStore? = nil) {
+        self.nodeManager = nodeManager
+        self.store = store
+        self.voicePrefs = VoicePrefsStore.load(store)
+    }
 
     func onSessionReset() {
         codeBlockCollapsed = true
         presentationPolicy = Presentation.policy()
     }
+
+    func setVoicePrefs(_ prefs: VoicePrefs) {
+        voicePrefs = prefs
+        VoicePrefsStore.save(store, prefs)
+    }
+
+    func currentApi() -> HarnessAPI? { nodeManager.current?.api }
 
     private func call<T>(_ block: (NodeSession) async throws -> T) async throws -> T {
         guard let session = nodeManager.current else {

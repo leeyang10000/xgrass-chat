@@ -335,13 +335,7 @@ export function SettingsDialog({
                 ) : null}
                 {visited.has("voice") ? (
                   <div className="settings-pane" hidden={!showPane("voice")}>
-                    <VoiceAssistantSection
-                      settings={view}
-                      onSaved={(next) => {
-                        setView(next);
-                        onSettingsSaved?.(next);
-                      }}
-                    />
+                    <VoiceAssistantSection />
                   </div>
                 ) : null}
                 {visited.has("proxy") ? (

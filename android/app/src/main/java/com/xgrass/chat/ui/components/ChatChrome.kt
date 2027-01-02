@@ -130,8 +130,8 @@ internal fun connectionChromeIdentity(
     val mail = email?.trim()?.takeIf { it.isNotEmpty() }
     val device = deviceLabel?.trim()?.takeIf { it.isNotEmpty() }
     val method = route.trim().takeIf { it.isNotEmpty() }.orEmpty()
-    if (mail != null) return ConnectionChromeIdentity(mail, method, method.isNotEmpty())
     if (device != null) return ConnectionChromeIdentity(device, method, method.isNotEmpty())
+    if (mail != null) return ConnectionChromeIdentity(mail, method, method.isNotEmpty())
     return ConnectionChromeIdentity(method, "", false)
 }
 

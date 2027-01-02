@@ -46,6 +46,8 @@ final class ChatController: ObservableObject {
         eventListeners.removeValue(forKey: id)
     }
     var onNodeMetaOutdated: ((Int64) -> Void)?
+    var voicePrefs: () -> VoicePrefs = { VoicePrefs() }
+    private var autoSpokenIds = Set<String>()
 
     init(nodeManager: NodeSessionManager, store: SecureStore) {
         self.nodeManager = nodeManager
@@ -107,6 +109,8 @@ final class ChatController: ObservableObject {
 
     func handleSessionReset(generation: Int64) {
         activeGeneration = generation
+        autoSpokenIds.removeAll()
+        TtsPlayer.shared.stop()
         sseTask?.cancel()
         sseTask = nil
         initialBuffer.removeAll()
@@ -261,8 +265,11 @@ final class ChatController: ObservableObject {
         switch event.type {
         case "tts-play":
             let id = event.id.isEmpty ? event.raw.str("id") : event.id
-            if !id.isEmpty { TtsPlayer.shared.playClip(id: id, api: session.api) }
+            if !id.isEmpty, !TtsPlayer.shared.ownsSpeakPlayback {
+                TtsPlayer.shared.playClip(id: id, api: session.api)
+            }
         case "done":
+            maybeAutoSpeak(session)
             let key = event.raw.strOrNull("event_id") ?? "done:\(event.turn.map(String.init) ?? ""):\(event.raw.str("duration_ms"))"
             notify = ("chat_done", session.harnessId, key)
             if !state.queued.isEmpty && !state.submitting {
@@ -390,7 +397,14 @@ final class ChatController: ObservableObject {
 
     func clearSubmitError() { var next = state; next.submitError = nil; publish(next) }
 
-    func setNotice(_ text: String?) { var next = state; next.notice = text; publish(next) }
+    func setNotice(_ text: String?) {
+        if let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            AppToastCenter.shared.info(text)
+        }
+        var next = state
+        next.notice = nil
+        publish(next)
+    }
 
     private func clearDraft(_ next: inout ChatState, attachments: Bool) {
         next.draft = ""
@@ -419,7 +433,8 @@ final class ChatController: ObservableObject {
             var next = state
             clearDraft(&next, attachments: false)
             if compact.usage {
-                next.notice = "压缩命令不接受参数"
+                AppToastCenter.shared.info("压缩命令不接受参数")
+                next.notice = nil
                 publish(next)
             } else {
                 publish(next)
@@ -527,7 +542,8 @@ final class ChatController: ObservableObject {
             _ = try await session.api.postJSON("/api/abort")
         }
         var next = state
-        next.notice = "已请求停止"
+        AppToastCenter.shared.info("已请求停止")
+        next.notice = nil
         next.busy = false
         next.entries = next.entries.map { entry in
             guard case .assistant(var assistant) = entry, assistant.live else { return entry }
@@ -540,10 +556,28 @@ final class ChatController: ObservableObject {
         publish(next)
     }
 
-    func speakReply(_ text: String) {
+    func currentApi() -> HarnessAPI? { nodeManager.current?.api }
+
+    func speakReply(_ text: String, key: String = "") {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let api = nodeManager.current?.api else { return }
-        TtsPlayer.shared.speak(text: trimmed, api: api)
+        let speakKey = TtsSpeak.key(entryId: key, text: trimmed)
+        if TtsPlayer.shared.activeKey == speakKey {
+            TtsPlayer.shared.stop()
+            return
+        }
+        TtsPlayer.shared.speak(text: trimmed, api: api, catalogId: voicePrefs().autoTtsModel, key: speakKey)
+    }
+
+    private func maybeAutoSpeak(_ session: NodeSession) {
+        let prefs = voicePrefs()
+        guard prefs.autoTts else { return }
+        guard let assistant = state.entries.reversed().compactMap(\.assistant).first else { return }
+        let text = assistant.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, assistant.error == nil, assistant.stopReason != "aborted" else { return }
+        guard autoSpokenIds.insert(assistant.id).inserted else { return }
+        guard TtsPlayer.shared.activeKey != assistant.id else { return }
+        TtsPlayer.shared.speak(text: text, api: session.api, catalogId: prefs.autoTtsModel, key: assistant.id)
     }
 
     func fetchAttachmentBytes(path: String) async -> Data? {

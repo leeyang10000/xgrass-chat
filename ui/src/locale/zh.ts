@@ -162,6 +162,7 @@ export const zh = {
   "settings.nav.search": "搜索",
   "settings.nav.general": "通用",
   "settings.nav.voice": "语音助手",
+  "settings.voice.localHint": "语音助手只保存在这台设备上，不会同步到其他客户端。",
   "settings.voice.off": "关闭",
   "settings.voice.autoTts.title": "自动朗读回复",
   "settings.voice.autoTts.description": "助手回复完成后，用所选本地 TTS 朗读。关闭则不自动朗读。",

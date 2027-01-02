@@ -50,6 +50,22 @@ test("voice ensure still toasts ready when the host omits prepared", async () =>
   }
 });
 
+test("voice ensure with immediate always toasts preparing then ready", async () => {
+  const watch = watchToasts();
+  try {
+    await withVoiceEnsure(
+      async () => ({ prepared: false, loaded: true, ready: true }),
+      { preparing: "preparing", ready: "ready" },
+      undefined,
+      { immediate: true },
+    );
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.ok(watch.seen.includes("ready"), `expected ready toast, got ${watch.seen.join(",")}`);
+  } finally {
+    watch.stop();
+  }
+});
+
 test("voice ensure stays quiet when the model is already ready", async () => {
   const watch = watchToasts();
   try {

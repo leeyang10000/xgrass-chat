@@ -8,6 +8,9 @@ import com.xgrass.chat.domain.ComposerCommands
 import com.xgrass.chat.domain.ComposerDraftSnapshot
 import com.xgrass.chat.domain.QueuedMessage
 import com.xgrass.chat.domain.UserEntry
+import com.xgrass.chat.domain.TtsSpeak
+import com.xgrass.chat.domain.VoicePrefs
+import com.xgrass.chat.ui.components.AppToast
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -51,6 +54,9 @@ class ChatController(
     /** Called after node settings change so app chrome can refresh. */
     var onNodeMetaOutdated: ((Long) -> Unit)? = null
 
+    var voicePrefs: () -> VoicePrefs = { VoicePrefs() }
+    private val autoSpokenIds = HashSet<String>()
+
     private fun publish(next: ChatState) {
         state = next
         _state.value = next
@@ -70,8 +76,10 @@ class ChatController(
 
     /** Called by NodeSessionManager whenever generation changes (switch/disconnect/auth loss). */
     fun handleSessionReset(generation: Long) {
+        TtsPlayer.stop()
         synchronized(lock) {
             activeGeneration = generation
+            autoSpokenIds.clear()
             initialBuffer.clear()
             buffering = false
             historyLoaded = false
@@ -245,7 +253,9 @@ class ChatController(
             when (event.type) {
                 "tts-play" -> {
                     val id = event.id.ifEmpty { event.raw.str("id") }
-                    if (id.isNotEmpty()) TtsPlayer.playClip(session.api, id, session.scope)
+                    if (id.isNotEmpty() && !TtsPlayer.ownsSpeakPlayback) {
+                        TtsPlayer.playClip(session.api, id, session.scope)
+                    }
                 }
                 "done" -> {
                     val key = event.raw.strOrNull("event_id") ?: "done:${event.turn}:${event.raw.str("duration_ms")}"
@@ -267,6 +277,7 @@ class ChatController(
             }
         }
         notify?.let { (kind, harnessId, eventId) -> onNotification?.invoke(kind, harnessId, eventId) }
+        if (event.type == "done") maybeAutoSpeak(session)
         flushNext?.let { next ->
             session.scope.launch { sendInternal(session, next.text, next.attachments, next.mentions, false, next.plan, steer = false) }
         }
@@ -347,7 +358,11 @@ class ChatController(
 
     fun clearSubmitError() = updateState { it.copy(submitError = null) }
 
-    fun setNotice(text: String?) = updateState { it.copy(notice = text) }
+    fun setNotice(text: String?) {
+        val trimmed = text?.trim().orEmpty()
+        if (trimmed.isNotEmpty()) AppToast.info(trimmed)
+        updateState { it.copy(notice = null) }
+    }
 
     fun updateStreamStatus(status: String) = updateState { it.copy(streamStatus = status) }
 
@@ -374,12 +389,13 @@ class ChatController(
             val raw = state.draft
             val compact = ComposerCommands.parseCompactCommand(raw)
             if (compact != null) {
+                if (compact.usage) AppToast.info("压缩命令不接受参数")
                 publish(state.copy(
                     draft = "",
                     draftMentions = emptyList(),
                     draftQuotes = emptyList(),
                     submitError = null,
-                    notice = if (compact.usage) "压缩命令不接受参数" else state.notice,
+                    notice = null,
                 ))
                 if (!compact.usage) runCompact = true
                 return true
@@ -531,9 +547,10 @@ class ChatController(
     }
 
     fun abort() {
+        AppToast.info("已请求停止")
         updateState { state ->
             state.copy(
-                notice = "已请求停止",
+                notice = null,
                 busy = false,
                 entries = state.entries.map { entry ->
                     if (entry is AssistantEntry && entry.live) {
@@ -554,11 +571,32 @@ class ChatController(
         }
     }
 
-    fun speakReply(text: String) {
+    fun currentApi(): HarnessApi? = nodeManager.current()?.api
+
+    fun speakReply(text: String, key: String = "") {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return
         val session = nodeManager.current() ?: return
-        TtsPlayer.speak(session.api, trimmed, session.scope)
+        val speakKey = TtsSpeak.key(key, trimmed)
+        if (TtsPlayer.playback.value.activeKey == speakKey) {
+            TtsPlayer.stop()
+            return
+        }
+        TtsPlayer.speak(session.api, trimmed, session.scope, voicePrefs().autoTtsModel, speakKey)
+    }
+
+    private fun maybeAutoSpeak(session: NodeSession) {
+        val prefs = voicePrefs()
+        if (!prefs.autoTts) return
+        val assistant = synchronized(lock) {
+            state.entries.asReversed().filterIsInstance<AssistantEntry>().firstOrNull()
+        } ?: return
+        val text = assistant.text.trim()
+        if (text.isEmpty() || assistant.error != null || assistant.stopReason == "aborted") return
+        val first = synchronized(lock) { autoSpokenIds.add(assistant.id) }
+        if (!first) return
+        if (TtsPlayer.playback.value.activeKey == assistant.id) return
+        TtsPlayer.speak(session.api, text, session.scope, prefs.autoTtsModel, assistant.id)
     }
 
     fun compact() = launchSession { session ->

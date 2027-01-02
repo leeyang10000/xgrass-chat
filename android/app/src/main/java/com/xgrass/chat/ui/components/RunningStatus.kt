@@ -11,6 +11,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -65,6 +66,7 @@ internal fun RunningStatus(entry: AssistantEntry) {
     val label = runningStatusLabel(entry, now, locale)
     Row(
         Modifier
+            .fillMaxWidth()
             .padding(top = 8.dp)
             .heightIn(min = 28.dp)
             .semantics {

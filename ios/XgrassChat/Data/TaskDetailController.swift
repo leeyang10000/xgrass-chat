@@ -58,7 +58,7 @@ final class TaskDetailController: ObservableObject {
             chat.localSendTick = localSendTick
             chat.historyError = payload != nil ? error : nil
             chat.loadingHistory = loadingTranscript
-            chat.notice = retryText
+            chat.notice = nil
             return chat
         }
     }

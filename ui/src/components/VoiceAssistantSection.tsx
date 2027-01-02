@@ -1,86 +1,42 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { useLocale } from "../lib/locale";
-import { toast } from "../lib/toast";
+import { autoStartVoiceModels } from "../lib/voiceAutoStart";
 import {
   ASR_CATALOG_IDS,
   TTS_CATALOG_IDS,
   VOICE_OFF,
-  normalizeAsrCatalogId,
-  normalizeTtsCatalogId,
 } from "../lib/voiceCatalog";
-import { transport } from "../transport";
-import type { SettingsView } from "../types";
+import {
+  loadVoicePrefs,
+  saveVoicePrefs,
+  type VoicePrefs,
+} from "../lib/voicePrefs";
 import { SettingsSwitch } from "./SettingsSwitch";
 
-export function VoiceAssistantSection({
-  settings,
-  onSaved,
-}: {
-  settings: SettingsView;
-  onSaved: (settings: SettingsView) => void;
-}) {
+export function VoiceAssistantSection() {
   const { t } = useLocale();
-  const [autoTtsModel, setAutoTtsModel] = useState(() =>
-    normalizeTtsCatalogId(settings.autoTtsModel ?? (settings.autoTts ? "mili-tts" : VOICE_OFF)),
-  );
-  const [autoAsrModel, setAutoAsrModel] = useState(() =>
-    normalizeAsrCatalogId(settings.autoAsrModel),
-  );
-  const [autoAsrSend, setAutoAsrSend] = useState(settings.autoAsrSend === true);
+  const [prefs, setPrefs] = useState<VoicePrefs>(() => loadVoicePrefs());
   const [saving, setSaving] = useState(false);
 
-  useEffect(() => {
-    setAutoTtsModel(
-      normalizeTtsCatalogId(settings.autoTtsModel ?? (settings.autoTts ? "mili-tts" : VOICE_OFF)),
-    );
-  }, [settings.autoTts, settings.autoTtsModel]);
-
-  useEffect(() => {
-    setAutoAsrModel(normalizeAsrCatalogId(settings.autoAsrModel));
-  }, [settings.autoAsrModel]);
-
-  useEffect(() => {
-    setAutoAsrSend(settings.autoAsrSend === true);
-  }, [settings.autoAsrSend]);
-
-  const saveVoice = async (patch: {
-    autoTtsModel?: string;
-    autoAsrModel?: string;
-    autoAsrSend?: boolean;
-  }) => {
+  const saveVoice = (patch: Partial<VoicePrefs>) => {
     if (saving) return;
-    if (patch.autoTtsModel !== undefined && patch.autoTtsModel === autoTtsModel) return;
-    if (patch.autoAsrModel !== undefined && patch.autoAsrModel === autoAsrModel) return;
-    if (patch.autoAsrSend !== undefined && patch.autoAsrSend === autoAsrSend) return;
-    const previousTts = autoTtsModel;
-    const previousAsr = autoAsrModel;
-    const previousSend = autoAsrSend;
-    if (patch.autoTtsModel !== undefined) setAutoTtsModel(patch.autoTtsModel);
-    if (patch.autoAsrModel !== undefined) setAutoAsrModel(patch.autoAsrModel);
-    if (patch.autoAsrSend !== undefined) setAutoAsrSend(patch.autoAsrSend);
-    setSaving(true);
-    try {
-      const saved = await transport.saveAppearance(patch);
-      onSaved({
-        ...settings,
-        autoTts: saved.autoTts === true,
-        autoTtsModel: saved.autoTtsModel ?? VOICE_OFF,
-        autoAsrModel: saved.autoAsrModel ?? VOICE_OFF,
-        autoAsrSend: saved.autoAsrSend === true,
-      });
-    } catch (error) {
-      setAutoTtsModel(previousTts);
-      setAutoAsrModel(previousAsr);
-      setAutoAsrSend(previousSend);
-      toast.error((error as Error)?.message || String(error));
-    } finally {
-      setSaving(false);
+    const next = saveVoicePrefs({ ...prefs, ...patch });
+    if (
+      next.autoTtsModel === prefs.autoTtsModel &&
+      next.autoAsrModel === prefs.autoAsrModel &&
+      next.autoAsrSend === prefs.autoAsrSend
+    ) {
+      return;
     }
+    setPrefs(next);
+    setSaving(true);
+    void autoStartVoiceModels().finally(() => setSaving(false));
   };
 
   return (
     <div className="settings-form">
       <section className="settings-section">
+        <p className="settings-hint">{t("settings.voice.localHint")}</p>
         <div className="settings-row">
           <div className="settings-row-text">
             <h3 className="settings-row-title">{t("settings.voice.autoTts.title")}</h3>
@@ -89,9 +45,9 @@ export function VoiceAssistantSection({
           <select
             className="settings-select settings-select-wide"
             aria-label={t("settings.voice.autoTts.title")}
-            value={autoTtsModel}
+            value={prefs.autoTtsModel}
             disabled={saving}
-            onChange={(event) => void saveVoice({ autoTtsModel: event.target.value })}
+            onChange={(event) => saveVoice({ autoTtsModel: event.target.value })}
           >
             <option value={VOICE_OFF}>{t("settings.voice.off")}</option>
             {TTS_CATALOG_IDS.map((id) => (
@@ -109,9 +65,9 @@ export function VoiceAssistantSection({
           <select
             className="settings-select settings-select-wide"
             aria-label={t("settings.voice.autoAsr.title")}
-            value={autoAsrModel}
+            value={prefs.autoAsrModel}
             disabled={saving}
-            onChange={(event) => void saveVoice({ autoAsrModel: event.target.value })}
+            onChange={(event) => saveVoice({ autoAsrModel: event.target.value })}
           >
             <option value={VOICE_OFF}>{t("settings.voice.off")}</option>
             {ASR_CATALOG_IDS.map((id) => (
@@ -127,10 +83,10 @@ export function VoiceAssistantSection({
             <p className="settings-hint">{t("settings.voice.autoAsrSend.description")}</p>
           </div>
           <SettingsSwitch
-            checked={autoAsrSend}
+            checked={prefs.autoAsrSend}
             disabled={saving}
             label={t("settings.voice.autoAsrSend.title")}
-            onChange={(next) => void saveVoice({ autoAsrSend: next })}
+            onChange={(next) => saveVoice({ autoAsrSend: next })}
           />
         </div>
       </section>

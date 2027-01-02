@@ -6,7 +6,6 @@ import {
   useState,
   type RefObject,
 } from "react";
-import { isTauri } from "../desktopBridge.ts";
 
 /** Stick when the latest row is within this many pixels of the fold. */
 export const FOLLOW_BOTTOM_PX = 4;
@@ -144,31 +143,6 @@ export function useFollowScroll(
   const headerRef = useRef<HTMLElement>(null);
   const composerRef = useRef<HTMLDivElement>(null);
 
-  useLayoutEffect(() => {
-    const scroll = scrollRef.current;
-    const header = headerRef.current;
-    const composer = composerRef.current;
-    if (!active || !scroll) return;
-
-    const syncInsets = () => {
-      if (header) {
-        scroll.style.setProperty("--chat-header-height", `${header.offsetHeight}px`);
-      }
-      if (composer) {
-        scroll.style.setProperty("--chat-composer-height", `${composer.offsetHeight}px`);
-      }
-    };
-    syncInsets();
-    const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(syncInsets) : null;
-    if (header) observer?.observe(header);
-    if (composer) observer?.observe(composer);
-    return () => {
-      observer?.disconnect();
-      scroll.style.removeProperty("--chat-header-height");
-      scroll.style.removeProperty("--chat-composer-height");
-    };
-  }, [active, scrollRef]);
-
   const followRef = useRef(true);
   const showBackRef = useRef(false);
   const pinningRef = useRef(false);
@@ -288,7 +262,9 @@ export function useFollowScroll(
       jump();
       window.requestAnimationFrame(jump);
     });
-    const timers = [80, 250, 800].map((ms) => window.setTimeout(jump, ms));
+    // Composer overlay, images, and fonts keep changing the scroller after
+    // the first paint; keep pinning until those settle unless the user leaves.
+    const timers = [80, 250, 800, 1600].map((ms) => window.setTimeout(jump, ms));
     return () => {
       window.cancelAnimationFrame(frame);
       for (const timer of timers) window.clearTimeout(timer);
@@ -337,6 +313,47 @@ export function useFollowScroll(
     document.addEventListener("wheel", onWheel, { passive: false });
     return () => document.removeEventListener("wheel", onWheel);
   }, [scrollRef]);
+
+  useLayoutEffect(() => {
+    const scroll = scrollRef.current;
+    const header = headerRef.current;
+    const composer = composerRef.current;
+    if (!active || !scroll) return;
+
+    const applyInsetVars = (node: HTMLElement | null) => {
+      if (!node) return;
+      if (header) {
+        node.style.setProperty("--chat-header-height", `${header.offsetHeight}px`);
+      }
+      if (composer) {
+        node.style.setProperty("--chat-composer-height", `${composer.offsetHeight}px`);
+      }
+    };
+    const syncInsets = () => {
+      applyInsetVars(scroll);
+      applyInsetVars(viewportRef.current);
+      // Padding uses these variables. Wait one frame so maxScrollTop matches
+      // the new composer height before pinning (ResizeObserver on the scroller
+      // does not fire when only padding changes).
+      if (followRef.current) {
+        window.requestAnimationFrame(() => {
+          if (followRef.current) scrollTo();
+        });
+      }
+      syncBack();
+    };
+    syncInsets();
+    const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(syncInsets) : null;
+    if (header) observer?.observe(header);
+    if (composer) observer?.observe(composer);
+    return () => {
+      observer?.disconnect();
+      for (const node of [scroll, viewportRef.current]) {
+        node?.style.removeProperty("--chat-header-height");
+        node?.style.removeProperty("--chat-composer-height");
+      }
+    };
+  }, [active, scrollRef, scrollTo, syncBack]);
 
   useEffect(() => {
     if (!active) return;

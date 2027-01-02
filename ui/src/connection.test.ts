@@ -154,7 +154,7 @@ test("claimed key relay states stay honest without server status", () => {
       disconnectedLabel: "未连接",
       connected: true,
     }),
-    { primary: "you@example.com", secondary: "本机", secondaryIsStatus: true },
+    { primary: "macos", secondary: "本机", secondaryIsStatus: true },
   );
   assert.deepEqual(
     connectionChromeIdentity({
@@ -164,7 +164,17 @@ test("claimed key relay states stay honest without server status", () => {
       disconnectedLabel: "未连接",
       connected: false,
     }),
-    { primary: "you@example.com", secondary: "本机", secondaryIsStatus: true },
+    { primary: "macos", secondary: "本机", secondaryIsStatus: true },
+  );
+  assert.deepEqual(
+    connectionChromeIdentity({
+      email: "you@example.com",
+      deviceLabel: "",
+      sourceText: "局域网",
+      disconnectedLabel: "未连接",
+      connected: true,
+    }),
+    { primary: "you@example.com", secondary: "局域网", secondaryIsStatus: true },
   );
   assert.deepEqual(
     connectionChromeIdentity({

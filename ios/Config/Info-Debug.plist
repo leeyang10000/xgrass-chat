@@ -38,9 +38,7 @@
 	<key>NSCameraUsageDescription</key>
 	<string>Xgrass 使用相机拍摄照片作为聊天附件，拍摄后由您确认再发送。</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>Xgrass 使用麦克风将语音转写为聊天输入，不会自动发送。</string>
-	<key>NSSpeechRecognitionUsageDescription</key>
-	<string>Xgrass 使用语音识别将您的语音转换为文字，并在发送前由您确认。</string>
+	<string>Xgrass 使用麦克风采集语音并发送到已连接的节点进行识别，不会在手机上运行识别模型。</string>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>remote-notification</string>
