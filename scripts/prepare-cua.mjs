@@ -641,7 +641,9 @@ export async function prepareCuaRuntime(options = {}) {
       `prepare-cua builds the host runtime only (host ${process.platform}-${process.arch}, requested ${platform}-${arch})`,
     );
   }
-  if (arch !== "x64") {
+  // Windows npm packages only include win-x64 helpers. macOS ships both
+  // darwin-arm64 and darwin-x64 under native/bin.
+  if (platform === "win32" && arch !== "x64") {
     throw new Error(
       `pinned CUA native helper for ${platform}-${arch} is not shipped by the npm package; ` +
         "build it from vendor/deepseek-cua/upstream/computer-use with the platform SDK first",

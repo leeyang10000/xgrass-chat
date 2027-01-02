@@ -81,6 +81,7 @@ test("native helper layout follows platform and architecture", () => {
   assert.ok(windows.every((item) => item.path.includes("/win-x64/")));
   const mac = nativeHelperPaths("darwin", "arm64");
   assert.equal(mac[0].id, "cua-macos");
+  assert.match(mac[0].path, /dsh-cua-macos\/native\/bin$/);
   assert.deepEqual(nativeHelperPaths("linux", "x64"), []);
   assert.equal(hostPlatformKey("win32", "x64"), "win32-x64");
   assert.match(animatorRuntimePath("win32", "x64"), /win32-x64\/dsh-cua-animator\.exe$/);
