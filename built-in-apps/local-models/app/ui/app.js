@@ -1512,32 +1512,34 @@
       iconSpan("more", 15)
     );
     var moreWrap = el("div", { class: "lm-card-more", "data-menu-root": model.id }, [menuBtn]);
-    if (state.menuFor === model.id) {
-      var deleteBlock = deleteActionState(model, ctx);
-      moreWrap.appendChild(
-        el("div", { class: "lm-card-menu", role: "menu", "aria-label": tr("action.more") }, [
-          el("button", { type: "button", class: "lm-menu-item", role: "menuitem", "data-act": "open-detail", "data-model-id": model.id }, [iconSpan("info", 14), tr("action.details")]),
-          el("button", { type: "button", class: "lm-menu-item", role: "menuitem", "data-act": "open-manage", "data-model-id": model.id }, [iconSpan("sliders", 14), tr("action.manage")]),
-          el(
-            "button",
-            {
-              type: "button",
-              class: "lm-menu-item lm-danger",
-              role: "menuitem",
-              "data-act": "delete-model",
-              "data-model-id": model.id,
-              "aria-disabled": deleteBlock.disabled ? "true" : null,
-              "data-reason": deleteBlock.reason || null,
-              title: deleteBlock.reason || tr("detail.deleteHint"),
-            },
-            [iconSpan("trash", 14), tr("action.delete")]
-          ),
-        ])
-      );
-    }
+    if (state.menuFor === model.id) moreWrap.appendChild(buildCardMenu(model, ctx));
     var actions = el("div", { class: "lm-card-actions" }, [primary, moreWrap]);
     var foot = el("div", { class: "lm-card-foot" }, [footLeft, actions]);
     return el("article", { class: "lm-card" + (state.menuFor === model.id ? " is-menu-open" : ""), role: "listitem", "data-model-id": model.id }, [head, metaRow, descRow, foot]);
+  }
+
+  function buildCardMenu(model, ctx) {
+    var deleteBlock = deleteActionState(model, ctx);
+    return el("div", { class: "lm-card-menu", role: "menu", "aria-label": tr("action.more") }, [
+      el("button", { type: "button", class: "lm-menu-item", role: "menuitem", tabindex: "-1", "data-act": "open-detail", "data-focus-key": "menu:open-detail:" + model.id, "data-model-id": model.id }, [iconSpan("info", 14), tr("action.details")]),
+      el("button", { type: "button", class: "lm-menu-item", role: "menuitem", tabindex: "-1", "data-act": "open-manage", "data-focus-key": "menu:open-manage:" + model.id, "data-model-id": model.id }, [iconSpan("sliders", 14), tr("action.manage")]),
+      el(
+        "button",
+        {
+          type: "button",
+          class: "lm-menu-item lm-danger",
+          role: "menuitem",
+          tabindex: "-1",
+          "data-focus-key": "menu:delete-model:" + model.id,
+          "data-act": "delete-model",
+          "data-model-id": model.id,
+          "aria-disabled": deleteBlock.disabled ? "true" : null,
+          "data-reason": deleteBlock.reason || null,
+          title: deleteBlock.reason || tr("detail.deleteHint"),
+        },
+        [iconSpan("trash", 14), tr("action.delete")]
+      ),
+    ]);
   }
 
   function computeGridSignature(models, ctx) {
@@ -1560,7 +1562,6 @@
           latest ? latest.phase : "",
           latest && latest.error ? latest.error.code + latest.error.message : "",
           (model.files || []).length,
-          state.menuFor === model.id ? "menu" : "",
           isBusy(primaryBusyKey(action, model)) ? "busy" : "",
         ];
       })
@@ -2406,6 +2407,10 @@
     }
     var opener = state.dialogOpener;
     state.dialogOpener = null;
+    // A live refresh may have rebuilt the control that opened the dialog.
+    if (opener && !document.contains(opener) && opener.dataset && opener.dataset.focusKey) {
+      opener = document.querySelector('[data-focus-key="' + cssEscape(opener.dataset.focusKey) + '"]');
+    }
     if (opener && document.contains(opener) && typeof opener.focus === "function") {
       opener.focus({ preventScroll: true });
     } else {
@@ -3787,7 +3792,7 @@
   function navigate(view) {
     if (state.view === view) return;
     state.view = view;
-    state.menuFor = null;
+    closeCardMenuNow();
     state.filterOpen = false;
     renderAll();
     byId("content").scrollTop = 0;
@@ -3833,12 +3838,50 @@
     }
   }
 
+  function cardMenuButton(id) {
+    return id ? document.querySelector('[data-focus-key="more:' + cssEscape(id) + '"]') : null;
+  }
+
+  function cardMenuItems() {
+    return Array.prototype.slice.call(document.querySelectorAll(".lm-card-menu .lm-menu-item"));
+  }
+
+  function focusCardMenuItem(index) {
+    var items = cardMenuItems();
+    if (!items.length) return;
+    items[(index + items.length) % items.length].focus({ preventScroll: true });
+  }
+
+  // WebKit can match :focus-visible after a tap or a programmatic refocus,
+  // so the menu styles follow the input that was actually used last.
+  function setInputMode(mode) {
+    if (document.documentElement.dataset.input !== mode) document.documentElement.dataset.input = mode;
+  }
+
+  // The menu is mounted in place: rebuilding the grid would drop focus and
+  // swallow the click that dismissed it.
   function closeCardMenuNow() {
     cancelCloseCardMenu();
-    if (!state.menuFor) return;
-    state.menuFor = null;
     menuOpenedByPointer = false;
-    renderCurrentViewOnly();
+    if (!state.menuFor) return;
+    var btn = cardMenuButton(state.menuFor);
+    state.menuFor = null;
+    var menu = document.querySelector(".lm-card-menu");
+    if (menu) menu.remove();
+    if (btn) {
+      btn.setAttribute("aria-expanded", "false");
+      var card = btn.closest(".lm-card");
+      if (card) card.classList.remove("is-menu-open");
+    }
+  }
+
+  // Closes the menu for a chosen item and returns the control that should
+  // get focus back, since the item itself is gone.
+  function dismissCardMenu(target) {
+    if (!target.closest(".lm-card-menu")) return target;
+    var btn = cardMenuButton(target.dataset.modelId);
+    closeCardMenuNow();
+    return btn || target;
   }
 
   function closeCardMenuSoon() {
@@ -3846,6 +3889,8 @@
     if (!state.menuFor) return;
     menuCloseTimer = setTimeout(function () {
       menuCloseTimer = null;
+      var active = document.activeElement;
+      if (document.documentElement.dataset.input === "keyboard" && active && active.closest(".lm-card-menu")) return;
       closeCardMenuNow();
     }, 160);
   }
@@ -3853,13 +3898,47 @@
   function openCardMenu(id, byPointer) {
     if (!id) return;
     cancelCloseCardMenu();
-    menuOpenedByPointer = Boolean(byPointer);
     if (state.menuFor === id) {
+      menuOpenedByPointer = Boolean(byPointer);
       positionOpenMenu();
       return;
     }
+    closeCardMenuNow();
+    var btn = cardMenuButton(id);
+    var model = findModel(id);
+    if (!btn || !model) return;
+    menuOpenedByPointer = Boolean(byPointer);
     state.menuFor = id;
-    renderCurrentViewOnly();
+    btn.setAttribute("aria-expanded", "true");
+    var card = btn.closest(".lm-card");
+    if (card) card.classList.add("is-menu-open");
+    btn.parentNode.appendChild(buildCardMenu(model, viewContext()));
+    positionOpenMenu();
+  }
+
+  function handleCardMenuKey(event) {
+    var target = event.target;
+    if (!isCardMenuTarget(target)) return;
+    var key = event.key;
+    var items = cardMenuItems();
+    var index = items.indexOf(target);
+    var step = key === "ArrowDown" ? 1 : key === "ArrowUp" ? -1 : 0;
+    if (index === -1) {
+      if (!step || target.dataset.act !== "toggle-menu") return;
+      openCardMenu(target.dataset.modelId, false);
+      focusCardMenuItem(step > 0 ? 0 : -1);
+      event.preventDefault();
+      return;
+    }
+    if (step) focusCardMenuItem(index + step);
+    else if (key === "Home") focusCardMenuItem(0);
+    else if (key === "End") focusCardMenuItem(-1);
+    else if (key === "Tab") {
+      // Let the browser continue from the trigger.
+      dismissCardMenu(target).focus({ preventScroll: true });
+      return;
+    } else return;
+    event.preventDefault();
   }
 
   function positionOpenMenu() {
@@ -3960,13 +4039,11 @@
     } else if (act === "primary") {
       handlePrimary(target.dataset.modelId);
     } else if (act === "open-detail") {
-      state.menuFor = null;
-      openDetailDialog(target.dataset.modelId, target);
+      openDetailDialog(target.dataset.modelId, dismissCardMenu(target));
     } else if (act === "open-manage") {
-      state.menuFor = null;
-      openManageDialog(target.dataset.modelId, target);
+      openManageDialog(target.dataset.modelId, dismissCardMenu(target));
     } else if (act === "open-folder") {
-      state.menuFor = null;
+      closeCardMenuNow();
       if (target.getAttribute("aria-disabled") === "true" || target.disabled) {
         toast(tr("toast.folderMissing"), true);
         return;
@@ -3990,11 +4067,11 @@
         return;
       }
       openCardMenu(id, false);
-      var menuBtn = document.querySelector('[data-focus-key="more:' + cssEscape(id) + '"]');
-      if (menuBtn) menuBtn.focus({ preventScroll: true });
-      positionOpenMenu();
+      // Clicks without a pointer (Enter, Space, assistive tech) enter the menu.
+      if (event.detail === 0 && document.documentElement.dataset.input !== "pointer") focusCardMenuItem(0);
     } else if (act === "delete-model") {
-      state.menuFor = null;
+      var returnTo = dismissCardMenu(target);
+      if (returnTo !== target && document.documentElement.dataset.input === "keyboard") returnTo.focus({ preventScroll: true });
       var reason = target.dataset.reason;
       if (target.getAttribute("aria-disabled") === "true") {
         toast(tr("toast.deleteBusy", { reason: reason || "" }), true);
@@ -4015,8 +4092,8 @@
     } else if (act === "open-instance") {
       state.highlightInstance = target.dataset.instanceId;
       state.focusInstance = null;
+      closeCardMenuNow();
       state.view = "instances";
-      state.menuFor = null;
       state.filterOpen = false;
       renderAll();
       byId("content").scrollTop = 0;
@@ -4201,11 +4278,27 @@
     document.addEventListener(
       "pointerdown",
       function (event) {
+        setInputMode("pointer");
         if (!state.menuFor) return;
         if (!isCardMenuTarget(event.target)) closeCardMenuNow();
       },
       true
     );
+    document.addEventListener(
+      "keydown",
+      function (event) {
+        if (event.metaKey || event.ctrlKey || event.altKey) return;
+        if (event.key === "Shift" || event.key === "Meta" || event.key === "Control" || event.key === "Alt") return;
+        setInputMode("keyboard");
+      },
+      true
+    );
+    document.addEventListener("pointermove", function (event) {
+      if (!state.menuFor || event.pointerType !== "mouse") return;
+      if ((event.movementX || event.movementY) && isCardMenuTarget(event.target)) setInputMode("pointer");
+    });
+    // iOS WebKit only applies :active when a touch listener exists.
+    document.addEventListener("touchstart", function () {}, { passive: true });
     document.addEventListener("pointerover", function (event) {
       if (event.pointerType && event.pointerType !== "mouse") return;
       var root = event.target.closest && event.target.closest("[data-menu-root], .lm-card-menu");
@@ -4247,11 +4340,11 @@
       }
     });
     document.addEventListener("keydown", function (event) {
+      handleCardMenuKey(event);
       if (event.key === "Escape") {
         if (state.menuFor) {
-          var id = state.menuFor;
+          var btn = cardMenuButton(state.menuFor);
           closeCardMenuNow();
-          var btn = document.querySelector('[data-focus-key="more:' + cssEscape(id) + '"]');
           if (btn) btn.focus({ preventScroll: true });
           event.preventDefault();
         } else if (state.filterOpen) {

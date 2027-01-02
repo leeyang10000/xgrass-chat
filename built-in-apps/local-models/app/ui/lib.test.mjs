@@ -585,3 +585,14 @@ test("manage dialog copy keys exist in both locales", () => {
   assert.doesNotMatch(app, /data-act": "open-start"/);
   assert.doesNotMatch(app, /data-act": "view-services"/);
 });
+
+test("card menu closes in place and hands focus back to its trigger", () => {
+  const app = readFileSync(join(here, "app.js"), "utf8");
+  const css = readFileSync(join(here, "style.css"), "utf8");
+  // Clearing the flag alone leaves a stale menu in the DOM.
+  assert.equal([...app.matchAll(/state\.menuFor = null/g)].length, 1);
+  assert.match(app, /openDetailDialog\(target\.dataset\.modelId, dismissCardMenu\(target\)\)/);
+  assert.match(app, /openManageDialog\(target\.dataset\.modelId, dismissCardMenu\(target\)\)/);
+  assert.match(css, /@media \(hover: hover\) \{[^@]*\.lm-menu-item:hover/);
+  assert.match(css, /:not\(\[data-input="pointer"\]\) \.lm-menu-item:focus \{[^}]*var\(--command-ring\)/);
+});

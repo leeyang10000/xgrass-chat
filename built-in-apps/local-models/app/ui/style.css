@@ -403,11 +403,17 @@ button:disabled,
   color: var(--caption);
 }
 
-.lm-card:hover [data-act="toggle-menu"],
-.lm-card:focus-within [data-act="toggle-menu"],
-.lm-card.is-menu-open [data-act="toggle-menu"] {
+.lm-card.is-menu-open [data-act="toggle-menu"],
+html:not([data-input="pointer"]) .lm-card:focus-within [data-act="toggle-menu"] {
   color: var(--text);
   background: var(--hover);
+}
+
+@media (hover: hover) {
+  .lm-card:hover [data-act="toggle-menu"] {
+    color: var(--text);
+    background: var(--hover);
+  }
 }
 
 .lm-icon-btn:hover {
@@ -727,10 +733,17 @@ button:disabled,
   transition: border-color 150ms ease, box-shadow 150ms ease;
 }
 
-.lm-card:hover,
-.lm-card:focus-within {
+.lm-card.is-menu-open,
+html:not([data-input="pointer"]) .lm-card:focus-within {
   border-color: var(--border-strong);
   box-shadow: var(--card-shadow-hover);
+}
+
+@media (hover: hover) {
+  .lm-card:hover {
+    border-color: var(--border-strong);
+    box-shadow: var(--card-shadow-hover);
+  }
 }
 
 .lm-card.is-menu-open {
@@ -919,6 +932,7 @@ button:disabled,
   position: fixed;
   z-index: 40;
   min-width: 170px;
+  max-width: calc(100vw - 16px);
   padding: 6px;
   border-radius: 12px;
   border: 0.5px solid var(--border);
@@ -930,6 +944,7 @@ button:disabled,
 }
 
 .lm-menu-item {
+  --lm-menu-active: var(--hover);
   display: flex;
   align-items: center;
   gap: 8px;
@@ -942,10 +957,45 @@ button:disabled,
   color: var(--text);
   text-align: left;
   font-size: var(--fs-sm);
+  -webkit-tap-highlight-color: transparent;
+  transition: background 150ms ease, box-shadow 150ms ease;
 }
 
-.lm-menu-item:hover {
-  background: var(--hover);
+.lm-menu-item.lm-danger:not([aria-disabled="true"]) {
+  --lm-menu-active: color-mix(in srgb, var(--red) 12%, transparent);
+}
+
+/* Hover stays off on touch screens, where it would stick after a tap. */
+@media (hover: hover) {
+  html:not([data-input="keyboard"]) .lm-menu-item:hover,
+  .lm-card-menu:not(:focus-within) .lm-menu-item:hover {
+    background: var(--lm-menu-active);
+  }
+}
+
+.lm-menu-item:active {
+  background: var(--lm-menu-active);
+}
+
+/* Keyboard focus uses the host menu highlight in place of the outer ring. */
+.lm-menu-item:focus,
+.lm-menu-item:focus-visible,
+html[data-input="pointer"] [data-act="toggle-menu"]:focus-visible,
+html[data-input="pointer"] .lm-title:focus-visible {
+  outline: none;
+  box-shadow: none;
+}
+
+html:not([data-input="pointer"]) .lm-menu-item:focus {
+  outline: 1px solid transparent;
+  outline-offset: -1px;
+  background: var(--command-selected);
+  box-shadow: var(--command-ring);
+}
+
+html:not([data-input="pointer"]) .lm-menu-item.lm-danger:not([aria-disabled="true"]):focus {
+  background: var(--lm-menu-active);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--red) 30%, transparent);
 }
 
 .lm-menu-item[aria-disabled="true"] {
@@ -1697,6 +1747,12 @@ html.dark .lm-choice.is-selected {
   .lm-details summary,
   .lm-role-select {
     min-height: 44px;
+  }
+
+  .lm-menu-item {
+    gap: 10px;
+    padding: 4px 12px;
+    font-size: var(--fs-base);
   }
 
   .lm-card {
