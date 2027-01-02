@@ -540,6 +540,7 @@ test("capabilities hide desktop/local-only actions for web and remote Tauri node
   assert.equal(web.windowControls, false);
   assert.equal(web.autostart, false);
   assert.equal(web.screenshotHotkey, false);
+  assert.equal(web.nativeDictation, false);
   assert.equal(web.scanLan, false);
   assert.equal(web.sidecar, false);
   assert.equal(web.openLocalPath, false);
@@ -552,6 +553,7 @@ test("capabilities hide desktop/local-only actions for web and remote Tauri node
   const remoteTauri = deriveCapabilities("tauri", remote);
   assert.equal(remoteTauri.windowControls, true);
   assert.equal(remoteTauri.screenshotHotkey, true);
+  assert.equal(remoteTauri.nativeDictation, true);
   assert.equal(remoteTauri.scanLan, true);
   // A remote node's paths are never handed to the local shell.
   assert.equal(remoteTauri.openLocalPath, false);

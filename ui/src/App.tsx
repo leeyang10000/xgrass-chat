@@ -7,6 +7,7 @@ import {
   useRef,
   useState,
   useSyncExternalStore,
+  type MouseEvent as ReactMouseEvent,
 } from "react";
 import type { AppOpenRecord } from "./types";
 import { invoke } from "@tauri-apps/api/core";
@@ -341,8 +342,21 @@ const SUGGESTION_KEYS = [
 ];
 
 const dragRegion = transport.isTauri
-  ? ({ "data-tauri-drag-region": true } as const)
+  ? ({ "data-tauri-drag-region": "deep" } as const)
   : {};
+
+function onTopbarDoubleClick(event: ReactMouseEvent) {
+  if (!transport.isTauri) return;
+  if (event.button !== 0) return;
+  if (
+    event.target instanceof Element &&
+    event.target.closest("button, a, input, textarea, select")
+  ) {
+    return;
+  }
+  event.preventDefault();
+  void invoke("desktop_toggle_zoom_fill");
+}
 
 type BusySend = "queue" | "now";
 
@@ -3053,8 +3067,8 @@ export default function App() {
       >
         <div className="app">
           {transport.isTauri ? (
-            <header className="topbar">
-              <div className="brand topbar-drag" {...dragRegion} />
+            <header className="topbar" {...dragRegion} onDoubleClick={onTopbarDoubleClick}>
+              <div className="brand topbar-drag" />
               <div className="topbar-actions">
                 <WindowControls />
               </div>
@@ -3191,7 +3205,7 @@ export default function App() {
       <TaskViewProvider active={taskView} onOpen={openTask} onClose={closeTask}>
       <PreviewPaneProvider openPreview={openPreview}>
       <div className="app">
-      <header className="topbar">
+      <header className="topbar" {...dragRegion} onDoubleClick={onTopbarDoubleClick}>
         <button
           type="button"
           className="settings-trigger"
@@ -3217,7 +3231,7 @@ export default function App() {
             <PanelLeft size={15} strokeWidth={1.5} aria-hidden="true" />
           )}
         </button>
-        <div className="topbar-drag" {...dragRegion} />
+        <div className="topbar-drag" />
         <div className="topbar-actions">
           {taskSidebarOpen ? null : chromeActions}
           {paneToggle}

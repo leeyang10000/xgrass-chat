@@ -1005,6 +1005,8 @@ export interface ShellCapabilities {
   windowControls: boolean;
   autostart: boolean;
   screenshotHotkey: boolean;
+  /** OS-level mic capture in the desktop GUI process (no webview fallback). */
+  nativeDictation: boolean;
   scanLan: boolean;
   sidecar: boolean;
   desktopPreferences: boolean;
@@ -1042,6 +1044,7 @@ export function deriveCapabilities(
     windowControls: isTauri,
     autostart: isTauri,
     screenshotHotkey: isTauri,
+    nativeDictation: isTauri,
     scanLan: isTauri,
     sidecar: isTauri,
     desktopPreferences: isTauri,

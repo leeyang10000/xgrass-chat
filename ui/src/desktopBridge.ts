@@ -227,6 +227,31 @@ export async function startScreenshot(): Promise<void> {
   await invoke("start_screenshot");
 }
 
+export interface DictationClip {
+  pcmBase64: string;
+  sampleRate: number;
+}
+
+/** Open the OS microphone in the GUI process. The webview never sees the stream. */
+export async function dictationStart(): Promise<void> {
+  requireTauri();
+  await invoke("dictation_start");
+}
+
+export async function dictationStop(): Promise<DictationClip> {
+  requireTauri();
+  return invoke<DictationClip>("dictation_stop");
+}
+
+export async function dictationCancel(): Promise<void> {
+  if (!isTauri) return;
+  try {
+    await invoke("dictation_cancel");
+  } catch {
+    // no session
+  }
+}
+
 export async function windowChrome(): Promise<{
   radius: number;
   squareWhenMaximized: boolean;

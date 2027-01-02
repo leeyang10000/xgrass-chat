@@ -21,6 +21,7 @@ mod app_proxy;
 mod cua_preview;
 mod desktop_prefs;
 mod diagnostics;
+mod dictation;
 mod lan;
 mod lan_cert;
 mod round_notify;
@@ -683,17 +684,18 @@ const MACOS_TRAFFIC_LIGHT_SPACING: f64 = 20.0;
 const MACOS_TRAFFIC_LIGHT_SIZE: f64 = 14.0;
 
 /// AppKit resets the overlay titlebar on every live-resize layout pass,
-/// *after* Tauri's `Resized` event. An invisible NSView in the titlebar
-/// (and the content view) re-pins from `layout` / `drawRect` the same way
-/// wry's `WryWebViewParent` does — late enough to stick.
+/// *after* Tauri's `Resized` event. An invisible NSView in the content view
+/// re-pins from `drawRect` the same way wry's `WryWebViewParent` does.
+/// It must not live in the titlebar: `setFrame` there re-enters layout and
+/// overflows the stack when the traffic lights redraw on click.
 #[cfg(target_os = "macos")]
 mod macos_caption_pin {
     use std::cell::Cell;
 
     use objc2::rc::Retained;
     use objc2::{define_class, msg_send, ClassType, MainThreadMarker, MainThreadOnly};
-    use objc2_app_kit::{NSAutoresizingMaskOptions, NSView};
-    use objc2_foundation::{NSPoint, NSRect, NSSize};
+    use objc2_app_kit::{NSAutoresizingMaskOptions, NSView, NSWindowOrderingMode};
+    use objc2_foundation::{NSPoint, NSRect};
 
     thread_local! {
         static PINNING: Cell<bool> = const { Cell::new(false) };
@@ -719,33 +721,8 @@ mod macos_caption_pin {
                 false
             }
 
-            #[unsafe(method(layout))]
-            fn layout(&self) {
-                unsafe {
-                    let _: () = msg_send![super(self), layout];
-                }
-                self.repin();
-                self.setNeedsDisplay(true);
-            }
-
-            #[unsafe(method(viewWillDraw))]
-            fn view_will_draw(&self) {
-                unsafe {
-                    let _: () = msg_send![super(self), viewWillDraw];
-                }
-                self.repin();
-            }
-
             #[unsafe(method(drawRect:))]
             fn draw_rect(&self, _dirty: NSRect) {
-                self.repin();
-            }
-
-            #[unsafe(method(resizeWithOldSuperviewSize:))]
-            fn resize_with_old_superview_size(&self, old_size: NSSize) {
-                unsafe {
-                    let _: () = msg_send![super(self), resizeWithOldSuperviewSize: old_size];
-                }
                 self.repin();
             }
 
@@ -781,7 +758,11 @@ mod macos_caption_pin {
                 NSAutoresizingMaskOptions::ViewWidthSizable
                     | NSAutoresizingMaskOptions::ViewHeightSizable,
             );
-            parent.addSubview(&pin);
+            parent.addSubview_positioned_relativeTo(
+                &pin,
+                NSWindowOrderingMode::Below,
+                None,
+            );
         }
     }
 
@@ -833,24 +814,45 @@ fn position_macos_caption_buttons(ns_window: &objc2_app_kit::NSWindow) {
         );
 
         // Keep the overlay bar 42pt even while AppKit tries to collapse it to
-        // the 28pt system titlebar during live-resize. Always write the frame:
-        // a drifted-check lets AppKit win the pass after Tauri's Resized event.
+        // the 28pt system titlebar during live-resize. Skip setFrame when
+        // already there: writing the titlebar from a layout/draw pass re-enters
+        // and overflows the stack (traffic-light clicks redraw the chrome).
         let parent_bounds = parent_view.bounds();
         let mut title_bar_rect = title_bar.frame();
         let origin_y = (parent_bounds.size.height - MACOS_TOPBAR_HEIGHT).max(0.0);
-        title_bar_rect.origin.x = 0.0;
-        title_bar_rect.origin.y = origin_y;
-        title_bar_rect.size.width = parent_bounds.size.width;
-        title_bar_rect.size.height = MACOS_TOPBAR_HEIGHT;
-        title_bar.setFrame(title_bar_rect);
+        let title_drifted = (title_bar_rect.size.height - MACOS_TOPBAR_HEIGHT).abs() > 0.75
+            || (title_bar_rect.origin.y - origin_y).abs() > 0.75
+            || title_bar_rect.origin.x.abs() > 0.75
+            || (title_bar_rect.size.width - parent_bounds.size.width).abs() > 0.75;
+        if title_drifted {
+            title_bar_rect.origin.x = 0.0;
+            title_bar_rect.origin.y = origin_y;
+            title_bar_rect.size.width = parent_bounds.size.width;
+            title_bar_rect.size.height = MACOS_TOPBAR_HEIGHT;
+            title_bar.setFrame(title_bar_rect);
+        }
+
+        // Leave the widget cluster alone while AppKit is tracking hover/press.
+        // Resetting origins on every drawRect steals the close/min/zoom click.
+        let hovering = close.isHighlighted()
+            || miniaturize.isHighlighted()
+            || zoom.as_ref().is_some_and(|button| button.isHighlighted());
+        if hovering {
+            return;
+        }
 
         let title_bounds = title_bar.bounds();
-        if (button_bar.frame().size.height - title_bounds.size.height).abs() > 0.5
-            || (button_bar.frame().size.width - title_bounds.size.width).abs() > 0.5
-            || button_bar.frame().origin.x.abs() > 0.5
-            || button_bar.frame().origin.y.abs() > 0.5
+        let bar_frame = button_bar.frame();
+        if (bar_frame.size.height - title_bounds.size.height).abs() > 0.5
+            || (bar_frame.size.width - title_bounds.size.width).abs() > 0.5
+            || bar_frame.origin.x.abs() > 0.5
+            || bar_frame.origin.y.abs() > 0.5
         {
             button_bar.setFrame(title_bounds);
+        }
+
+        if !title_drifted {
+            return;
         }
 
         let desired_y = ((MACOS_TOPBAR_HEIGHT - MACOS_TRAFFIC_LIGHT_SIZE) / 2.0).max(0.0);
@@ -865,14 +867,182 @@ fn position_macos_caption_buttons(ns_window: &objc2_app_kit::NSWindow) {
                 x: MACOS_TRAFFIC_LIGHT_X + index as f64 * MACOS_TRAFFIC_LIGHT_SPACING,
                 y: desired_y,
             };
-            button.setFrameOrigin(title_bar.convertPoint_toView(in_titlebar, Some(&button_bar)));
-        }
-
-        macos_caption_pin::CaptionPinView::attach(&title_bar);
-        if let Some(content) = ns_window.contentView() {
-            macos_caption_pin::CaptionPinView::attach(&content);
+            let origin = title_bar.convertPoint_toView(in_titlebar, Some(&button_bar));
+            let current = button.frame().origin;
+            if (current.x - origin.x).abs() > 0.5 || (current.y - origin.y).abs() > 0.5 {
+                button.setFrameOrigin(origin);
+            }
         }
     });
+}
+
+/// Restore frame for windowed maximize (visible desktop, not macOS fullscreen).
+#[cfg(target_os = "macos")]
+static MACOS_FILL_RESTORE: std::sync::Mutex<Option<[f64; 4]>> = std::sync::Mutex::new(None);
+#[cfg(target_os = "macos")]
+static MACOS_FILL_WINDOW_NUMBER: std::sync::atomic::AtomicIsize =
+    std::sync::atomic::AtomicIsize::new(0);
+#[cfg(target_os = "macos")]
+static MACOS_FILL_MONITOR_ONCE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_os = "macos")]
+fn macos_rect_parts(rect: objc2_foundation::NSRect) -> [f64; 4] {
+    [rect.origin.x, rect.origin.y, rect.size.width, rect.size.height]
+}
+
+#[cfg(target_os = "macos")]
+fn macos_rect_from_parts(parts: [f64; 4]) -> objc2_foundation::NSRect {
+    objc2_foundation::NSRect {
+        origin: objc2_foundation::NSPoint {
+            x: parts[0],
+            y: parts[1],
+        },
+        size: objc2_foundation::NSSize {
+            width: parts[2],
+            height: parts[3],
+        },
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_point_hits_traffic_lights(
+    ns_window: &objc2_app_kit::NSWindow,
+    loc_in_window: objc2_foundation::NSPoint,
+) -> bool {
+    use objc2_app_kit::NSWindowButton;
+
+    const SLACK: f64 = 8.0;
+    for kind in [
+        NSWindowButton::CloseButton,
+        NSWindowButton::MiniaturizeButton,
+        NSWindowButton::ZoomButton,
+    ] {
+        let Some(button) = ns_window.standardWindowButton(kind) else {
+            continue;
+        };
+        let point = button.convertPoint_fromView(loc_in_window, None);
+        let size = button.bounds().size;
+        if point.x >= -SLACK
+            && point.y >= -SLACK
+            && point.x <= size.width + SLACK
+            && point.y <= size.height + SLACK
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "macos")]
+fn macos_frame_matches(a: objc2_foundation::NSRect, b: objc2_foundation::NSRect) -> bool {
+    (a.origin.x - b.origin.x).abs() < 4.0
+        && (a.origin.y - b.origin.y).abs() < 4.0
+        && (a.size.width - b.size.width).abs() < 4.0
+        && (a.size.height - b.size.height).abs() < 4.0
+}
+
+/// Fill the visible desktop (menu bar and Dock stay). A second call restores.
+/// Never uses `toggleFullScreen:`.
+#[cfg(target_os = "macos")]
+fn toggle_macos_window_fill(ns_window: &objc2_app_kit::NSWindow) {
+    use objc2_app_kit::NSWindowStyleMask;
+
+    if ns_window.styleMask().contains(NSWindowStyleMask::FullScreen) {
+        return;
+    }
+    let Some(screen) = ns_window.screen() else {
+        return;
+    };
+    let visible = screen.visibleFrame();
+    let current = ns_window.frame();
+    let mut restore = MACOS_FILL_RESTORE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if macos_frame_matches(current, visible) {
+        if let Some(parts) = restore.take() {
+            ns_window.setFrame_display_animate(macos_rect_from_parts(parts), true, true);
+        }
+        return;
+    }
+    *restore = Some(macos_rect_parts(current));
+    ns_window.setFrame_display_animate(visible, true, true);
+}
+
+/// Double-click in the 42pt top bar fills the desktop. Swallow the event so
+/// AppKit zoom / Tauri `internal_toggle_maximize` cannot race it.
+#[cfg(target_os = "macos")]
+fn install_macos_titlebar_double_click_fill(ns_window: &objc2_app_kit::NSWindow) {
+    use std::ptr::NonNull;
+
+    use block2::RcBlock;
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSEvent, NSEventMask};
+
+    MACOS_FILL_WINDOW_NUMBER.store(
+        ns_window.windowNumber() as isize,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    if MACOS_FILL_MONITOR_ONCE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+
+    let block = RcBlock::new(|event: NonNull<NSEvent>| -> *mut NSEvent {
+        let event = unsafe { event.as_ref() };
+        if event.clickCount() != 2 {
+            return event as *const NSEvent as *mut NSEvent;
+        }
+        let Some(mtm) = MainThreadMarker::new() else {
+            return event as *const NSEvent as *mut NSEvent;
+        };
+        let Some(window) = event.window(mtm) else {
+            return event as *const NSEvent as *mut NSEvent;
+        };
+        if window.windowNumber() as isize
+            != MACOS_FILL_WINDOW_NUMBER.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return event as *const NSEvent as *mut NSEvent;
+        }
+        let Some(content) = window.contentView() else {
+            return event as *const NSEvent as *mut NSEvent;
+        };
+        let loc = event.locationInWindow();
+        let height = content.bounds().size.height;
+        if loc.y < height - MACOS_TOPBAR_HEIGHT
+            || macos_point_hits_traffic_lights(&window, loc)
+        {
+            return event as *const NSEvent as *mut NSEvent;
+        }
+        toggle_macos_window_fill(&window);
+        std::ptr::null_mut()
+    });
+    let monitor = unsafe {
+        NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::LeftMouseUp, &block)
+    };
+    if let Some(monitor) = monitor {
+        std::mem::forget(monitor);
+    }
+}
+
+#[tauri::command]
+fn desktop_toggle_zoom_fill(window: tauri::Window) {
+    #[cfg(target_os = "macos")]
+    {
+        let Ok(ptr) = window.ns_window() else {
+            return;
+        };
+        let ns_window: &objc2_app_kit::NSWindow =
+            unsafe { &*ptr.cast::<objc2_app_kit::NSWindow>() };
+        toggle_macos_window_fill(ns_window);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = if window.is_maximized().unwrap_or(false) {
+            window.unmaximize()
+        } else {
+            window.maximize()
+        };
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -880,6 +1050,13 @@ fn restyle_macos_ns_window(ptr: *mut std::ffi::c_void) {
     // SAFETY: Tauri returns the live NSWindow for this labeled window.
     let ns_window: &objc2_app_kit::NSWindow =
         unsafe { &*ptr.cast::<objc2_app_kit::NSWindow>() };
+    MACOS_FILL_WINDOW_NUMBER.store(
+        ns_window.windowNumber() as isize,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    if let Some(content) = ns_window.contentView() {
+        macos_caption_pin::CaptionPinView::attach(&content);
+    }
     position_macos_caption_buttons(ns_window);
 }
 
@@ -925,7 +1102,6 @@ fn restyle_macos_ns_handle(window: &tauri::WebviewWindow) {
 /// the same pass that a manual resize already triggered.
 #[cfg(target_os = "macos")]
 fn schedule_macos_caption(window: &tauri::WebviewWindow) {
-    restyle_macos_ns_handle(window);
     let window = window.clone();
     tauri::async_runtime::spawn(async move {
         for delay_ms in [0_u64, 16, 64, 250] {
@@ -938,37 +1114,15 @@ fn schedule_macos_caption(window: &tauri::WebviewWindow) {
     });
 }
 
-/// WKWebView keeps getUserMedia off until `_mediaCaptureEnabled` is set. wry
-/// never flips it, so the composer mic would paint listening then fail instantly.
+/// Unsupported WebKit preference keys raise NSUnknownKeyException during Tauri setup.
 #[cfg(target_os = "macos")]
 fn enable_macos_media_capture(view: &objc2_app_kit::NSView) {
     use objc2::msg_send;
-    use objc2::rc::Retained;
-    use objc2::runtime::{AnyObject, NSObjectProtocol, Sel};
-    use objc2_foundation::{NSNumber, NSString};
+    use objc2::runtime::{NSObjectProtocol, Sel};
 
-    let selector = Sel::register(c"_setMediaCaptureEnabled:");
-    if view.respondsToSelector(selector) {
-        // SAFETY: WKWebView implements this private BOOL setter when the
-        // selector exists (macOS 10.13+). The view is alive on the main thread.
+    if view.respondsToSelector(Sel::register(c"_setMediaCaptureEnabled:")) {
+        // SAFETY: The live WKWebView implements this BOOL setter on this OS.
         let _: () = unsafe { msg_send![view, _setMediaCaptureEnabled: true] };
-    }
-
-    let config_sel = Sel::register(c"configuration");
-    if !view.respondsToSelector(config_sel) {
-        return;
-    }
-    // SAFETY: WKWebView.configuration returns a WKWebViewConfiguration.
-    let config: Option<Retained<AnyObject>> = unsafe { msg_send![view, configuration] };
-    let Some(config) = config else { return };
-    let yes = NSNumber::numberWithBool(true);
-    let prefs: Option<Retained<AnyObject>> = unsafe { msg_send![&*config, preferences] };
-    for key in ["mediaCaptureEnabled", "mediaDevicesEnabled"] {
-        let name = NSString::from_str(key);
-        let _: () = unsafe { msg_send![&*config, setValue: &*yes, forKey: &*name] };
-        if let Some(prefs) = prefs.as_deref() {
-            let _: () = unsafe { msg_send![prefs, setValue: &*yes, forKey: &*name] };
-        }
     }
 }
 
@@ -992,14 +1146,8 @@ fn style_window(window: &tauri::WebviewWindow) {
     // SAFETY: Tauri returns the live NSWindow owned by this webview and setup
     // runs on the main thread, which NSWindow requires.
     let ns_window: &NSWindow = unsafe { &*ptr.cast::<NSWindow>() };
+    install_macos_titlebar_double_click_fill(ns_window);
     schedule_macos_caption(window);
-
-    if let Some(view) = ns_window.contentView() {
-        enable_macos_media_capture(&view);
-        for sub in view.subviews().iter() {
-            enable_macos_media_capture(&sub);
-        }
-    }
 
     let radius = chrome_corner_radius(window);
     if radius <= 0.0 {
@@ -2063,17 +2211,21 @@ fn main() {
             // from the sidecar settings on upgrade), so this runs after the
             // sidecar manager is managed.
             app.manage(screenshot::ScreenshotState::default());
+            app.manage(dictation::Dictation::default());
             screenshot::init(app.handle());
             #[cfg(windows)]
             protect_host_integrity(app.handle());
             let window = create_main_window(app)?;
-            style_window(&window);
+            // Tray before native chrome: pinning the overlay titlebar can
+            // re-enter AppKit layout on this thread and would otherwise leave
+            // the app with no status item.
             if let Err(error) = setup_tray(app.handle()) {
                 tray_log(
                     app.handle(),
                     &format!("setup_tray during setup failed: {error}"),
                 );
             }
+            style_window(&window);
             let activity = Arc::new(std::sync::Mutex::new(ActivityTracker::default()));
             spawn_activity_stream(app.handle().clone(), sidecar, activity);
             if let Err(error) = lan::start_relay(app.handle().clone()) {
@@ -2087,8 +2239,13 @@ fn main() {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 if window.label() == "main" {
                     api.prevent_close();
-                    let _ = window.hide();
-                    hide_dock(window.app_handle());
+                    match window.hide() {
+                        Ok(()) => hide_dock(window.app_handle()),
+                        Err(error) => tray_log(
+                            window.app_handle(),
+                            &format!("hide main window failed: {error}"),
+                        ),
+                    }
                 } else if window.label() == screenshot::WINDOW_LABEL {
                     api.prevent_close();
                     screenshot::cancel(window.app_handle());
@@ -2148,6 +2305,7 @@ fn main() {
             chat_autostart_enabled,
             chat_set_autostart,
             window_chrome,
+            desktop_toggle_zoom_fill,
             screenshot::start_screenshot,
             screenshot::get_screenshot_shortcut,
             screenshot::suspend_screenshot_shortcut,
@@ -2158,6 +2316,9 @@ fn main() {
             screenshot::take_screenshot_crop,
             screenshot::save_screenshot,
             screenshot::cancel_screenshot,
+            dictation::dictation_start,
+            dictation::dictation_stop,
+            dictation::dictation_cancel,
             cua_preview::cua_preview_list,
             cua_preview::cua_preview_close,
             cua_preview::cua_preview_retry,

@@ -33,7 +33,7 @@ export function useDialogFocus(open: boolean) {
 
 type SavedDragNode = {
   node: HTMLElement;
-  hadAttribute: boolean;
+  value: string | null;
 };
 
 let activeLayers = 0;
@@ -50,7 +50,7 @@ function lockChrome() {
   );
   savedDragNodes = dragged.map((node) => ({
     node,
-    hadAttribute: node.hasAttribute("data-tauri-drag-region"),
+    value: node.getAttribute("data-tauri-drag-region"),
   }));
   for (const item of savedDragNodes) {
     item.node.removeAttribute("data-tauri-drag-region");
@@ -61,8 +61,8 @@ function lockChrome() {
 function unlockChrome() {
   document.documentElement.classList.remove("dialog-open");
   for (const item of savedDragNodes) {
-    if (item.hadAttribute) {
-      item.node.setAttribute("data-tauri-drag-region", "");
+    if (item.value !== null) {
+      item.node.setAttribute("data-tauri-drag-region", item.value);
     }
     item.node.style.removeProperty("-webkit-app-region");
   }

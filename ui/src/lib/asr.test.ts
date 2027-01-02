@@ -5,8 +5,9 @@ import {
   clipToMaxSeconds,
   dictationFailureReason,
   encodePcmF32LeBase64,
+  isDictationMicDenied,
+  isDictationNeedModel,
   mergeFloat32,
-  pickRecorderMime,
   prepareHostAsrPcm,
   resampleLinear,
 } from "./asr.ts";
@@ -32,5 +33,7 @@ test("merges, resamples and encodes little-endian f32 PCM", () => {
 
 test("dictation failure reason prefers DOMException names", () => {
   assert.equal(dictationFailureReason(new DOMException("denied", "NotAllowedError")), "NotAllowedError");
-  assert.equal(pickRecorderMime(), undefined);
+  assert.equal(isDictationMicDenied("failed to open microphone: Permission denied"), true);
+  assert.equal(isDictationNeedModel("onnx host is not attached"), true);
+  assert.equal(isDictationNeedModel("empty recording"), false);
 });

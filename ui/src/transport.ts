@@ -1655,6 +1655,26 @@ export const transport = {
     return desktop.startScreenshot();
   },
 
+  /** Capture PCM from the OS microphone in the GUI process. */
+  async dictationStart(): Promise<void> {
+    if (!this.capabilities().nativeDictation) {
+      throw new Error("Voice input is only available in the desktop app");
+    }
+    return desktop.dictationStart();
+  },
+
+  async dictationStop(): Promise<desktop.DictationClip> {
+    if (!this.capabilities().nativeDictation) {
+      throw new Error("Voice input is only available in the desktop app");
+    }
+    return desktop.dictationStop();
+  },
+
+  async dictationCancel(): Promise<void> {
+    if (!this.capabilities().nativeDictation) return;
+    return desktop.dictationCancel();
+  },
+
   // ---------------------------------------------------------- node mgmt
 
   managementToken(): string | null {

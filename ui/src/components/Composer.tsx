@@ -65,8 +65,8 @@ import {
   ASR_LISTEN_ARM_MS,
   ASR_MAX_SECONDS,
   dictationFailureReason,
-  pickRecorderMime,
-  prepareHostAsrPcm,
+  isDictationMicDenied,
+  isDictationNeedModel,
 } from "../lib/asr";
 import { transport } from "../transport";
 import type { Translator } from "../locale/translate";
@@ -101,49 +101,6 @@ function toastDroppedFileError(t: Translator, path: string, error: unknown) {
       size: TAURI_DROP_MAX_LABEL,
     }),
   );
-}
-
-type DictationResult = {
-  isFinal: boolean;
-  0?: { transcript: string };
-};
-
-type DictationEvent = {
-  resultIndex: number;
-  results: ArrayLike<DictationResult>;
-};
-
-type DictationErrorEvent = {
-  error?: string;
-};
-
-type Dictation = {
-  lang: string;
-  continuous: boolean;
-  interimResults: boolean;
-  maxAlternatives: number;
-  onstart: (() => void) | null;
-  onresult: ((event: DictationEvent) => void) | null;
-  onerror: ((event: DictationErrorEvent) => void) | null;
-  onend: (() => void) | null;
-  start: () => void;
-  stop: () => void;
-  abort: () => void;
-};
-
-type DictationConstructor = new () => Dictation;
-
-function dictationConstructor(): DictationConstructor | null {
-  if (typeof window === "undefined") return null;
-  const scope = window as unknown as {
-    SpeechRecognition?: DictationConstructor;
-    webkitSpeechRecognition?: DictationConstructor;
-  };
-  return scope.SpeechRecognition ?? scope.webkitSpeechRecognition ?? null;
-}
-
-function mediaDictationAvailable(): boolean {
-  return typeof navigator !== "undefined" && Boolean(navigator.mediaDevices?.getUserMedia);
 }
 
 /** Join dictated text to what is already written, spacing Latin words only. */
@@ -264,27 +221,16 @@ export function Composer({
   const textarea = useRef<HTMLTextAreaElement>(null);
   const picker = useRef<HTMLInputElement>(null);
   const composing = useRef(false);
-  const dictation = useRef<Dictation | null>(null);
-  const dictationBase = useRef("");
-  const hostCapture = useRef(false);
-  const hostCaptureGen = useRef(0);
-  const hostArmedAt = useRef(0);
-  const hostRecord = useRef<{
-    stream: MediaStream;
-    startedAtMs: number;
-    recorder?: MediaRecorder;
-    blobs?: Blob[];
-    context?: AudioContext;
-    processor?: ScriptProcessorNode;
-    chunks?: Float32Array[];
-  } | null>(null);
+  const capturing = useRef(false);
+  const captureGen = useRef(0);
+  const armedAt = useRef(0);
+  const maxTimer = useRef(0);
   const addFilesRef = useRef<(selected: FileList | File[] | null) => void>(() => {});
   const blockedRef = useRef(false);
   // The HTML5 drop handler runs first; the native Tauri fallback skips a drop it
   // already saw so the same files are never added twice.
   const htmlDropAtRef = useRef(0);
 
-  const [hostAsrReady, setHostAsrReady] = useState(false);
   const [listening, setListening] = useState(false);
   const [transcribing, setTranscribing] = useState(false);
   const [dropHover, setDropHover] = useState(false);
@@ -296,37 +242,14 @@ export function Composer({
   const [mentionItems, setMentionItems] = useState<WorkspaceEntry[]>([]);
 
   useEffect(() => {
-    let cancelled = false;
-    const refresh = () => {
-      void transport
-        .asrStatus()
-        .then((status) => {
-          if (!cancelled) setHostAsrReady(Boolean(status.ready));
-        })
-        .catch(() => {
-          if (!cancelled) setHostAsrReady(false);
-        });
-    };
-    refresh();
-    const timer = window.setInterval(refresh, 8000);
     return () => {
-      cancelled = true;
-      window.clearInterval(timer);
-      dictation.current?.abort();
-      dictation.current = null;
-      hostCapture.current = false;
-      const session = hostRecord.current;
-      hostRecord.current = null;
-      if (session?.recorder && session.recorder.state !== "inactive") {
-        try {
-          session.recorder.stop();
-        } catch {
-          // already stopped
-        }
+      captureGen.current += 1;
+      capturing.current = false;
+      if (maxTimer.current) {
+        window.clearTimeout(maxTimer.current);
+        maxTimer.current = 0;
       }
-      session?.processor?.disconnect();
-      session?.stream.getTracks().forEach((track) => track.stop());
-      void session?.context?.close();
+      void transport.dictationCancel();
     };
   }, []);
 
@@ -619,289 +542,114 @@ export function Composer({
     requestAnimationFrame(() => textarea.current?.focus({ preventScroll: true }));
   };
 
-  const stopWebDictation = useCallback(() => {
-    dictation.current?.stop();
-    setListening(false);
+  const clearMaxTimer = useCallback(() => {
+    if (maxTimer.current) {
+      window.clearTimeout(maxTimer.current);
+      maxTimer.current = 0;
+    }
   }, []);
 
-  const finishHostClip = useCallback(async () => {
-    const session = hostRecord.current;
-    hostRecord.current = null;
-    hostCapture.current = false;
-    setListening(false);
-    if (!session) return;
-    const recorder = session.recorder;
-    session.processor?.disconnect();
-    void session.context?.close();
-    setTranscribing(true);
-    try {
-      let samples: Float32Array = new Float32Array(0);
-      let sampleRate = session.context?.sampleRate || 16_000;
-      if (recorder) {
-        const blob = await new Promise<Blob>((resolve) => {
-          const blobs = session.blobs ?? [];
-          recorder.ondataavailable = (event) => {
-            if (event.data.size) blobs.push(event.data);
-          };
-          recorder.onstop = () =>
-            resolve(new Blob(blobs, { type: recorder.mimeType || "audio/mp4" }));
-          if (recorder.state === "inactive") {
-            resolve(new Blob(blobs, { type: recorder.mimeType || "audio/mp4" }));
-            return;
-          }
-          try {
-            recorder.stop();
-          } catch {
-            resolve(new Blob(blobs, { type: recorder.mimeType || "audio/mp4" }));
-          }
-        });
-        session.stream.getTracks().forEach((track) => track.stop());
-        if (!blob.size) return;
-        const AudioCtx =
-          window.AudioContext ||
-          (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-        if (!AudioCtx) throw new Error("no AudioContext");
-        const context = new AudioCtx();
-        try {
-          const decoded = await context.decodeAudioData(await blob.arrayBuffer());
-          samples = decoded.getChannelData(0);
-          sampleRate = decoded.sampleRate;
-        } finally {
-          void context.close();
-        }
-      } else if (session.chunks?.length) {
-        session.stream.getTracks().forEach((track) => track.stop());
-        samples = prepareHostAsrPcm(session.chunks, sampleRate).samples;
-      } else {
-        session.stream.getTracks().forEach((track) => track.stop());
-      }
-      const prepared = prepareHostAsrPcm([samples], sampleRate);
-      if (!prepared.samples.length) return;
-      const result = await transport.asrTranscribe({
-        pcmBase64: prepared.pcmBase64,
-        sampleRate: prepared.sampleRate,
-        language: "auto",
-      });
-      const text = (result.text || "").trim();
-      if (text) {
-        const current = textarea.current?.value ?? value;
-        onChange(appendDictation(current, text));
-      }
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error ?? "");
-      toast.error(
-        /not loaded|no SenseVoice|onnx host is not attached/i.test(message)
-          ? t("composer.dictationNeedModel")
-          : t("composer.dictationError", { reason: dictationFailureReason(error) }),
-      );
-    } finally {
-      setTranscribing(false);
-    }
-  }, [onChange, t, value]);
-
-  const stopHostDictation = useCallback(() => {
-    hostCaptureGen.current += 1;
-    if (!hostRecord.current) {
-      hostCapture.current = false;
-      setListening(false);
-      return;
-    }
-    void finishHostClip();
-  }, [finishHostClip]);
-
-  const stopDictation = useCallback(() => {
-    if (hostCapture.current || hostRecord.current) stopHostDictation();
-    else stopWebDictation();
-  }, [stopHostDictation, stopWebDictation]);
-
-  const startWebDictation = useCallback(() => {
-    const Recognition = dictationConstructor();
-    if (!Recognition) return;
-    let recorder = dictation.current;
-    if (!recorder) {
-      recorder = new Recognition();
-      dictation.current = recorder;
-    }
-    recorder.lang = "zh-CN";
-    recorder.continuous = true;
-    recorder.interimResults = true;
-    recorder.maxAlternatives = 1;
-    dictationBase.current = value;
-
-    recorder.onstart = () => setListening(true);
-    recorder.onend = () => setListening(false);
-    recorder.onerror = () => {
-      setListening(false);
-    };
-    recorder.onresult = (event) => {
-      let interim = "";
-      for (let index = event.resultIndex; index < event.results.length; index += 1) {
-        const result = event.results[index];
-        const text = result?.[0]?.transcript ?? "";
-        if (result?.isFinal) {
-          dictationBase.current = appendDictation(dictationBase.current, text);
-        } else {
-          interim += text;
-        }
-      }
-      onChange(appendDictation(dictationBase.current, interim));
-    };
-
-    try {
-      recorder.start();
-      setListening(true);
-    } catch {
-      // start() throws when a previous session is still shutting down.
-      setListening(false);
-    }
-  }, [onChange, value]);
-
-  const failHostDictation = useCallback(
+  const failDictation = useCallback(
     (error: unknown) => {
-      hostCapture.current = false;
-      hostRecord.current = null;
+      capturing.current = false;
+      clearMaxTimer();
       setListening(false);
+      setTranscribing(false);
       const reason = dictationFailureReason(error);
       toast.error(
-        reason === "NotAllowedError" || reason === "PermissionDeniedError"
+        isDictationMicDenied(reason)
           ? t("composer.dictationMicDenied")
-          : t("composer.dictationError", { reason }),
+          : isDictationNeedModel(reason)
+            ? t("composer.dictationNeedModel")
+            : /empty recording/i.test(reason)
+              ? t("composer.dictationFailed")
+              : t("composer.dictationError", { reason }),
       );
     },
-    [t],
+    [clearMaxTimer, t],
   );
 
-  const startHostDictation = useCallback(async () => {
-    if (hostCapture.current || hostRecord.current) return;
-    if (!navigator.mediaDevices?.getUserMedia) {
-      failHostDictation("no getUserMedia");
-      return;
-    }
-    const gen = ++hostCaptureGen.current;
-    hostCapture.current = true;
-    hostArmedAt.current = Date.now();
-    setListening(true);
-    let stream: MediaStream;
+  const finishDictation = useCallback(async () => {
+    const gen = ++captureGen.current;
+    capturing.current = false;
+    clearMaxTimer();
+    setListening(false);
+    setTranscribing(true);
     try {
-      // First statement that needs the user gesture. Do not construct
-      // AudioContext first — that spends the gesture and WKWebView denies the mic.
-      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    } catch (error) {
-      if (hostCaptureGen.current === gen) failHostDictation(error);
-      else {
-        hostCapture.current = false;
-        setListening(false);
-      }
-      return;
-    }
-    if (hostCaptureGen.current !== gen) {
-      stream.getTracks().forEach((track) => track.stop());
-      return;
-    }
-    try {
-      const mime = pickRecorderMime();
-      if (typeof MediaRecorder !== "undefined") {
-        const recorder = mime
-          ? new MediaRecorder(stream, { mimeType: mime })
-          : new MediaRecorder(stream);
-        const blobs: Blob[] = [];
-        const session = { stream, startedAtMs: Date.now(), recorder, blobs };
-        hostRecord.current = session;
-        recorder.ondataavailable = (event) => {
-          if (event.data.size) blobs.push(event.data);
-        };
-        recorder.onerror = () => {
-          if (hostRecord.current === session) void finishHostClip();
-        };
-        try {
-          recorder.start(250);
-        } catch {
-          recorder.start();
-        }
-        window.setTimeout(() => {
-          if (hostRecord.current === session) void finishHostClip();
-        }, ASR_MAX_SECONDS * 1000);
+      const clip = await transport.dictationStop();
+      if (gen !== captureGen.current) return;
+      if (!clip?.pcmBase64) {
+        toast.error(t("composer.dictationFailed"));
         return;
       }
-      const AudioCtx =
-        window.AudioContext ||
-        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-      if (!AudioCtx) throw new Error("no AudioContext");
-      const context = new AudioCtx();
-      if (context.state === "suspended") await context.resume();
-      const source = context.createMediaStreamSource(stream);
-      const processor = context.createScriptProcessor(4096, 1, 1);
-      const mute = context.createGain();
-      mute.gain.value = 0;
-      const chunks: Float32Array[] = [];
-      const session = {
-        stream,
-        startedAtMs: Date.now(),
-        context,
-        processor,
-        chunks,
-      };
-      hostRecord.current = session;
-      processor.onaudioprocess = (event) => {
-        chunks.push(new Float32Array(event.inputBuffer.getChannelData(0)));
-        if (Date.now() - session.startedAtMs >= ASR_MAX_SECONDS * 1000) {
-          void finishHostClip();
-        }
-      };
-      source.connect(processor);
-      processor.connect(mute);
-      mute.connect(context.destination);
+      const result = await transport.asrTranscribe({
+        pcmBase64: clip.pcmBase64,
+        sampleRate: clip.sampleRate,
+        language: "auto",
+      });
+      if (gen !== captureGen.current) return;
+      const text = (result.text || "").trim();
+      if (text) {
+        const current = textarea.current?.value ?? "";
+        onChange(appendDictation(current, text));
+      } else {
+        toast.error(t("composer.dictationFailed"));
+      }
     } catch (error) {
-      stream.getTracks().forEach((track) => track.stop());
-      if (hostCaptureGen.current === gen) failHostDictation(error);
+      if (gen !== captureGen.current) return;
+      const reason = dictationFailureReason(error);
+      if (/no dictation session/i.test(reason)) return;
+      failDictation(error);
+    } finally {
+      if (gen === captureGen.current) setTranscribing(false);
     }
-  }, [failHostDictation, finishHostClip]);
+  }, [clearMaxTimer, failDictation, onChange, t]);
+
+  const startDictation = useCallback(async () => {
+    if (capturing.current) return;
+    if (!transport.capabilities().nativeDictation) {
+      toast.error(t("composer.dictationUnsupported"));
+      return;
+    }
+    const gen = ++captureGen.current;
+    capturing.current = true;
+    armedAt.current = Date.now();
+    setListening(true);
+    try {
+      await transport.dictationStart();
+      if (gen !== captureGen.current) {
+        void transport.dictationCancel();
+        return;
+      }
+      maxTimer.current = window.setTimeout(() => {
+        void finishDictation();
+      }, ASR_MAX_SECONDS * 1000);
+    } catch (error) {
+      if (gen === captureGen.current) failDictation(error);
+    }
+  }, [failDictation, finishDictation, t]);
 
   const toggleDictation = () => {
     if (transcribing) return;
-    const live = Boolean(hostCapture.current || hostRecord.current || listening);
-    if (live) {
-      if (Date.now() - hostArmedAt.current < ASR_LISTEN_ARM_MS) return;
-      stopDictation();
+    if (capturing.current || listening) {
+      if (Date.now() - armedAt.current < ASR_LISTEN_ARM_MS) return;
+      void finishDictation();
       return;
     }
-    const webSpeech = Boolean(dictationConstructor());
-    const canHostCapture = mediaDictationAvailable();
-    if (canHostCapture && (hostAsrReady || !webSpeech)) {
-      void startHostDictation();
-      return;
-    }
-    if (webSpeech) {
-      startWebDictation();
-      return;
-    }
-    toast.error(t("composer.dictationUnsupported"));
+    void startDictation();
   };
 
   const changeValue = (next: string) => {
-    if (listening) dictationBase.current = next;
     onChange(next);
   };
 
   const submit = (alternate = false) => {
-    if (listening) {
-      // Drop any trailing dictation results so they don't refill the cleared draft.
-      dictation.current?.abort();
-      hostCaptureGen.current += 1;
-      hostCapture.current = false;
-      const session = hostRecord.current;
-      hostRecord.current = null;
-      if (session?.recorder && session.recorder.state !== "inactive") {
-        try {
-          session.recorder.stop();
-        } catch {
-          // already stopped
-        }
-      }
-      session?.processor?.disconnect();
-      session?.stream.getTracks().forEach((track) => track.stop());
-      void session?.context?.close();
+    if (listening || capturing.current) {
+      captureGen.current += 1;
+      capturing.current = false;
+      clearMaxTimer();
       setListening(false);
+      void transport.dictationCancel();
     }
     if (!canSend) return;
     // While Plan is active the message goes through the same `/plan <body>`

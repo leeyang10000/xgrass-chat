@@ -5,24 +5,20 @@ export const ASR_MAX_SECONDS = 60;
 /** Ignore a second mic click for this long; WKWebView often synthesizes one. */
 export const ASR_LISTEN_ARM_MS = 600;
 
-const RECORDER_MIME_CANDIDATES = [
-  "audio/mp4",
-  "audio/aac",
-  "audio/webm;codecs=opus",
-  "audio/webm",
-];
-
-export function pickRecorderMime(): string | undefined {
-  if (typeof MediaRecorder === "undefined") return undefined;
-  return RECORDER_MIME_CANDIDATES.find((type) => MediaRecorder.isTypeSupported(type));
-}
-
 export function dictationFailureReason(error: unknown): string {
   if (error instanceof DOMException && error.name) return error.name;
   if (error instanceof Error && error.name && error.name !== "Error") return error.name;
   if (error instanceof Error && error.message) return error.message;
   const text = String(error ?? "").trim();
   return text || "unknown";
+}
+
+export function isDictationMicDenied(reason: string): boolean {
+  return /notallowed|permission|denied|not authorized|not permitted|tcc/i.test(reason);
+}
+
+export function isDictationNeedModel(reason: string): boolean {
+  return /not loaded|no SenseVoice|onnx host is not attached/i.test(reason);
 }
 
 export function mergeFloat32(chunks: Float32Array[]): Float32Array {
